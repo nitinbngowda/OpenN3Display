@@ -832,13 +832,14 @@ class OpenN3DisplayApp(ctk.CTk):
             "Confirm /vendor Write",
             "This will atomically install /vendor/mod_pc_display_exp.so using OpenDJI's vendor_push.py "
             "(leaving stock /vendor/mod_pc_display.so and /vendor/mod_display_hook.so untouched).\n\n"
-            "Confirm goggles battery >= 40% and USB cable is secure?",
+            "Have you visually confirmed goggles battery is >= 40% (or charging) and the USB cable is secure?",
         ):
             return
         cfg = self._collect_cfg_from_ui()
 
         def work() -> None:
-            ok, msg = ModManager(cfg, on_log=self._log).install_experimental_mod()
+            # User explicitly confirmed >= 40% battery on the goggles OSD above
+            ok, msg = ModManager(cfg, on_log=self._log).install_experimental_mod(allow_unknown_battery=True)
             out = ("SUCCESS: " if ok else "FAILED: ") + msg
             self._safe_after(0, lambda o=out: self._set_textbox(self.txt_mod, o))
 
@@ -865,11 +866,26 @@ class OpenN3DisplayApp(ctk.CTk):
         widget.insert("1.0", text)
 
     def _on_close(self) -> None:
-        self._closing = True
-        if self._stream_worker:
+        if self._op_lock.locked() and not self._streaming:
+            messagebox.showwarning(
+                "Operation in Progress",
+                "A device/mod operation is currently running. Please wait for it to finish before closing.",
+            )
+            return
+        if self._streaming and self._stream_worker:
+            self._log("Closing requested — stopping stream and restoring stock UI...")
+            self.badge_status.configure(text="CLOSING...", fg_color="#b07d2b")
             self._stream_worker.stop()
-        if self._stream_thread and self._stream_thread.is_alive():
-            self._stream_thread.join(timeout=4.0)
+            self._poll_close_ready()
+            return
+        self._closing = True
+        self.destroy()
+
+    def _poll_close_ready(self) -> None:
+        if self._op_lock.locked() or (self._stream_thread and self._stream_thread.is_alive()):
+            self.after(150, self._poll_close_ready)
+            return
+        self._closing = True
         self.destroy()
 
 

@@ -181,3 +181,56 @@ def test_check_ffmpeg_nvenc(monkeypatch):
     assert ff_ok is True
     assert nvenc_ok is True
     assert "9.1" in info
+
+
+def test_cli_rejects_invalid_stream_config():
+    from openn3display.cli import main as cli_main
+
+    assert cli_main(["stream", "--fps", "999", "--dry-run-enc"]) == 2
+    assert cli_main(["stream", "--duration", "-5", "--dry-run-enc"]) == 2
+
+
+def test_ping_host_handles_subprocess_error(monkeypatch):
+    dev = DeviceController(StreamConfig())
+
+    def boom(*a, **kw):
+        raise subprocess.TimeoutExpired(cmd="ping", timeout=5)
+
+    monkeypatch.setattr(dev, "_run", boom)
+    assert dev.ping_host() is False
+
+
+def test_preflight_blocks_unknown_battery_by_default(monkeypatch, tmp_path: Path):
+    mgr = ModManager(StreamConfig(backup_dir=str(tmp_path), opendji_root=str(tmp_path)))
+    monkeypatch.setattr(
+        mgr.dev,
+        "query_status",
+        lambda: DeviceStatus(
+            adb_ok=True,
+            glasses_service_prop="1",
+            init_svc_state="running",
+            mailbox_0x1c00=True,
+            vendor_is_ro=True,
+            battery_percent=None,
+        ),
+    )
+    pf = mgr.preflight()
+    assert pf.ok is False
+    assert any("Battery %" in b for b in pf.blockers)
+
+
+def test_remove_mod_contains_exception_and_remounts_ro(monkeypatch):
+    mgr = ModManager(StreamConfig())
+    cmds: list[str] = []
+
+    def fake_shell(cmd: str, timeout: float = 20.0):
+        cmds.append(cmd)
+        return _cp(0)
+
+    monkeypatch.setattr(mgr.dev, "shell", fake_shell)
+    monkeypatch.setattr(mgr.dev, "run_in_dji_services", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("USB lost")))
+
+    ok, msg = mgr.remove_experimental_mod()
+    assert ok is False
+    assert "USB lost" in msg
+    assert "mount -o remount,ro /vendor" in cmds

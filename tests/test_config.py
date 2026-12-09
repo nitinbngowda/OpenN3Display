@@ -101,7 +101,7 @@ def test_bundled_device_assets_present_and_lf():
     so = bundled_mod_so()
     sh = bundled_launcher_sh()
     assert so.is_file()
-    assert so.stat().st_size == 29128
-    assert hashlib.md5(so.read_bytes()).hexdigest() == "c7448c1209b57620fee0ebb5ca4644c9"
+    assert so.stat().st_size == 29216
+    assert hashlib.md5(so.read_bytes()).hexdigest() == "c9fe7017dfb6508690ec3f65be2e3359"
     assert sh.is_file()
     assert b"\r\n" not in sh.read_bytes()

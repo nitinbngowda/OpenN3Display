@@ -55,11 +55,20 @@ def analyze_au(au: bytes) -> tuple[int, int]:
     return first_non_aud, is_idr
 
 
-def split_aus(buf: bytearray) -> list[bytes]:
-    """Extract all complete AUD-delimited Annex-B access units in-place from `buf`."""
+def split_aus(buf: bytearray, flush: bool = False) -> list[bytes]:
+    """Extract all complete AUD-delimited Annex-B access units in-place from `buf`.
+
+    Discards leading garbage when no AUD is present (retaining at most the last 4 bytes
+    in case an AUD start code spans chunks). When `flush=True`, emits the final trailing
+    AUD-prefixed access unit at EOF.
+    """
     aus: list[bytes] = []
     p0 = buf.find(AUD)
     if p0 < 0:
+        if flush:
+            buf.clear()
+        elif len(buf) > 4:
+            del buf[:-4]
         return aus
     while True:
         p1 = buf.find(AUD, p0 + 5)
@@ -69,6 +78,9 @@ def split_aus(buf: bytearray) -> list[bytes]:
         p0 = p1
     if p0 > 0:
         del buf[:p0]
+    if flush and len(buf) > len(AUD) and buf.startswith(AUD):
+        aus.append(bytes(buf))
+        buf.clear()
     return aus
 
 
@@ -294,10 +306,10 @@ class StreamWorker:
                     chunk = os.read(fd, 8192)
                 except OSError:
                     break
-                if not chunk:
-                    break
-                buf.extend(chunk)
-                for au in split_aus(buf):
+                eof = not chunk
+                if chunk:
+                    buf.extend(chunk)
+                for au in split_aus(buf, flush=eof):
                     t_enc = time.perf_counter_ns()
                     if sock is not None:
                         sock.sendall(struct.pack("<I", len(au)) + au)
@@ -327,6 +339,8 @@ class StreamWorker:
                         win_bytes = 0
                         if self.on_stats:
                             self.on_stats(StreamStats(**stats.__dict__))
+                if eof:
+                    break
         finally:
             if csv_f is not None:
                 try:

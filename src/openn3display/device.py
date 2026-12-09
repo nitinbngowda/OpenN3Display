@@ -73,8 +73,11 @@ class DeviceController:
         flag = "-n" if sys.platform == "win32" else "-c"
         wflag = "-w" if sys.platform == "win32" else "-W"
         wval = "500" if sys.platform == "win32" else "1"
-        r = self._run(["ping", flag, "1", wflag, wval, target], timeout=5.0)
-        return r.returncode == 0
+        try:
+            r = self._run(["ping", flag, "1", wflag, wval, target], timeout=5.0)
+            return r.returncode == 0
+        except Exception:
+            return False
 
     def query_status(self) -> DeviceStatus:
         st = DeviceStatus()

@@ -55,7 +55,7 @@ Direct RNDIS TCP (`192.168.60.1 → 192.168.60.2:5572`) bypasses `adb` daemon tu
    - `/vendor ro: True`
    - `Battery >= 40%` (or verified on the goggles OSD)
 4. Click **Install / Update Experimental Mod** and confirm the dialog.
-   - This installs **only** `/vendor/mod_pc_display_exp.so` (`md5=c7448c1209b57620fee0ebb5ca4644c9`), leaves stock `/vendor/mod_pc_display.so` and `/vendor/mod_display_hook.so` byte-identical, verifies `/vendor` returns to `ro`, and syncs `/data/local/tmp/odji/run_pcd_exp.sh`.
+   - This installs **only** `/vendor/mod_pc_display_exp.so` (`md5=c9fe7017dfb6508690ec3f65be2e3359`), leaves stock `/vendor/mod_pc_display.so` and `/vendor/mod_display_hook.so` byte-identical, verifies `/vendor` returns to `ro`, and syncs `/data/local/tmp/odji/run_pcd_exp.sh`.
 
 ---
 

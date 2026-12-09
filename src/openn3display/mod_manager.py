@@ -92,7 +92,7 @@ class ModManager:
         if self.on_log:
             self.on_log(msg)
 
-    def preflight(self, require_battery_known: bool = False) -> PreflightResult:
+    def preflight(self, require_battery_known: bool = True) -> PreflightResult:
         st = self.dev.query_status()
         local_so = bundled_mod_so()
         warnings: list[str] = []
@@ -139,9 +139,9 @@ class ModManager:
             blockers=blockers,
         )
 
-    def install_experimental_mod(self) -> tuple[bool, str]:
+    def install_experimental_mod(self, allow_unknown_battery: bool = False) -> tuple[bool, str]:
         """Atomically install `mod_pc_display_exp.so` to `/vendor/mod_pc_display_exp.so` and verify."""
-        pf = self.preflight(require_battery_known=False)
+        pf = self.preflight(require_battery_known=not allow_unknown_battery)
         if not pf.ok:
             return False, "Pre-flight blocked: " + "; ".join(pf.blockers)
 
@@ -153,9 +153,12 @@ class ModManager:
         if str(tools_root) not in sys.path:
             sys.path.insert(0, str(tools_root))
 
-        import libusb_package
-        import usb.core
-        import vendor_push as vp  # type: ignore
+        try:
+            import libusb_package
+            import usb.core
+            import vendor_push as vp  # type: ignore
+        except Exception as exc:
+            return False, f"Failed importing USB/vendor_push dependencies: {exc}"
 
         backend = libusb_package.get_libusb1_backend()
         orig_find = usb.core.find
@@ -205,21 +208,31 @@ class ModManager:
     def remove_experimental_mod(self) -> tuple[bool, str]:
         """Safely remove only `/vendor/mod_pc_display_exp.so` and remount `/vendor` read-only."""
         self._log(f"Remounting /vendor rw to remove {REMOTE_EXP_SO}...")
-        r_rw = self.dev.shell("mount -o remount,rw /vendor")
-        if r_rw.returncode != 0:
-            return False, f"Failed remount rw: {r_rw.stderr or r_rw.stdout}"
-
         try:
-            rc, err = self.dev.run_in_dji_services(f"rm -f {REMOTE_EXP_SO} && sync")
-            if rc != 0:
-                return False, f"Removal failed (rc={rc}): {err}"
-        finally:
-            self.dev.shell("mount -o remount,ro /vendor")
+            r_rw = self.dev.shell("mount -o remount,rw /vendor")
+            if r_rw.returncode != 0:
+                return False, f"Failed remount rw: {r_rw.stderr or r_rw.stdout}"
 
-        st = self.dev.query_status()
-        if not st.vendor_is_ro:
-            return False, f"/vendor failed to remount ro: {st.vendor_mount}"
-        if st.exp_mod_md5:
-            return False, f"{REMOTE_EXP_SO} still exists after removal"
-        self._log(f"Removed {REMOTE_EXP_SO}; /vendor verified ro.")
-        return True, f"Removed {REMOTE_EXP_SO} cleanly"
+            try:
+                rc, err = self.dev.run_in_dji_services(f"rm -f {REMOTE_EXP_SO} && sync")
+                if rc != 0:
+                    return False, f"Removal failed (rc={rc}): {err}"
+            finally:
+                try:
+                    self.dev.shell("mount -o remount,ro /vendor")
+                except Exception:
+                    pass
+
+            st = self.dev.query_status()
+            if not st.vendor_is_ro:
+                return False, f"/vendor failed to remount ro: {st.vendor_mount}"
+            if st.exp_mod_md5:
+                return False, f"{REMOTE_EXP_SO} still exists after removal"
+            self._log(f"Removed {REMOTE_EXP_SO}; /vendor verified ro.")
+            return True, f"Removed {REMOTE_EXP_SO} cleanly"
+        except Exception as exc:
+            try:
+                self.dev.shell("mount -o remount,ro /vendor")
+            except Exception:
+                pass
+            return False, f"Removal aborted: {exc}"

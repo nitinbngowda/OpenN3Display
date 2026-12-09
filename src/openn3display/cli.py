@@ -73,6 +73,11 @@ def main(argv: list[str] | None = None) -> int:
         cfg.duration_sec = args.duration
         cfg.csv_log_path = args.csv
         cfg.auto_start_device = not args.no_device_launch
+        try:
+            cfg.validate()
+        except ValueError as exc:
+            print(f"ERROR: invalid configuration: {exc}", file=sys.stderr)
+            return 2
 
         dev = DeviceController(cfg, on_log=print)
         started_device = False

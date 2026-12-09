@@ -17,6 +17,18 @@ def test_split_aus_preserves_trailing_partial():
     assert bytes(buf) == partial
 
 
+def test_split_aus_bounds_junk_and_flushes_final_au():
+    junk = bytearray(b"X" * 10000)
+    assert split_aus(junk) == []
+    assert len(junk) == 4  # bounded to potential split start-code tail
+
+    final_au = AUD + b"\x10\x00\x00\x00\x01\x41\xde\xad"
+    buf = bytearray(final_au)
+    assert split_aus(buf, flush=False) == []
+    assert split_aus(buf, flush=True) == [final_au]
+    assert len(buf) == 0
+
+
 def test_analyze_au_idr_and_p_frame():
     idr = AUD + b"\x10" + b"\x00\x00\x00\x01\x67\x42" + b"\x00\x00\x00\x01\x68\xce" + b"\x00\x00\x00\x01\x65\x88"
     p_frame = AUD + b"\x10" + b"\x00\x00\x00\x01\x41\x9a"
