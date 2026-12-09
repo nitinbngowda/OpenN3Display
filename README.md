@@ -1,6 +1,6 @@
 # OpenN3Display
 
-**Low-latency Windows desktop-to-DJI Goggles N3 (`ZV300`) display streamer for FPV simulator practice**, packaged as a standalone Windows desktop GUI (`.exe`) with a clean-room MIT-licensed on-device OpenMAX IL receiver.
+**Low-latency Windows desktop-to-DJI Goggles N3 (`ZV300`) display streamer for FPV simulator practice**, packaged as a self-contained portable Windows GUI (`OpenN3Display-Portable-Windows-x64.zip`) with **zero `/vendor` writes** by default via our clean-room MIT **`VIDEO0 Zero-Copy`** receiver (`n3_video0_rx`), plus an optional MIT OpenMAX IL receiver (`mod_pc_display_exp.so`).
 
 Measured end-to-end (**glass-to-glass**, filmed with a high-speed camera against a millisecond clock): **`38–52 ms`** at `1920×1080 @ 60 fps` over direct USB RNDIS (`192.168.60.1 → 192.168.60.2:5572`).
 
@@ -16,6 +16,7 @@ Every optimization in this project was measured empirically with a phone camera 
 | **OMX Toggles Only (C–E)** | Same CPU filter + CFR | `DISABLE_REORDER=1`, `TCP_NODELAY=1`, `IN_BUF=4`, `SKIP_SUB=1` | `95–100 ms` |
 | **Step 1 — GPU Host (E + `d3d11-nvenc`)** | `ddagrab → hwupload_cuda,scale_cuda(nv12) → h264_nvenc ULL` (`-delay 0 -bf 0 -fps_mode vfr`) | Same Variant E | **`50–60 ms`** |
 | **Step 2 — OMX Tunnel & TS (F/G + `d3d11-nvenc`)** | Same GPU NVENC ULL + VFR | **`MAIN_BUF=4`, `IN_BUF=4`, `TS_MODE=real` (or `zero`)** | **`38–52 ms`** |
+| **VIDEO0 Zero-Copy (Default)** | Same GPU NVENC ULL + VFR | **`n3_video0_rx` (`/dev/vdec0 → /dev/dji_display` plane 4, ZERO `/vendor` writes)** | **`40–55 ms`** (`60.26 fps`, `2–5 ms` decode) |
 | **Ultra-Low Buffer (I + `120 fps`)** | Same GPU NVENC ULL @ `120 fps` | `MAIN_BUF=3`, `IN_BUF=3`, `TS_MODE=real` | `~38–52 ms` (floor) |
 | **Intel QSV Zero-Copy (`qsv-zc`)** | `ddagrab → hwmap=qsv → vpp_qsv → h264_qsv` (`-async_depth 1 -bf 0`) | Variant F | `120+ ms` (internal QSV buffering) |
 
@@ -78,11 +79,12 @@ python -m openn3display
 
 ## Documentation
 
-- [Setup & Installation Guide](docs/SETUP.md) — Step-by-step prerequisites, RNDIS setup, FFmpeg, and running the app.
-- [Research & Benchmark Notes](docs/RESEARCH.md) — Complete empirical findings, A–I test results, OMX `vc8000d`/`extra_blending`/`liveview` behavior, SELinux `dji_services` vs `su` constraints, startup sequencing fix, and Optimus DXGI GPU topology.
-- [5.8 GHz Native Analog FPV Research](docs/ANALOG_RESEARCH.md) — Deep technical dossier on DJI Goggles N3 (`e3t_zv300`, fw `01.00.0900`) Sparrow2 SDR hardware, verified N3 vs. G3 symbols/addresses, `free-visor` 22 fields/s pipeline, `sdr-canvas.bin` display IPC, and exact porting roadmap.
-- [Safety & Recovery](docs/SAFETY.md) — Strict safety rules, `/vendor` atomic write protocol, ELF64/AArch64 validation, active-mapping `EBUSY` guard, backup verification, and exact removal/recovery commands.
-- [References & Citations](docs/REFERENCES.md) — Full attribution and license matrix (`OpenDJI`, `E420Z` MIT docs, `tinkerglass`, `OpenG3`, `toolya`, `fuck-visor`, Khronos OpenMAX IL).
+- [Setup & Installation Guide](docs/SETUP.md) — Portable self-contained ZIP quickstart, RNDIS setup, CLI, and building from source.
+- [Research & Benchmark Notes](docs/RESEARCH.md) — Complete empirical findings, A–I test results, `VIDEO0 Zero-Copy` measurements, OMX behavior, SELinux/persistence proofs, and Optimus vs dedicated GPU findings.
+- [Hardware Census & Head-Tracking Research](docs/HARDWARE_AND_HEADTRACKING.md) — Live read-only N3 hardware proofs (`/proc/display/plane`, DUSS HAL ABI, no Wi-Fi/speakers, FunctionFS bulk, and 9-DOF M7 IMU head-tracking probe).
+- [5.8 GHz Native Analog FPV Research](docs/ANALOG_RESEARCH.md) — Deep technical dossier on DJI Goggles N3 (`e3t_zv300`, fw `01.00.0900`) Sparrow2 SDR hardware, `AnalG3N` v9.1 (44–55 FPS dual-antenna MRC) & `free-visor` pipelines, and porting roadmap.
+- [Safety & Recovery](docs/SAFETY.md) — Zero-`/vendor`-write default, ELF64 validation, fail-closed active-mapping guard, atomic backups, and exact recovery commands.
+- [References & Citations](docs/REFERENCES.md) — Full attribution and license matrix (`OpenDJI`, `AnalG3N`, `E420Z`, `tinkerglass`, `free-visor`, `OpenGoggles`, `OpenG3`, `toolya`, Khronos OpenMAX IL).
 
 ---
 

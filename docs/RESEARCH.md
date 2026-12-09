@@ -48,6 +48,7 @@ This document records the complete engineering investigation conducted on **DJI 
 - **`/proc` `hidepid=2`:** `/proc` is mounted with `hidepid=2,gid=3009`, so `ps` and `killall` from `adb shell` (`su`) cannot enumerate `dji_services` processes. Reliable UI liveness checks therefore use `getprop dji.glasses_service`, `getprop init.svc.dji_glasses`, and `/proc/net/unix` (`@/duss/mb/0x1c00`).
 - **Battery visibility:** `/sys/class/power_supply` is empty (`total 0`) and `dumpsys battery` is absent on N3; battery percentage and charge status are reported by `IntegratedBatteryManager` in `/blackbox/system/system.log` (`batteryPercent`, `voltage`, `charge_state`).
 - **Why G3 `/cache/upgrade_test` boot persistence (`OpenGoggles` / `tinkerglass`) does not persist on N3 `01.00.0900` (PROVEN):** Although `/system/bin/product_config.sh:239` runs `start_upgrade_test.sh -r &` → `upgrade_test load_cmd &` on every boot (`kmsg.log` at `+14.7 s`), `/vendor/etc/fstab.e3t:11` mounts `/cache` with **`force_format`** (`wait,latemount,formattable,nonremovable,skip_check_before_mount,force_format`). Every cold reboot formats `/cache` blank before `upgrade_test` runs (`load tags num: 0`, `UP_INFO_BLK_UP_TEST_SAVED_CMD not exist`). Because modifying `/vendor/etc/fstab.e3t` is boot-critical and unsafe, **OpenN3Display uses host-side one-click session ADB activation (`enable_adb_session()`)** instead — verified live across cold reboots (~3 s) with zero boot-persistence risk.
+- **Why G3 `gps.default.so` `DT_NEEDED` persistence (`AnalG3N`) does not apply directly to N3 `01.00.0900` (PROVEN):** Live read-only inspection of N3's `/vendor/lib64/gps.default.so` (`130,936 B`) shows **no unused `libandroid_net.so` `DT_NEEDED` entry** (only 10 core libs: `libc`, `liblog`, `libcutils`, `libhardware`, `libutils`, `libz`, `libduml_util`, `libc++`, `libm`, `libdl`), and Enforcing SELinux blocks `mkdir /vendor/odji`. Patching a `dji_sys`-loaded library also carries high brick risk on N3 (no recovery partition).
 
 ### 3.3 Startup Sequencing & `pc-display.lock` Race Fix
 - `pc_display.c`'s `acquire_lock()` uses `open("/data/local/tmp/odji/pc-display.lock", O_CREAT | O_EXCL | O_WRONLY, 0666)` — checking file existence only (no `flock()`, no PID check) and unlinking only in `mod_exit()`.
@@ -68,10 +69,17 @@ This document records the complete engineering investigation conducted on **DJI 
 - `-fps_mode passthrough` triggered non-monotonic DTS muxer warnings on raw H.264 output; `-fps_mode vfr` eliminates warnings with zero CFR buffering.
 - Although `qsv-zc` (`ddagrab → hwmap=derive_device=qsv → vpp_qsv → h264_qsv`) runs 100% zero-copy on Adapter 0, `h264_qsv` introduced ~70 ms of extra internal latency (`120+ ms` total) compared to NVIDIA `h264_nvenc` ULL (`38–52 ms` total).
 
+### 3.5 Direct DUSS HAL `VDEC → VIDEO0` Zero-Copy Receiver (`n3_video0_rx`, PROVEN)
+- Clean-room MIT standalone AArch64 binary ([n3_video0_rx.c](file:///C:/Development/OpenN3Display/device/video0-rx/n3_video0_rx.c)) that bypasses OpenMAX IL `extra_blending` completely by driving `/dev/ion0`, `/dev/vdec0` (`no_reorder=1`, `stride_align=256`), and `/dev/dji_display` (`VOP 0`, `plane 4` `VIDEO0`) directly via `libduml_hal.so` and `libduml_vcodec.so`.
+- **Live N3 Measurements:**
+  - **Throughput & Stability:** `1,141 / 1,141` frames decoded and scanned out at **`60.26 fps`**, **`0` errors**, **`2–5 ms`** VC8000D hardware decode time per 1080p frame.
+  - **FIFO Backlog Control (`--max-queued`):** With `--max-queued 2`, `v0.log` confirmed `push=643, pop=642` (**only 1 frame in flight**, 0 frames of extra display queue); default `--max-queued 3` maintains smooth 60 fps while capping startup bursts.
+  - **Proven Latency Floor (`~38–55 ms` on both Optimus and dedicated RTX MUX):** With the goggles side now proven at its physical 60 Hz floor (**~10–22 ms**: `0.14 ms` TCP + `2–5 ms` VC8000D + `0–16.7 ms` 60 Hz scanout phase), the remaining `~25–35 ms` is entirely on the Windows FFmpeg host (`ddagrab` + `hwdownload`/`hwupload_cuda` + `h264_nvenc` + pipe). FFmpeg 9.1's `scale_d3d11` failed with both `:format=nv12` (`80070057`) and bare BGRA (`Unsupported pixel format: (null)`), and `hwmap=derive_device=cuda` returned `Function not implemented`, confirming `hwupload_cuda,scale_cuda` is the best FFmpeg pipeline.
+  - **Key Architectural Advantage:** Runs purely from `/data/local/tmp/odji/n3_video0_rx` (`22 KB`) with **ZERO `/vendor` writes**, **ZERO `LD_PRELOAD`**, and **ZERO brick risk** — making it the default receiver backend in `OpenN3Display`.
+
 ---
 
 ## 4. Future Direction (Going Below 38 ms)
 
-Two paths remain if someone wants to push toward `~25–30 ms`:
-1. **dGPU-direct / MUX-switched native DXGI→NVENC:** On desktop PCs (or MUX-switched laptops where NVIDIA owns the display output), a native DXGI Desktop Duplication → D3D11 NVENC sender eliminates the `hwdownload`→RAM→`hwupload_cuda` copy and FFmpeg pipe (~3–8 ms gain).
-2. **Direct `/dev/dji_display` HAL (tinkerglass-style):** Bypassing `OMX.dji.iv_renderer.yuv.extra_blending` and submitting non-tunneled `vc8000d` NV12 buffers directly to the VOP display plane could save ~10–15 ms, at significantly higher engineering effort and display-compositor stability risk.
+Because `n3_video0_rx` has already reduced the N3 goggles side to its **~10–22 ms** physical 60 Hz floor, the only remaining way to push glass-to-glass latency toward **`~20–30 ms`** is on the **Windows host**:
+- Replace the external `ffmpeg.exe` subprocess with a **native C++ DXGI Desktop Duplication → D3D11 NVENC SDK** sender (eliminating `hwdownload`→RAM→`hwupload_cuda`, FFmpeg muxer buffering, and stdout pipe copies — estimated ~10–15 ms savings on a dedicated-GPU display).

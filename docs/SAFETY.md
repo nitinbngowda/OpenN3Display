@@ -1,6 +1,8 @@
 # Safety, Backups & Recovery
 
-DJI Goggles N3 `/vendor` is boot-critical (its `fstab` mounts `/data`, `/blackbox`, and `/cache`). Follow every rule below strictly.
+> **Good news:** OpenN3Display's default **`VIDEO0 Zero-Copy` backend (`n3_video0_rx`)** runs 100% from `/data/local/tmp/odji/` and makes **ZERO writes to `/vendor` or any persistent partition**. A reboot leaves zero trace on your goggles.
+
+The rules below apply if you choose to use the optional legacy **`OMX` backend** (`/vendor/mod_pc_display_exp.so`). DJI Goggles N3 `/vendor` is boot-critical (its `fstab` mounts `/data`, `/blackbox`, and `/cache`). Follow every rule strictly.
 
 ---
 
@@ -15,14 +17,14 @@ DJI Goggles N3 `/vendor` is boot-critical (its `fstab` mounts `/data`, `/blackbo
 
 ---
 
-## Atomic `/vendor` Push Protocol
+## Atomic `/vendor` Push Protocol & Built-In Safety Guards
 
-OpenN3Display delegates `/vendor/mod_pc_display_exp.so` installation to OpenDJI's `vendor_push.py` two-domain atomic procedure:
-1. Pre-flight: verify `vendor.img` + `vendor_2.img` SHA-256 against `manifest.json`, `/vendor` is `ro`, stock UI is up, battery `>= 40%`.
-2. Stage bytes to `/data/dji/.vendor_push_stage` via `adb push`.
-3. `su`: `mount -o remount,rw /vendor`.
-4. `dji_services`: `cp` to `/vendor/.mod_pc_display_exp.so.vendor_push_tmp` → `sync` → atomic `mv` → `chmod 755` → `sync` → `md5sum` → remove stage file.
-5. `su`: verify device MD5 == host MD5, verify stock mods unchanged, and `mount -o remount,ro /vendor`.
+OpenN3Display enforces five automated safety guards before any `/vendor` write:
+1. **Offline ELF64/AArch64 Validation (`elf_validate.py`):** Verifies `ELF64`, little-endian, `AArch64`, `ET_DYN`, no `PT_INTERP`/`DF_1_PIE`, and exported `odji_mod_entry` before any ADB or `/vendor` I/O.
+2. **Fail-Closed Active-Mapping Guard (`find_mapped_pids`):** Refuses to replace or delete `/vendor/mod_pc_display_exp.so` if any live process maps it (or if `/proc` inspection fails), preventing `mount -o remount,ro /vendor` `EBUSY` failures.
+3. **Existing-Mod Skip Check:** If `/vendor/mod_pc_display_exp.so` already exists with the exact bundled MD5, `/vendor` is not touched at all.
+4. **Atomic Read-Only Backup (`backup_vendor_partitions`):** Streams `vendor` and `vendor_2` via `adb exec-out` to `.tmp` files, verifies SHA-256 against the device, and atomically replaces `vendor.img`, `vendor_2.img`, and `manifest.json`.
+5. **Exception-Safe Two-Domain Push (`vendor_push.py`):** Pre-flight (backups OK, `/vendor` `ro`, stock UI up, battery `>= 40%`) → stage to `/data/dji/.vendor_push_stage` → `su` `remount,rw` → `dji_services` atomic `cp → sync → mv → chmod 755 → sync → md5sum` → `su` verify MD5 + stock mods unchanged → `finally: mount -o remount,ro /vendor`.
 
 ---
 
