@@ -13,10 +13,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Run C AU parser & fake-OMX host tests
+      - name: Run C AU parser & fake-OMX host tests (with ASan + UBSan)
         run: |
-          bash device/pc-display/test_host.sh
-          bash device/pc-display/test_pc_omx.sh
+          CFLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" bash device/pc-display/test_host.sh
+          CFLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" bash device/pc-display/test_pc_omx.sh
 
   test-and-build:
     runs-on: windows-latest
@@ -40,6 +40,13 @@ jobs:
       - name: Build OpenN3Display.exe
         shell: pwsh
         run: .\build_exe.ps1
+
+      - name: Verify built executable artifact
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "dist\OpenN3Display.exe")) { throw "Missing dist\OpenN3Display.exe" }
+          if ((Get-Item "dist\OpenN3Display.exe").Length -lt 5MB) { throw "Unexpectedly small exe" }
+          python -m openn3display --help | Out-Null
 
       - name: Upload Windows Executable Artifact
         uses: actions/upload-artifact@v4

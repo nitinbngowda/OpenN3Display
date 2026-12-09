@@ -80,11 +80,11 @@ class DeviceController:
         except Exception:
             return False
 
-    def find_mapped_pids(self, remote_path: str) -> list[str]:
-        """Return ``pid:comm`` entries for any live device process that maps ``remote_path``.
+    def find_mapped_pids(self, remote_path: str) -> tuple[bool, list[str], str]:
+        """Inspect live device processes mapping ``remote_path``.
 
-        Used before replacing or deleting a file on ``/vendor`` to avoid unlinking an
-        in-use shared library and causing ``mount -o remount,ro /vendor`` to fail with EBUSY.
+        Returns ``(ok, pid_comms, err)``. Fails closed (``ok=False``) if ADB or the
+        shell check fails so callers never proceed blindly with ``/vendor`` writes.
         """
         cmd = (
             f'for m in /proc/[0-9]*/maps; do '
@@ -93,10 +93,13 @@ class DeviceController:
             f'c=$(cat "/proc/$p/comm" 2>/dev/null || echo "?"); '
             f'echo "$p:$c"; fi; done'
         )
-        res = self.shell(cmd, timeout=10.0)
+        try:
+            res = self.shell(cmd, timeout=10.0)
+        except Exception as exc:
+            return False, [], f"failed checking active mappings: {exc}"
         if res.returncode != 0:
-            return []
-        return [line.strip() for line in res.stdout.splitlines() if line.strip()]
+            return False, [], f"mapping check failed (rc={res.returncode}): {res.stderr or res.stdout}".strip()
+        return True, [line.strip() for line in res.stdout.splitlines() if line.strip()], ""
 
     def query_status(self) -> DeviceStatus:
         st = DeviceStatus()

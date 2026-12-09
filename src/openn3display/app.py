@@ -491,7 +491,10 @@ class OpenN3DisplayApp(ctk.CTk):
         preset = PRESETS.get(name)
         if not preset:
             return
-        cur = self._collect_cfg_from_ui()
+        try:
+            cur = self._collect_cfg_from_ui()
+        except Exception:
+            cur = self.cfg
         merged = cur.to_dict()
         merged.update({k: v for k, v in preset.items() if k != "omx"})
         merged["omx"].update(preset.get("omx", {}))
@@ -582,6 +585,9 @@ class OpenN3DisplayApp(ctk.CTk):
         def wrapper() -> None:
             try:
                 fn()
+            except Exception as exc:
+                self._log(f"ERROR ({badge}): {exc}")
+                self._safe_after(0, lambda e=str(exc), b=badge: messagebox.showerror(b, e))
             finally:
                 self._op_lock.release()
                 self._safe_after(0, lambda: (
@@ -644,11 +650,18 @@ class OpenN3DisplayApp(ctk.CTk):
         threading.Thread(target=work, daemon=True).start()
 
     def _on_assign_rndis(self) -> None:
-        ok, msg = DeviceController(self.cfg).assign_windows_rndis_ip()
-        self._log(msg)
-        if not ok:
-            messagebox.showwarning("RNDIS IP Assignment", msg)
-        self._refresh_status_async()
+        try:
+            cfg = self._collect_cfg_from_ui()
+        except Exception:
+            cfg = self.cfg
+
+        def work() -> None:
+            ok, msg = DeviceController(cfg, on_log=self._log).assign_windows_rndis_ip()
+            self._log(msg)
+            if not ok:
+                self._safe_after(0, lambda m=msg: messagebox.showwarning("RNDIS IP Assignment", m))
+
+        self._run_serialized_device_op("ASSIGNING RNDIS IP...", work)
 
     def _on_pull_device_logs(self) -> None:
         cfg = self._collect_cfg_from_ui()
@@ -708,13 +721,13 @@ class OpenN3DisplayApp(ctk.CTk):
             "Confirm /vendor Write",
             "This will atomically install /vendor/mod_pc_display_exp.so using OpenDJI's vendor_push.py "
             "(leaving stock /vendor/mod_pc_display.so and /vendor/mod_display_hook.so untouched).\n\n"
-            "Confirm goggles battery >= 40% and USB cable is secure?",
+            "Have you verified goggles battery is >= 40% on the goggles display and USB cable is secure?",
         ):
             return
         cfg = self._collect_cfg_from_ui()
 
         def work() -> None:
-            ok, msg = ModManager(cfg, on_log=self._log).install_experimental_mod()
+            ok, msg = ModManager(cfg, on_log=self._log).install_experimental_mod(allow_unknown_battery=True)
             out = ("SUCCESS: " if ok else "FAILED: ") + msg
             self._safe_after(0, lambda o=out: self._set_textbox(self.txt_mod, o))
 
@@ -745,7 +758,7 @@ class OpenN3DisplayApp(ctk.CTk):
         if self._stream_worker:
             self._stream_worker.stop()
         if self._stream_thread and self._stream_thread.is_alive():
-            self._stream_thread.join(timeout=4.0)
+            self._stream_thread.join(timeout=12.0)
         self.destroy()
 
 

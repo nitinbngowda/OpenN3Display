@@ -119,6 +119,9 @@ def main(argv: list[str] | None = None) -> int:
         except KeyboardInterrupt:
             worker.stop()
             stats = None
+        except Exception as exc:
+            print(f"ERROR: stream failed: {exc}", file=sys.stderr)
+            return 1
         finally:
             if started_device:
                 dev.restore_stock_ui()

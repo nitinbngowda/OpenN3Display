@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 import json
+import math
 from pathlib import Path
 import re
 from typing import Literal
@@ -97,10 +98,10 @@ class StreamConfig:
             raise ValueError(f"Invalid bufsize format: {self.bufsize!r} (expected e.g. '400K')")
         if self.gop < 1 or self.gop > 600:
             raise ValueError("GOP must be between 1 and 600")
-        if self.duration_sec < 0:
-            raise ValueError("duration_sec must be >= 0")
-        if not (5 <= self.listen_timeout_sec <= 300):
-            raise ValueError("listen_timeout_sec must be between 5 and 300")
+        if not math.isfinite(self.duration_sec) or self.duration_sec < 0:
+            raise ValueError("duration_sec must be a finite number >= 0")
+        if not math.isfinite(self.listen_timeout_sec) or not (5 <= self.listen_timeout_sec <= 300):
+            raise ValueError("listen_timeout_sec must be a finite number between 5 and 300")
         self.omx.validate()
 
     def to_dict(self) -> dict:

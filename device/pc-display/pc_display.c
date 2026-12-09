@@ -137,6 +137,10 @@ static void *worker(void *arg)
     const char *rel = getenv("ODJI_PC_DISPLAY_RELEASE");
     if (rel && rel[0] == '1' && omx_want) {
         pid_t c = fork();
+        if (c < 0) {
+            logline("release: fork failed (%d)", errno);
+            return NULL;
+        }
         if (c > 0) {
             logline("release: parent waits for the child");
             for (;;) pause();

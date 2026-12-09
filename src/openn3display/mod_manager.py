@@ -119,8 +119,10 @@ class ModManager:
         if st.adb_ok and not st.vendor_is_ro:
             blockers.append(f"/vendor is not mounted ro: {st.vendor_mount}")
         if st.adb_ok:
-            mapped = self.dev.find_mapped_pids(REMOTE_EXP_SO)
-            if mapped:
+            map_ok, mapped, map_err = self.dev.find_mapped_pids(REMOTE_EXP_SO)
+            if not map_ok:
+                blockers.append(f"Could not verify active mappings for {REMOTE_EXP_SO}: {map_err}")
+            elif mapped:
                 blockers.append(
                     f"{REMOTE_EXP_SO} is currently mapped by {', '.join(mapped)} — "
                     "stop stream / restore stock UI before modifying /vendor"
@@ -177,21 +179,24 @@ class ModManager:
             dev_sha = r_sha.stdout.strip().split()[0].lower()
 
             out_img = bdir / f"{name}.img"
-            self._log(f"Streaming {dev_node} -> {out_img} (zero writes to goggles)...")
+            tmp_img = bdir / f".{name}.img.tmp"
+            self._log(f"Streaming {dev_node} -> {tmp_img.name} (zero writes to goggles)...")
             flags = 0x08000000 if sys.platform == "win32" else 0  # CREATE_NO_WINDOW
             import subprocess
 
-            proc = subprocess.Popen(
-                [self.dev.adb_exe, "exec-out", f"dd if={dev_node} bs=1048576 2>/dev/null"],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                creationflags=flags,
-            )
+            proc: subprocess.Popen | None = None
             h = hashlib.sha256()
             total = 0
+            err_b = b""
             try:
+                proc = subprocess.Popen(
+                    [self.dev.adb_exe, "exec-out", f"dd if={dev_node} bs=1048576 2>/dev/null"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    creationflags=flags,
+                )
                 assert proc.stdout is not None
-                with out_img.open("wb") as f:
+                with tmp_img.open("wb") as f:
                     while True:
                         chunk = proc.stdout.read(262144)
                         if not chunk:
@@ -199,27 +204,51 @@ class ModManager:
                         f.write(chunk)
                         h.update(chunk)
                         total += len(chunk)
+                    f.flush()
                 _, err_b = proc.communicate(timeout=30.0)
             except Exception as exc:
-                proc.kill()
+                if proc is not None:
+                    try:
+                        proc.kill()
+                        proc.communicate(timeout=5.0)
+                    except Exception:
+                        pass
+                try:
+                    if tmp_img.exists():
+                        tmp_img.unlink()
+                except OSError:
+                    pass
                 return False, f"Backup stream interrupted for {name}: {exc}"
 
             if proc.returncode != 0 or total == 0:
+                try:
+                    if tmp_img.exists():
+                        tmp_img.unlink()
+                except OSError:
+                    pass
                 return False, f"Backup dump failed for {name} (rc={proc.returncode}, bytes={total}): {err_b.decode('utf-8', 'replace')}"
             host_sha = h.hexdigest().lower()
             if host_sha != dev_sha:
+                try:
+                    if tmp_img.exists():
+                        tmp_img.unlink()
+                except OSError:
+                    pass
                 return False, f"Backup SHA-256 mismatch for {name}: device={dev_sha[:12]} host={host_sha[:12]}"
 
+            tmp_img.replace(out_img)
             parts[name] = {"size": total, "sha256": host_sha}
             backed_up.append(f"{name}.img ({total // (1024 * 1024)} MiB, sha256={host_sha[:12]})")
 
-        manifest_path.write_text(json.dumps(manifest, indent=1) + "\n", encoding="utf-8")
+        tmp_manifest = bdir / ".manifest.json.tmp"
+        tmp_manifest.write_text(json.dumps(manifest, indent=1) + "\n", encoding="utf-8")
+        tmp_manifest.replace(manifest_path)
         self._log(f"Saved verified vendor backup manifest: {manifest_path}")
         return True, "Backed up & verified: " + ", ".join(backed_up)
 
-    def install_experimental_mod(self, force: bool = False) -> tuple[bool, str]:
+    def install_experimental_mod(self, force: bool = False, allow_unknown_battery: bool = False) -> tuple[bool, str]:
         """Atomically install `mod_pc_display_exp.so` to `/vendor/mod_pc_display_exp.so` and verify."""
-        pf = self.preflight(require_battery_known=False)
+        pf = self.preflight(require_battery_known=not allow_unknown_battery)
         if not pf.ok:
             return False, "Pre-flight blocked: " + "; ".join(pf.blockers)
 
@@ -300,7 +329,9 @@ class ModManager:
 
     def remove_experimental_mod(self) -> tuple[bool, str]:
         """Safely remove only `/vendor/mod_pc_display_exp.so` and remount `/vendor` read-only."""
-        mapped = self.dev.find_mapped_pids(REMOTE_EXP_SO)
+        map_ok, mapped, map_err = self.dev.find_mapped_pids(REMOTE_EXP_SO)
+        if not map_ok:
+            return False, f"Refused removal: could not verify active mappings ({map_err})"
         if mapped:
             return (
                 False,

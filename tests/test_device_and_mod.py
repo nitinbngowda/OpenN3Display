@@ -117,7 +117,7 @@ def test_mod_manager_remounts_ro_on_unexpected_exception(monkeypatch, tmp_path: 
         warnings=[],
         blockers=[],
     )
-    monkeypatch.setattr(mgr, "preflight", lambda require_battery_known=False: fake_pf)
+    monkeypatch.setattr(mgr, "preflight", lambda require_battery_known=True: fake_pf)
 
     remount_cmds: list[str] = []
     monkeypatch.setattr(mgr.dev, "shell", lambda cmd, timeout=20.0: (remount_cmds.append(cmd), _cp(0))[1])
@@ -269,7 +269,7 @@ def test_mod_manager_preflight_blocks_bad_elf_and_active_mapping(monkeypatch, tm
             battery_percent=80,
         ),
     )
-    monkeypatch.setattr(mgr.dev, "find_mapped_pids", lambda _p: ["5236:dji_glasses"])
+    monkeypatch.setattr(mgr.dev, "find_mapped_pids", lambda _p: (True, ["5236:dji_glasses"], ""))
 
     pf = mgr.preflight()
     assert pf.ok is False
@@ -280,13 +280,60 @@ def test_mod_manager_preflight_blocks_bad_elf_and_active_mapping(monkeypatch, tm
 def test_mod_manager_remove_refuses_when_mapped(monkeypatch):
     mgr = ModManager(StreamConfig())
     shell_calls: list[str] = []
-    monkeypatch.setattr(mgr.dev, "find_mapped_pids", lambda _p: ["5236:odji_pcd"])
+    monkeypatch.setattr(mgr.dev, "find_mapped_pids", lambda _p: (True, ["5236:odji_pcd"], ""))
     monkeypatch.setattr(mgr.dev, "shell", lambda cmd, timeout=20.0: (shell_calls.append(cmd), _cp(0))[1])
 
     ok, msg = mgr.remove_experimental_mod()
     assert ok is False
     assert "EBUSY" in msg
     assert shell_calls == []
+
+
+def test_mod_manager_fails_closed_when_mapping_check_errors(monkeypatch, tmp_path: Path):
+    mgr = ModManager(StreamConfig(backup_dir=str(tmp_path), opendji_root=str(tmp_path)))
+    monkeypatch.setattr(mgr.dev, "find_mapped_pids", lambda _p: (False, [], "adb offline"))
+
+    ok, msg = mgr.remove_experimental_mod()
+    assert ok is False
+    assert "could not verify active mappings" in msg
+
+
+def test_config_rejects_nan_and_inf_durations():
+    for bad in (float("nan"), float("inf"), -float("inf")):
+        with pytest.raises(ValueError, match="finite"):
+            StreamConfig(duration_sec=bad).validate()
+        with pytest.raises(ValueError, match="finite"):
+            StreamConfig(listen_timeout_sec=bad).validate()
+
+
+def test_split_aus_bounds_junk_without_aud():
+    from openn3display.streamer import AUD, split_aus
+
+    buf = bytearray(b"junk" * 10000)
+    assert split_aus(buf, flush=False) == []
+    assert len(buf) == len(AUD) - 1
+    assert split_aus(buf, flush=True) == []
+    assert len(buf) == 0
+
+
+def test_install_blocks_unknown_battery_by_default(monkeypatch, tmp_path: Path):
+    mgr = ModManager(StreamConfig(backup_dir=str(tmp_path), opendji_root=str(tmp_path)))
+    monkeypatch.setattr(
+        mgr.dev,
+        "query_status",
+        lambda: DeviceStatus(
+            adb_ok=True,
+            glasses_service_prop="1",
+            init_svc_state="running",
+            mailbox_0x1c00=True,
+            vendor_is_ro=True,
+            battery_percent=None,
+        ),
+    )
+    monkeypatch.setattr(mgr.dev, "find_mapped_pids", lambda _p: (True, [], ""))
+    ok, msg = mgr.install_experimental_mod()
+    assert ok is False
+    assert "Battery %" in msg
 
 
 def test_mod_manager_skips_push_when_already_installed_same_md5(monkeypatch):
@@ -301,7 +348,7 @@ def test_mod_manager_skips_push_when_already_installed_same_md5(monkeypatch):
         warnings=[],
         blockers=[],
     )
-    monkeypatch.setattr(mgr, "preflight", lambda require_battery_known=False: fake_pf)
+    monkeypatch.setattr(mgr, "preflight", lambda require_battery_known=True: fake_pf)
     monkeypatch.setattr(mgr.dev, "sync_launcher_script", lambda: (True, "Synced"))
 
     ok, msg = mgr.install_experimental_mod()
@@ -321,7 +368,7 @@ def test_mod_manager_refuses_overwrite_when_different_md5_without_force(monkeypa
         warnings=[],
         blockers=[],
     )
-    monkeypatch.setattr(mgr, "preflight", lambda require_battery_known=False: fake_pf)
+    monkeypatch.setattr(mgr, "preflight", lambda require_battery_known=True: fake_pf)
 
     ok, msg = mgr.install_experimental_mod(force=False)
     assert ok is False

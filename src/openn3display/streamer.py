@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 import csv
 from dataclasses import dataclass
 import os
@@ -17,6 +18,7 @@ from .config import StreamConfig
 from .paths import find_ffmpeg
 
 AUD = b"\x00\x00\x00\x01\x09"
+MAX_PENDING_BUF_BYTES = 4 * 1024 * 1024
 
 
 @dataclass
@@ -59,10 +61,16 @@ def split_aus(buf: bytearray, flush: bool = False) -> list[bytes]:
     """Extract all complete AUD-delimited Annex-B access units in-place from `buf`.
 
     When `flush=True` (EOF), also emits the final trailing AU if present.
+    Bounds junk bytes when no AUD start code is present so memory cannot grow unbounded.
     """
     aus: list[bytes] = []
     p0 = buf.find(AUD)
     if p0 < 0:
+        if flush:
+            buf.clear()
+        elif len(buf) > len(AUD) - 1:
+            # Keep only the last 4 bytes in case an AUD straddles the chunk boundary
+            del buf[: -(len(AUD) - 1)]
         return aus
     while True:
         p1 = buf.find(AUD, p0 + 5)
@@ -75,6 +83,9 @@ def split_aus(buf: bytearray, flush: bool = False) -> list[bytes]:
         buf.clear()
     elif p0 > 0:
         del buf[:p0]
+    if not flush and len(buf) > MAX_PENDING_BUF_BYTES:
+        # Guard against malformed stream with one AUD followed by unbounded non-AUD bytes
+        del buf[: -(len(AUD) - 1)]
     return aus
 
 
@@ -260,6 +271,8 @@ class StreamWorker:
 
         sock: socket.socket | None = None
         proc: subprocess.Popen | None = None
+        stderr_lines: deque[str] = deque(maxlen=32)
+        stderr_thread: threading.Thread | None = None
         csv_f = None
         stats = StreamStats()
         buf = bytearray()
@@ -291,6 +304,18 @@ class StreamWorker:
             )
             self._proc = proc
             assert proc.stdout is not None
+            if proc.stderr is not None:
+                def _drain_stderr(stream=proc.stderr) -> None:
+                    try:
+                        for raw in iter(stream.readline, b""):
+                            line = raw.decode("utf-8", "replace").strip()
+                            if line:
+                                stderr_lines.append(line)
+                    except OSError:
+                        pass
+
+                stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
+                stderr_thread.start()
             fd = proc.stdout.fileno()
 
             while not self._stop.is_set():
@@ -356,15 +381,22 @@ class StreamWorker:
                     csv_f.close()
                 except OSError:
                     pass
-            err = b""
             if proc is not None:
                 if proc.poll() is None:
                     proc.terminate()
                 try:
-                    _, err = proc.communicate(timeout=3)
+                    proc.wait(timeout=3)
                 except subprocess.TimeoutExpired:
                     proc.kill()
-                    _, err = proc.communicate()
+                    proc.wait(timeout=3)
+                for pipe in (proc.stdout, proc.stderr):
+                    if pipe is not None:
+                        try:
+                            pipe.close()
+                        except OSError:
+                            pass
+            if stderr_thread is not None:
+                stderr_thread.join(timeout=1.0)
             if sock is not None:
                 try:
                     sock.close()
@@ -372,10 +404,8 @@ class StreamWorker:
                     pass
             self._sock = None
             self._proc = None
-            if err:
-                txt = err.decode("utf-8", "replace").strip()
-                if txt:
-                    self._log(f"ffmpeg stderr: {txt}")
+            if stderr_lines:
+                self._log("ffmpeg stderr: " + " | ".join(stderr_lines))
 
         if self.on_stats:
             self.on_stats(StreamStats(**stats.__dict__))

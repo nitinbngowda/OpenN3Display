@@ -43,9 +43,9 @@ struct pc_omx {
     int sub_busy[PC_OMX_SUB_BUF];
     int sub_i;
 
-    volatile int dec_state_ok, dec_err;
-    volatile int sink_state_ok, sink_err;
-    volatile unsigned long empty_calls, sink_empty;
+    int dec_state_ok, dec_err;
+    int sink_state_ok, sink_err;
+    unsigned long empty_calls, sink_empty;
 
     int tunnel;
     int ready;
@@ -97,11 +97,11 @@ static OMX_ERRORTYPE cb_event(OMX_HANDLETYPE h, OMX_PTR app, OMX_EVENTTYPE e,
     (void)d2;
     (void)ed;
     if (e == OMX_EventCmdComplete && d1 == OMX_CommandStateSet) {
-        if (h == o->dec) o->dec_state_ok = 1;
-        else o->sink_state_ok = 1;
+        if (h == o->dec) __atomic_store_n(&o->dec_state_ok, 1, __ATOMIC_RELEASE);
+        else __atomic_store_n(&o->sink_state_ok, 1, __ATOMIC_RELEASE);
     } else if (e == OMX_EventError) {
-        if (h == o->dec) o->dec_err = (int)d1;
-        else o->sink_err = (int)d1;
+        if (h == o->dec) __atomic_store_n(&o->dec_err, (int)d1, __ATOMIC_RELEASE);
+        else __atomic_store_n(&o->sink_err, (int)d1, __ATOMIC_RELEASE);
         plog(o, "%s event error %d", h == o->dec ? "dec" : "sink", (int)d1);
     }
     return OMX_ErrorNone;
@@ -138,18 +138,18 @@ static OMX_CALLBACKTYPE g_cbs = { cb_event, cb_empty, cb_fill };
 static int wait_state(pc_omx_t *o, OMX_HANDLETYPE h, int sink, OMX_STATETYPE st,
                       int timeout_ms)
 {
-    volatile int *ok = sink ? &o->sink_state_ok : &o->dec_state_ok;
-    volatile int *err = sink ? &o->sink_err : &o->dec_err;
-    *ok = 0;
-    *err = 0;
+    int *ok = sink ? &o->sink_state_ok : &o->dec_state_ok;
+    int *err = sink ? &o->sink_err : &o->dec_err;
+    __atomic_store_n(ok, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(err, 0, __ATOMIC_RELAXED);
     OMX_ERRORTYPE e = o->api->SendCommand(h, OMX_CommandStateSet, st, NULL);
     if (e != OMX_ErrorNone) {
         plog(o, "state %d send failed: %d", (int)st, (int)e);
         return -1;
     }
     for (int i = 0; i < timeout_ms / 10; i++) {
-        if (*ok) return 0;
-        if (*err) return -1;
+        if (__atomic_load_n(ok, __ATOMIC_ACQUIRE)) return 0;
+        if (__atomic_load_n(err, __ATOMIC_ACQUIRE)) return -1;
         usleep(10 * 1000);
     }
     plog(o, "%s state %d timeout", sink ? "sink" : "dec", (int)st);
@@ -528,7 +528,8 @@ int pc_omx_ready(const pc_omx_t *o)
 static int wait_in(pc_omx_t *o)
 {
     for (int i = 0; i < 50; i++) {
-        if ((long)(o->sent - o->empty_calls) < (long)o->n_in) return 0;
+        unsigned long done = __atomic_load_n(&o->empty_calls, __ATOMIC_ACQUIRE);
+        if ((long)(o->sent - done) < (long)o->n_in) return 0;
         usleep(2 * 1000);
     }
     return -1;
