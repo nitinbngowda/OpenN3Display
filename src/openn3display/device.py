@@ -14,7 +14,7 @@ import time
 from typing import Callable
 
 from .config import StreamConfig
-from .paths import bundled_launcher_sh, find_adb
+from .paths import bundled_launcher_sh, find_adb, find_ffmpeg
 
 DEVICE_SCRATCH = "/data/local/tmp/odji"
 DEVICE_LAUNCHER = f"{DEVICE_SCRATCH}/run_pcd_exp.sh"
@@ -300,12 +300,85 @@ class DeviceController:
         ui_out = self.shell(f"tail -n 30 {DEVICE_UI_OUT} 2>&1").stdout.strip()
         return pc_log, ui_out
 
-    def assign_windows_rndis_ip(self, adapter_name: str = "Ethernet 4", ip: str = "192.168.60.1") -> tuple[bool, str]:
-        """Assign static RNDIS host IP on Windows (requires Administrator privileges)."""
+    def detect_usb_goggles(self) -> bool:
+        """Read-only check for DJI Goggles N3 (VID 2CA3, PID 0020) on USB."""
+        if sys.platform == "win32":
+            r = self._run(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-Command",
+                    "(Get-PnpDevice -PresentOnly | Where-Object { $_.InstanceId -match 'VID_2CA3&PID_0020' }).Count",
+                ],
+                timeout=8.0,
+            )
+            if r.returncode == 0:
+                try:
+                    return int(r.stdout.strip() or "0") > 0
+                except ValueError:
+                    return False
+        return False
+
+    def find_rndis_adapter_name(self) -> str | None:
+        """Dynamically find the Windows Remote NDIS adapter name for the goggles."""
+        if sys.platform != "win32":
+            return None
         r = self._run(
-            ["netsh", "interface", "ip", "set", "address", f"name={adapter_name}", "static", ip, "255.255.255.0"],
+            [
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                "$a = Get-NetAdapter | Where-Object { $_.InterfaceDescription -match 'Remote NDIS' }; "
+                "$up = $a | Where-Object { $_.Status -eq 'Up' } | Select-Object -First 1; "
+                "if ($up) { $up.Name } elseif ($a) { ($a | Select-Object -First 1).Name }",
+            ],
+            timeout=8.0,
+        )
+        if r.returncode == 0 and r.stdout.strip():
+            return r.stdout.strip().splitlines()[0].strip()
+        return None
+
+    def check_ffmpeg_nvenc(self) -> tuple[bool, bool, str]:
+        """Check whether FFmpeg is reachable and exposes h264_nvenc."""
+        ff = find_ffmpeg(self.cfg.ffmpeg_path)
+        try:
+            rv = self._run([ff, "-version"], timeout=8.0)
+        except Exception as exc:
+            return False, False, str(exc)
+        if rv.returncode != 0:
+            return False, False, (rv.stderr or rv.stdout or "ffmpeg failed").strip()
+        first_line = (rv.stdout.splitlines() or ["ffmpeg ok"])[0].strip()
+        re_enc = self._run([ff, "-hide_banner", "-encoders"], timeout=8.0)
+        has_nvenc = re_enc.returncode == 0 and ("h264_nvenc" in re_enc.stdout)
+        return True, has_nvenc, first_line
+
+    def assign_windows_rndis_ip(
+        self,
+        adapter_name: str | None = None,
+        ip: str = "192.168.60.1",
+        elevate: bool = True,
+    ) -> tuple[bool, str]:
+        """Assign static RNDIS host IP on Windows (auto-detects adapter, supports UAC elevation)."""
+        name = adapter_name or self.find_rndis_adapter_name()
+        if not name:
+            return False, "No Remote NDIS adapter found — connect powered-on goggles via USB first."
+
+        if sys.platform == "win32" and elevate:
+            import ctypes
+
+            params = f'interface ip set address name="{name}" static {ip} 255.255.255.0'
+            rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", "netsh", params, None, 0)
+            if rc <= 32:
+                return False, f"UAC elevation cancelled or failed (code={rc}) for adapter '{name}'."
+            time.sleep(1.5)
+            ping_ok = self.ping_host()
+            suffix = " (ping 192.168.60.2 OK)" if ping_ok else " (wait 2s and click Refresh)"
+            return True, f"Requested {ip}/24 on '{name}'{suffix}"
+
+        r = self._run(
+            ["netsh", "interface", "ip", "set", "address", f"name={name}", "static", ip, "255.255.255.0"],
             timeout=10.0,
         )
         if r.returncode != 0:
             return False, (r.stderr or r.stdout or "Run as Administrator to assign static IP").strip()
-        return True, f"Assigned {ip}/24 to {adapter_name}"
+        return True, f"Assigned {ip}/24 to '{name}'"

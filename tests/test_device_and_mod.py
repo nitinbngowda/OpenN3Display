@@ -146,3 +146,38 @@ def test_stream_worker_cleans_up_on_bad_csv_path(tmp_path: Path):
         worker.run()
     assert worker._proc is None
     assert worker._sock is None
+
+
+def test_find_rndis_adapter_and_assign_ip(monkeypatch):
+    dev = DeviceController(StreamConfig())
+    calls: list[list[str]] = []
+
+    def fake_run(cmd: list[str], timeout: float = 20.0):
+        calls.append(cmd)
+        if cmd[0] == "powershell":
+            return _cp(0, "Ethernet 7\n")
+        return _cp(0, "")
+
+    monkeypatch.setattr(dev, "_run", fake_run)
+    monkeypatch.setattr("sys.platform", "win32")
+
+    assert dev.find_rndis_adapter_name() == "Ethernet 7"
+    ok, msg = dev.assign_windows_rndis_ip(elevate=False)
+    assert ok is True
+    assert "Ethernet 7" in msg
+    assert any("name=Ethernet 7" in arg for arg in calls[-1])
+
+
+def test_check_ffmpeg_nvenc(monkeypatch):
+    dev = DeviceController(StreamConfig())
+
+    def fake_run(cmd: list[str], timeout: float = 8.0):
+        if "-version" in cmd:
+            return _cp(0, "ffmpeg version 9.1-full_build\n")
+        return _cp(0, " V..... h264_nvenc NVIDIA NVENC H.264 encoder\n")
+
+    monkeypatch.setattr(dev, "_run", fake_run)
+    ff_ok, nvenc_ok, info = dev.check_ffmpeg_nvenc()
+    assert ff_ok is True
+    assert nvenc_ok is True
+    assert "9.1" in info
