@@ -11,7 +11,9 @@ from typing import Literal
 
 EncoderMode = Literal["d3d11-nvenc", "nvenc-cpu", "qsv-zc", "testsrc2"]
 TimestampMode = Literal["real", "zero", "synthetic"]
+ReceiverBackend = Literal["video0", "omx"]
 VALID_ENCODER_MODES = ("d3d11-nvenc", "nvenc-cpu", "qsv-zc", "testsrc2")
+VALID_RECEIVER_BACKENDS = ("video0", "omx")
 _HOST_RE = re.compile(r"^[A-Za-z0-9._:-]{1,253}$")
 _RATE_RE = re.compile(r"^[1-9]\d*[kKmM]?$")
 
@@ -70,6 +72,8 @@ class StreamConfig:
     duration_sec: float = 0.0  # 0 = stream until stopped
     listen_timeout_sec: int = 60
     use_experimental_mod: bool = True
+    receiver_backend: ReceiverBackend = "video0"
+    video0_max_queued: int = 3
     auto_start_device: bool = True
     auto_enable_adb: bool = True
     ffmpeg_path: str = ""
@@ -86,6 +90,10 @@ class StreamConfig:
             raise ValueError(f"Invalid port: {self.port}")
         if self.encoder_mode not in VALID_ENCODER_MODES:
             raise ValueError(f"Unsupported encoder_mode: {self.encoder_mode!r}")
+        if self.receiver_backend not in VALID_RECEIVER_BACKENDS:
+            raise ValueError(f"Unsupported receiver_backend: {self.receiver_backend!r}")
+        if not (0 <= self.video0_max_queued <= 8):
+            raise ValueError("video0_max_queued must be between 0 and 8")
         if not (15 <= self.fps <= 240):
             raise ValueError(f"Invalid fps: {self.fps}")
         if not (320 <= self.width <= 3840) or (self.width % 2):
@@ -117,7 +125,26 @@ class StreamConfig:
 
 
 PRESETS: dict[str, dict] = {
-    "FPV Sim Low-Latency (38-52 ms, Recommended)": {
+    "FPV Sim Low-Latency (VIDEO0 Zero-Copy, No /vendor Writes)": {
+        "receiver_backend": "video0",
+        "video0_max_queued": 3,
+        "encoder_mode": "d3d11-nvenc",
+        "fps": 60,
+        "bitrate": "12M",
+        "bufsize": "400K",
+        "gop": 120,
+        "use_experimental_mod": True,
+        "omx": {
+            "disable_reorder": True,
+            "tcp_nodelay": True,
+            "in_buf": 4,
+            "main_buf": 4,
+            "skip_sub": True,
+            "ts_mode": "real",
+        },
+    },
+    "FPV Sim Low-Latency (OMX /vendor Mod, 38-52 ms)": {
+        "receiver_backend": "omx",
         "encoder_mode": "d3d11-nvenc",
         "fps": 60,
         "bitrate": "12M",

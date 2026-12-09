@@ -21,6 +21,7 @@ def main(argv: list[str] | None = None) -> int:
     p_stream.add_argument("--host", default="192.168.60.2")
     p_stream.add_argument("--port", type=int, default=5572)
     p_stream.add_argument("--mode", choices=("d3d11-nvenc", "nvenc-cpu", "qsv-zc", "testsrc2"), default="d3d11-nvenc")
+    p_stream.add_argument("--backend", choices=("video0", "omx"), default="video0", help="Goggles receiver backend (video0=zero /vendor writes, omx=/vendor mod)")
     p_stream.add_argument("--fps", type=int, default=60)
     p_stream.add_argument("--bitrate", default="12M")
     p_stream.add_argument("--bufsize", default="400K")
@@ -82,6 +83,7 @@ def main(argv: list[str] | None = None) -> int:
         cfg.host = args.host
         cfg.port = args.port
         cfg.encoder_mode = args.mode
+        cfg.receiver_backend = args.backend
         cfg.fps = args.fps
         cfg.bitrate = args.bitrate
         cfg.bufsize = args.bufsize

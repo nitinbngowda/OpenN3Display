@@ -22,6 +22,7 @@ try {
         --name "OpenN3Display" `
         --paths "src" `
         --add-data "device\prebuilt\mod_pc_display_exp.so;device\prebuilt" `
+        --add-data "device\prebuilt\n3_video0_rx;device\prebuilt" `
         --add-data "device\scripts\run_pcd_exp.sh;device\scripts" `
         --collect-all "customtkinter" `
         --collect-all "libusb_package" `
@@ -82,6 +83,7 @@ try {
 
         $ZipPath = Join-Path $Root "dist\OpenN3Display-Portable-Windows-x64.zip"
         if (Test-Path $ZipPath) { Remove-Item $ZipPath -Force }
+        Start-Sleep -Seconds 2
         Write-Host "Creating portable archive: $ZipPath..."
         Compress-Archive -Path $DistDir -DestinationPath $ZipPath -CompressionLevel Optimal
         $ZipItem = Get-Item $ZipPath

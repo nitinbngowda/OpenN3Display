@@ -14,10 +14,12 @@ import time
 from typing import Callable
 
 from .config import StreamConfig
-from .paths import bundled_launcher_sh, find_adb, find_opendji_root
+from .paths import bundled_launcher_sh, bundled_video0_rx, find_adb, find_opendji_root
 
 DEVICE_SCRATCH = "/data/local/tmp/odji"
 DEVICE_LAUNCHER = f"{DEVICE_SCRATCH}/run_pcd_exp.sh"
+DEVICE_VIDEO0_RX = f"{DEVICE_SCRATCH}/n3_video0_rx"
+DEVICE_VIDEO0_LOG = f"{DEVICE_SCRATCH}/v0.log"
 DEVICE_STOCK_LAUNCHER = "/data/dji/run_pcd.sh"
 DEVICE_BOOT_ADB = "/data/dji/boot-adb.sh"
 DEVICE_LOCK = f"{DEVICE_SCRATCH}/pc-display.lock"
@@ -284,44 +286,88 @@ class DeviceController:
 
         return False, f"Timed out after {timeout_sec:.0f}s waiting for ADB root session"
 
+    def sync_video0_binary(self) -> tuple[bool, str]:
+        """Push standalone `n3_video0_rx` to `/data/local/tmp/odji/` and verify SHA-256 (zero /vendor writes)."""
+        src = bundled_video0_rx()
+        if not src.is_file():
+            return False, f"Bundled VIDEO0 receiver missing: {src}"
+        want = hashlib.sha256(src.read_bytes()).hexdigest()
+
+        r_dir = self.shell(f"mkdir -p {DEVICE_SCRATCH}")
+        if r_dir.returncode != 0:
+            return False, f"Failed creating {DEVICE_SCRATCH}: {r_dir.stderr or r_dir.stdout}"
+
+        r_cur = self.shell(f"sha256sum {DEVICE_VIDEO0_RX} 2>/dev/null | cut -d' ' -f1")
+        if r_cur.returncode == 0 and r_cur.stdout.strip() == want:
+            return True, f"VIDEO0 receiver up to date ({want[:12]})"
+
+        r_push = self.adb("push", str(src), DEVICE_VIDEO0_RX, timeout=20.0)
+        if r_push.returncode != 0:
+            return False, f"adb push failed: {r_push.stderr or r_push.stdout}"
+        r_ch = self.shell(f"chmod 755 {DEVICE_VIDEO0_RX} && sha256sum {DEVICE_VIDEO0_RX}")
+        got = r_ch.stdout.strip().split()[0] if r_ch.stdout.strip() else ""
+        if got != want:
+            return False, f"VIDEO0 binary SHA-256 mismatch: host={want} device={got}"
+        return True, f"Synced {DEVICE_VIDEO0_RX} ({want[:12]})"
+
     def start_receiver(self) -> tuple[bool, str]:
-        """Prepare device, launch pc-display receiver, arm it, and wait for port 5572 LISTEN."""
+        """Prepare device, launch receiver (`video0` or `omx`), and wait for port 5572 LISTEN."""
         if self.cfg.auto_enable_adb:
             ok_adb, msg_adb = self.enable_adb_session()
             if not ok_adb:
                 return False, msg_adb
 
-        if self.cfg.use_experimental_mod:
-            ok, msg = self.sync_launcher_script()
+        if self.cfg.receiver_backend == "video0":
+            ok, msg = self.sync_video0_binary()
             if not ok:
                 return False, msg
-            env_args = " ".join(self.cfg.omx.to_env_args())
-            cmd = f"sh {DEVICE_LAUNCHER} {env_args}".strip()
+            ok, msg = self.stop_stock_ui()
+            if not ok:
+                return False, msg
+            self.shell("pkill -x n3_video0_rx 2>/dev/null || true")
+            launch = (
+                f"nohup {DEVICE_VIDEO0_RX} --port {self.cfg.port} "
+                f"--width {self.cfg.width} --height {self.cfg.height} "
+                f"--nframes 8 --max-queued {self.cfg.video0_max_queued} "
+                f"> {DEVICE_VIDEO0_LOG} 2>&1 </dev/null &"
+            )
+            self._log(f"Launching VIDEO0 zero-copy receiver (zero /vendor writes): {DEVICE_VIDEO0_RX}")
+            r_go = self.shell(launch, timeout=10.0)
+            if r_go.returncode != 0:
+                self.restore_stock_ui(stability_sec=0.0)
+                return False, f"VIDEO0 launch failed (rc={r_go.returncode}): {r_go.stderr or r_go.stdout}"
         else:
-            cmd = f"sh {DEVICE_STOCK_LAUNCHER}"
+            if self.cfg.use_experimental_mod:
+                ok, msg = self.sync_launcher_script()
+                if not ok:
+                    return False, msg
+                env_args = " ".join(self.cfg.omx.to_env_args())
+                cmd = f"sh {DEVICE_LAUNCHER} {env_args}".strip()
+            else:
+                cmd = f"sh {DEVICE_STOCK_LAUNCHER}"
 
-        ok, msg = self.stop_stock_ui()
-        if not ok:
-            return False, msg
+            ok, msg = self.stop_stock_ui()
+            if not ok:
+                return False, msg
 
-        self._log(f"Launching receiver in dji_services: {cmd}")
-        rc, err = self.run_in_dji_services(cmd)
-        if rc != 0:
-            self.restore_stock_ui(stability_sec=0.0)
-            return False, f"Launcher failed (rc={rc}): {err}"
+            self._log(f"Launching OMX receiver in dji_services: {cmd}")
+            rc, err = self.run_in_dji_services(cmd)
+            if rc != 0:
+                self.restore_stock_ui(stability_sec=0.0)
+                return False, f"Launcher failed (rc={rc}): {err}"
 
-        # Wait until pc-display logs its arm prompt so line-2 rm -f has already run
-        t_arm = time.monotonic()
-        while time.monotonic() - t_arm < 5.0:
-            chk = self.shell(f"grep -q 'waiting for {DEVICE_ARM}' {DEVICE_LOG} 2>/dev/null")
-            if chk.returncode == 0:
-                break
-            time.sleep(0.2)
+            # Wait until pc-display logs its arm prompt so line-2 rm -f has already run
+            t_arm = time.monotonic()
+            while time.monotonic() - t_arm < 5.0:
+                chk = self.shell(f"grep -q 'waiting for {DEVICE_ARM}' {DEVICE_LOG} 2>/dev/null")
+                if chk.returncode == 0:
+                    break
+                time.sleep(0.2)
 
-        r_arm = self.shell(f"touch {DEVICE_ARM}")
-        if r_arm.returncode != 0:
-            self.restore_stock_ui(stability_sec=0.0)
-            return False, f"Failed creating arm file: {r_arm.stderr or r_arm.stdout}"
+            r_arm = self.shell(f"touch {DEVICE_ARM}")
+            if r_arm.returncode != 0:
+                self.restore_stock_ui(stability_sec=0.0)
+                return False, f"Failed creating arm file: {r_arm.stderr or r_arm.stdout}"
 
         port_hex = f"{self.cfg.port:04X}"
         deadline = time.monotonic() + self.cfg.listen_timeout_sec
@@ -340,6 +386,7 @@ class DeviceController:
     def restore_stock_ui(self, timeout_sec: float = 30.0, stability_sec: float = 4.0) -> tuple[bool, str]:
         """Restore stock goggle UI and verify `dji.glasses_service==1`, `running`, and `0x1c00`."""
         self._log("Restoring stock goggle UI...")
+        self.shell("pkill -x n3_video0_rx 2>/dev/null || true")
         r_set = self.shell("setprop dji.glasses_service 1")
         if r_set.returncode != 0:
             return False, f"setprop dji.glasses_service 1 failed (rc={r_set.returncode}): {(r_set.stderr or r_set.stdout).strip()}"
@@ -371,6 +418,10 @@ class DeviceController:
         return True, "Stock UI running"
 
     def read_device_logs(self) -> tuple[str, str]:
+        if self.cfg.receiver_backend == "video0":
+            v0_log = self.shell(f"tail -n 60 {DEVICE_VIDEO0_LOG} 2>&1").stdout.strip()
+            pc_log = self.shell(f"tail -n 30 {DEVICE_LOG} 2>&1").stdout.strip()
+            return v0_log, pc_log
         pc_log = self.shell(f"tail -n 60 {DEVICE_LOG} 2>&1").stdout.strip()
         ui_out = self.shell(f"tail -n 30 {DEVICE_UI_OUT} 2>&1").stdout.strip()
         return pc_log, ui_out

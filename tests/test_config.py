@@ -98,10 +98,14 @@ def test_load_settings_falls_back_on_invalid_values(tmp_path: Path):
 
 
 def test_bundled_device_assets_present_and_lf():
+    from openn3display.paths import bundled_video0_rx
+
     so = bundled_mod_so()
+    v0 = bundled_video0_rx()
     sh = bundled_launcher_sh()
     sums_file = so.parent / "SHA256SUMS.txt"
     assert so.is_file()
+    assert v0.is_file()
     assert sh.is_file()
     assert sums_file.is_file()
     assert b"\r\n" not in sh.read_bytes()
@@ -116,4 +120,5 @@ def test_bundled_device_assets_present_and_lf():
         by_name[Path(rel).name] = sha
 
     assert hashlib.sha256(so.read_bytes()).hexdigest() == by_name[so.name]
+    assert hashlib.sha256(v0.read_bytes()).hexdigest() == by_name[v0.name]
     assert hashlib.sha256(sh.read_bytes()).hexdigest() == by_name[sh.name]

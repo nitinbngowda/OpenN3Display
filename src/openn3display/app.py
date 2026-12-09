@@ -187,12 +187,14 @@ class OpenN3DisplayApp(ctk.CTk):
             row=11, column=0, columnspan=2, sticky="w", padx=14, pady=(4, 12)
         )
 
-        # Right: Goggles OMX settings
-        ctk.CTkLabel(right, text="Goggles OMX Receiver Tuning", font=ctk.CTkFont(size=14, weight="bold")).grid(
+        # Right: Goggles Receiver settings
+        ctk.CTkLabel(right, text="Goggles Receiver Backend & Tuning", font=ctk.CTkFont(size=14, weight="bold")).grid(
             row=0, column=0, columnspan=2, sticky="w", padx=14, pady=(12, 8)
         )
         right.grid_columnconfigure(1, weight=1)
 
+        self.var_backend = tk.StringVar()
+        self.var_v0_maxq = tk.StringVar()
         self.var_use_exp = tk.BooleanVar()
         self.var_reorder = tk.BooleanVar()
         self.var_nodelay = tk.BooleanVar()
@@ -201,24 +203,27 @@ class OpenN3DisplayApp(ctk.CTk):
         self.var_main_buf = tk.StringVar()
         self.var_ts_mode = tk.StringVar()
 
+        self._row_combo(right, 1, "Receiver Backend", self.var_backend, ["video0", "omx"])
+        self._row_combo(right, 2, "VIDEO0 Max FIFO Queue", self.var_v0_maxq, ["0", "2", "3", "4"])
+
         ctk.CTkCheckBox(right, text="Use experimental mod (/vendor/mod_pc_display_exp.so)", variable=self.var_use_exp).grid(
-            row=1, column=0, columnspan=2, sticky="w", padx=14, pady=4
-        )
-        ctk.CTkCheckBox(right, text="Disable VC8000D frame reorder (0x7f000036)", variable=self.var_reorder).grid(
-            row=2, column=0, columnspan=2, sticky="w", padx=14, pady=4
-        )
-        ctk.CTkCheckBox(right, text="Device socket TCP_NODELAY", variable=self.var_nodelay).grid(
             row=3, column=0, columnspan=2, sticky="w", padx=14, pady=4
         )
-        ctk.CTkCheckBox(right, text="Skip per-frame sub-layer memset (ODJI_PC_SKIP_SUB)", variable=self.var_skip_sub).grid(
+        ctk.CTkCheckBox(right, text="Disable VC8000D frame reorder (0x7f000036)", variable=self.var_reorder).grid(
             row=4, column=0, columnspan=2, sticky="w", padx=14, pady=4
         )
-        self._row_combo(right, 5, "Decoder In Buffers (min 3)", self.var_in_buf, ["3", "4", "6", "8", "16"])
-        self._row_combo(right, 6, "Tunnel Main Buffers (min 3)", self.var_main_buf, ["3", "4", "5", "7"])
-        self._row_combo(right, 7, "Timestamp Mode", self.var_ts_mode, ["real", "zero", "synthetic"])
+        ctk.CTkCheckBox(right, text="Device socket TCP_NODELAY", variable=self.var_nodelay).grid(
+            row=5, column=0, columnspan=2, sticky="w", padx=14, pady=4
+        )
+        ctk.CTkCheckBox(right, text="Skip per-frame sub-layer memset (ODJI_PC_SKIP_SUB)", variable=self.var_skip_sub).grid(
+            row=6, column=0, columnspan=2, sticky="w", padx=14, pady=4
+        )
+        self._row_combo(right, 7, "Decoder In Buffers (min 3)", self.var_in_buf, ["3", "4", "6", "8", "16"])
+        self._row_combo(right, 8, "Tunnel Main Buffers (min 3)", self.var_main_buf, ["3", "4", "5", "7"])
+        self._row_combo(right, 9, "Timestamp Mode", self.var_ts_mode, ["real", "zero", "synthetic"])
 
         btn_save = ctk.CTkButton(right, text="Save Settings", width=130, command=self._on_save_settings)
-        btn_save.grid(row=9, column=0, sticky="w", padx=14, pady=(18, 12))
+        btn_save.grid(row=11, column=0, sticky="w", padx=14, pady=(18, 12))
 
         self.btn_restore_quick = ctk.CTkButton(
             right,
@@ -227,7 +232,7 @@ class OpenN3DisplayApp(ctk.CTk):
             hover_color="#394150",
             command=self._on_force_restore,
         )
-        self.btn_restore_quick.grid(row=9, column=1, sticky="e", padx=14, pady=(18, 12))
+        self.btn_restore_quick.grid(row=11, column=1, sticky="e", padx=14, pady=(18, 12))
         self._device_action_buttons.extend([self.btn_start, self.btn_restore_quick])
 
     def _build_device_tab(self) -> None:
@@ -442,6 +447,8 @@ class OpenN3DisplayApp(ctk.CTk):
         self.var_auto_dev.set(cfg.auto_start_device)
         self.var_auto_adb.set(cfg.auto_enable_adb)
 
+        self.var_backend.set(cfg.receiver_backend)
+        self.var_v0_maxq.set(str(cfg.video0_max_queued))
         self.var_use_exp.set(cfg.use_experimental_mod)
         self.var_reorder.set(cfg.omx.disable_reorder)
         self.var_nodelay.set(cfg.omx.tcp_nodelay)
@@ -467,6 +474,8 @@ class OpenN3DisplayApp(ctk.CTk):
             dup_frames=self.var_dup.get(),
             duration_sec=float(self.var_duration.get().strip() or "0"),
             use_experimental_mod=self.var_use_exp.get(),
+            receiver_backend=self.var_backend.get().strip(),  # type: ignore[arg-type]
+            video0_max_queued=int(self.var_v0_maxq.get().strip()),
             auto_start_device=self.var_auto_dev.get(),
             auto_enable_adb=self.var_auto_adb.get(),
             ffmpeg_path=self.var_ffmpeg.get().strip(),

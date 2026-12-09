@@ -26,6 +26,10 @@ def bundled_mod_so() -> Path:
     return resource_root() / "device" / "prebuilt" / "mod_pc_display_exp.so"
 
 
+def bundled_video0_rx() -> Path:
+    return resource_root() / "device" / "prebuilt" / "n3_video0_rx"
+
+
 def bundled_launcher_sh() -> Path:
     return resource_root() / "device" / "scripts" / "run_pcd_exp.sh"
 
