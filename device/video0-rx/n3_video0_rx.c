@@ -98,7 +98,7 @@ typedef struct __attribute__((packed)) {
 #define PLANE_VIDEO0       4
 #define PLANE_GFX1         6
 #define ACQUIRE_MODE_DISP  6
-#define OSD_W              336
+#define OSD_W              384
 #define OSD_H              38
 #define OSD_BUFS           2
 
@@ -780,7 +780,7 @@ static void init_osd(rx_ctx_t *c)
         return;
     }
 
-    size_t stride = (size_t)OSD_W * 4u;
+    size_t stride = align_up((uint32_t)(OSD_W * 4), 256);
     size_t bytes = align_up((uint32_t)(stride * OSD_H + 4096u), 4096u);
     for (int i = 0; i < OSD_BUFS; i++) {
         if (c->sym.mem_alloc(c->ion, &c->osd_mem[i], bytes, 0x80, 0, 0) != 0 ||
