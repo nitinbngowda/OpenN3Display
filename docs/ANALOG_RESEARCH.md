@@ -1,6 +1,6 @@
 # 5.8 GHz Native Analog FPV Research — DJI Goggles N3 (`e3t_zv300`, fw `01.00.0900`)
 
-This document consolidates all verified hardware, firmware, RF/SDR, and display-pipeline research across **OpenDJI** (`f528130`), **free-visor** (`451448c`), **OpenGoggles** (`42fcb01`), **OpenG3** (`d2660cd`), and **tinkerglass** (`0134fcd`) to serve as the technical foundation for adding **receive-only 5.8 GHz analog FPV reception** to DJI Goggles N3 (`e3t_zv300`, fw `01.00.0900`).
+This document consolidates all verified hardware, firmware, RF/SDR, and display-pipeline research across **AnalG3N** (`v9.1`, `d5e3ef1`), **OpenDJI** (`f528130`), **free-visor** (`451448c`), **OpenGoggles** (`42fcb01`), **OpenG3** (`d2660cd`), and **tinkerglass** (`0134fcd`) to serve as the technical foundation for adding **receive-only 5.8 GHz analog FPV reception** to DJI Goggles N3 (`e3t_zv300`, fw `01.00.0900`).
 
 ---
 
@@ -10,7 +10,7 @@ This document consolidates all verified hardware, firmware, RF/SDR, and display-
 - The N3's internal **Sparrow2 ("C5")** radio die (`2ca3:1020`, USB 3.0 SuperSpeed `5000 Mbps`, bus `2-1`) is hardware-shared with Goggles 3 (`e3t_zv902`), using the same BootROM (`2ca3:0040`), Little Kernel fastboot (`18d1:d00d`), UART console (`/dev/ttyS1`, `921600 8N1`), 12-stage RAM load order, and `0x731d8000` SHARERAM I/Q DMA ring.
 - **OpenDJI** has already live-verified on **N3 `01.00.0900`**: volatile AP hook bring-up, Band 4 expansion (`5470.5–5969.5 MHz`), 2x2 MIMO `RXDFE2/3` I/Q capture over `usb0bulk10` (`25.6–27.4 MB/s`), 47-channel spectrum scanner, `<100 ms` digital O4 restore, and `30/30` route/antenna matrix.
 - **free-visor** has pushed the same Sparrow2 architecture on G3 (`01.00.1600`) from `6.4` to **`~22 locked fields/s` (`99.3%` lock, `0` stalls over 40 min)** via four key improvements: **L1C2 mute-lock**, **settle-gap stall fix**, **on-M7 fast FM discriminator (`m7pick-fa`)**, and **chase-ring overlapped capture (`m7pick-ov` + `fix33`)**.
-- **Critical discovery:** `free-visor`'s `hook_m7pick_ov.c` **already contains all N3 `01.00.0900` AP & L1C symbols** in its `#else` (non-`TARGET_G3_1400`) branch. The only major missing piece for N3 to match G3's ~22 fields/s performance is reverse-engineering the **5-word L1C2 mute-lock patch** (and optionally `GAIN_WORD_ADDR`) for N3's `l1c.img` (`547,616 B`).
+- **AnalG3N (`v9.1`, MIT)** pushes the same Sparrow2 architecture even further to **`~44 FPS NTSC` (`QUALITY COLOR`) / `~52–55 FPS NTSC` (`FAST B/W`)** using hand-written Thumb-2 **dual-antenna coherent MRC (`0x0c` = `ANT2+ANT3`)**, a `32 × 8 KiB` async M7 USB3 TX ring, **4-strip quarter-field beam-racing TBC**, double-buffered `/tmp/odji-sdr-shm.bin` + `<30 µs` `SYS_futex`, **O(1) active DMA-BUF surface resolution**, and background MJPEG-in-AVI DVR. Most of `AnalG3N`'s M7 hook (`s2_ap_hook.c`) and ARM64 daemon already compile for **N3 `01.00.0900`** (`s2_ap_hook.bin`, `14,433 B`), leaving only **L1C2 mute-lock** and **RFIC manual gain control** to port from G3 (`#ifdef TARGET_G3_1400`) to N3's `l1c.img` (`547,616 B`).
 
 ---
 
@@ -74,9 +74,21 @@ Measured progression on Sparrow2 (`bw=4`, `15.36 MSPS`, `AMASK=0x04`):
 6. **Why Two-Antenna MRC Is Parked**
    - Although ANT2 (`0x04`) and ANT3 (`0x08`) are phase-coherent (`|rho| 0.93–0.96`), M7 uncached AXI read bandwidth (~3.6M pairs/s) + 2x USB payload cuts live FPS by ~35–40%.
 
+### 3.2 `AnalG3N` v9.1 Pipeline (MIT — 44–55 FPS NTSC + Dual-Antenna MRC + DVR)
+
+| Stage | Technique (`AnalG3N` v9.1) | N3 `01.00.0900` Status |
+|---|---|---|
+| M7 FM Demod | Hand-written Thumb-2 ASM dual-antenna coherent MRC (`0x0c` `ANT2+ANT3`): `m7_fm_dual_coh_decim2_asm` (7.68 MSPS) & `m7_fm_dual_15m_asm` (15.36 MSPS) + zero-wait-state 6×6 ITCM atan2 LUT | **Ready** — compiles into N3 `s2_ap_hook.bin` (`14,433 B`) |
+| USB 3.0 Transport | `32 × 8 KiB` (`0.533 ms`/slot) async M7 TX ring with up to 64 KiB DWC3 burst coalescing -> `1 MiB` lock-free circular ring (`2048 B` async URBs) | **Ready** (shared Sparrow2 `usb0bulk10`) |
+| CVBS Decoder | 4-strip quarter-field beam-racing TBC (`fm_cvbs_decode_strip_tbc_i8`, 2-line overlap, 6.000 ms DMA pause tracking), 3-tap median click despiker, 2D PAL comb, 3-core AArch64 NEON | **Ready** (target-agnostic ARM64) |
+| Display Blit | Double-buffered `/tmp/odji-sdr-shm.bin` + `<30 µs` `SYS_futex` wakeup -> `dh_resolve_active_surface_locked()` O(1) DMA-BUF inode match -> `odji_display_hook_push_sync()` 3-core NEON 3× upscale (`640×360 -> 1920×1080`) | **Ready** (needs live N3 verification) |
+| Backlight & DVR | Interposes `DeviceDisplayBackLightControlMode_set_func` (`libew_gls.so`) for clean keep-awake; background MJPEG-in-AVI DVR (`sdr/dvr_mjpeg.h`) | **Ready** (verify symbol on N3 `libew_gls.so`) |
+| L1C2 Mute-Lock & RFIC Gain | `g3_set_continuous_rx()` (`0x7302a710..a890`) & `g3_set_rx_gain()` (SHARERAM LUT `0x73002e34`, SPI CH0/CH1 `0x52008800/9000`) | **G3-only (`#ifdef TARGET_G3_1400`)** — must be ported to N3 `l1c.img` (`547,616 B`) |
+| Cold-Boot Persistence | 18-byte `DT_NEEDED` patch in `/vendor/lib64/gps.default.so` (`libandroid_net.so\0` -> `/vendor/odji/b.so\0`) + `-nostdlib` `odji_boot.c` (`3,600 B`, zero deps, kill switch, `boot_id` guard) | **PROVEN NOT directly applicable on N3 `01.00.0900`:** live read-only check of N3's `/vendor/lib64/gps.default.so` (`130,936 B`) shows **no `libandroid_net.so` `DT_NEEDED` entry** (only 10 core libs: `libc`, `liblog`, `libcutils`, `libhardware`, `libutils`, `libz`, `libduml_util`, `libc++`, `libm`, `libdl`). Furthermore, N3 Enforcing SELinux blocks `mkdir /vendor/odji` and patching a `dji_sys`-loaded library carries high brick risk (no recovery partition). |
+
 ---
 
-## 4. On-Goggles Display & IPC Protocol (`OpenDJI` / `OpenGoggles`)
+## 4. On-Goggles Display & IPC Protocol (`OpenDJI` / `OpenGoggles` / `AnalG3N`)
 
 Unlike `OpenN3Display` (which kills `dji_glasses` and drives `OMX vc8000d -> extra_blending` for H.264), native analog SDR rendering uses **non-OMX canvas blitting inside `dji_glasses`**:
 
@@ -121,6 +133,7 @@ Unlike `OpenN3Display` (which kills `dji_glasses` and drives `OMX vc8000d -> ext
 
 ## 7. Primary Sources & Citations
 
+- **AnalG3N** (`0x796935/AnalG3N`, MIT, v9.1, commit `d5e3ef1`): `sdr/s2_ap_hook.c`, `sdr/s2_sdr_daemon.c`, `sdr/fm_cvbs_demod.c`, `sdr/odji_boot.c`, `sdr/dvr_mjpeg.h`, `mods/mods/display-hook/display_hook.c`, `installer/installer.py`.
 - **OpenDJI** (`LAP87/OpenDJI`, MIT, commit `f528130`): `sdr/s2_ap_hook.c`, `sdr/s2_sdr_daemon.c`, `sdr/s2_ap_bringup.py`, `sdr/fm_s8_ap.h`, `findings/sdr/sparrow2-firmware-map.md`, `findings/sdr/analog-matrix-n3.csv`, `mods/mods/sdr-view/sdr_view.c`.
 - **free-visor** (`mojavemesa-lgtm/fuck-visor`, GPL-3.0-or-later, commit `451448c`): `sim/hook_m7pick_ov/hook_m7pick_ov.c`, `sim/s2_sdr_daemon_fix33.c`, `sim/fm_cvbs_demod_fix32.c`, `sim/patches/03-m7pick-settle-gap-stall-fix.patch`, `sim/patches/04-ap-bringup-l1c2-mutelock.patch`, `notes/combine-1208.md`.
 - **OpenGoggles** (`morrob955/OpenGoggles`, commit `42fcb01`): `analog_bundle/bringup_on.sh`, `app/analog_feature.py`, `THIRD-PARTY.md`.
