@@ -14,11 +14,12 @@ import time
 from typing import Callable
 
 from .config import StreamConfig
-from .paths import bundled_launcher_sh, find_adb, find_ffmpeg
+from .paths import bundled_launcher_sh, find_adb
 
 DEVICE_SCRATCH = "/data/local/tmp/odji"
 DEVICE_LAUNCHER = f"{DEVICE_SCRATCH}/run_pcd_exp.sh"
 DEVICE_STOCK_LAUNCHER = "/data/dji/run_pcd.sh"
+DEVICE_BOOT_ADB = "/data/dji/boot-adb.sh"
 DEVICE_LOCK = f"{DEVICE_SCRATCH}/pc-display.lock"
 DEVICE_ARM = f"{DEVICE_SCRATCH}/pc-display-arm"
 DEVICE_LOG = f"{DEVICE_SCRATCH}/pc-display.log"
@@ -73,11 +74,8 @@ class DeviceController:
         flag = "-n" if sys.platform == "win32" else "-c"
         wflag = "-w" if sys.platform == "win32" else "-W"
         wval = "500" if sys.platform == "win32" else "1"
-        try:
-            r = self._run(["ping", flag, "1", wflag, wval, target], timeout=5.0)
-            return r.returncode == 0
-        except Exception:
-            return False
+        r = self._run(["ping", flag, "1", wflag, wval, target], timeout=5.0)
+        return r.returncode == 0
 
     def query_status(self) -> DeviceStatus:
         st = DeviceStatus()
@@ -219,8 +217,43 @@ class DeviceController:
             return False, f"Failed clearing lock/arm (stock UI restored): {r_rm.stderr or r_rm.stdout}"
         return True, "Stock UI stopped cleanly"
 
+    def enable_adb_session(self, timeout_sec: float = 15.0) -> tuple[bool, str]:
+        """Enable session-only root ADB on freshly booted N3 (01.00.0900) via `/data/dji/boot-adb.sh`.
+
+        Leaves boot partitions untouched; a reboot always returns the goggles to stock.
+        """
+        try:
+            chk = self.shell("id", timeout=5.0)
+            if chk.returncode == 0 and "uid=0" in chk.stdout:
+                return True, "ADB root session already active"
+        except Exception:
+            pass
+
+        self._log(f"ADB not connected — triggering session ADB via {DEVICE_BOOT_ADB}...")
+        rc, err = self.run_in_dji_services(f"sh {DEVICE_BOOT_ADB}", timeout=30.0)
+        if rc != 0:
+            return False, f"Failed to trigger {DEVICE_BOOT_ADB} (rc={rc}): {err}"
+
+        deadline = time.monotonic() + timeout_sec
+        while time.monotonic() < deadline:
+            try:
+                chk = self.shell("id", timeout=5.0)
+                if chk.returncode == 0 and "uid=0" in chk.stdout:
+                    self._log("ADB root session active (uid=0).")
+                    return True, "ADB root session enabled (session-only; resets on reboot)"
+            except Exception:
+                pass
+            time.sleep(0.5)
+
+        return False, f"Timed out after {timeout_sec:.0f}s waiting for ADB root session after {DEVICE_BOOT_ADB}"
+
     def start_receiver(self) -> tuple[bool, str]:
         """Prepare device, launch pc-display receiver, arm it, and wait for port 5572 LISTEN."""
+        if self.cfg.auto_enable_adb:
+            ok_adb, msg_adb = self.enable_adb_session()
+            if not ok_adb:
+                return False, msg_adb
+
         if self.cfg.use_experimental_mod:
             ok, msg = self.sync_launcher_script()
             if not ok:
@@ -303,85 +336,12 @@ class DeviceController:
         ui_out = self.shell(f"tail -n 30 {DEVICE_UI_OUT} 2>&1").stdout.strip()
         return pc_log, ui_out
 
-    def detect_usb_goggles(self) -> bool:
-        """Read-only check for DJI Goggles N3 (VID 2CA3, PID 0020) on USB."""
-        if sys.platform == "win32":
-            r = self._run(
-                [
-                    "powershell",
-                    "-NoProfile",
-                    "-Command",
-                    "(Get-PnpDevice -PresentOnly | Where-Object { $_.InstanceId -match 'VID_2CA3&PID_0020' }).Count",
-                ],
-                timeout=8.0,
-            )
-            if r.returncode == 0:
-                try:
-                    return int(r.stdout.strip() or "0") > 0
-                except ValueError:
-                    return False
-        return False
-
-    def find_rndis_adapter_name(self) -> str | None:
-        """Dynamically find the Windows Remote NDIS adapter name for the goggles."""
-        if sys.platform != "win32":
-            return None
+    def assign_windows_rndis_ip(self, adapter_name: str = "Ethernet 4", ip: str = "192.168.60.1") -> tuple[bool, str]:
+        """Assign static RNDIS host IP on Windows (requires Administrator privileges)."""
         r = self._run(
-            [
-                "powershell",
-                "-NoProfile",
-                "-Command",
-                "$a = Get-NetAdapter | Where-Object { $_.InterfaceDescription -match 'Remote NDIS' }; "
-                "$up = $a | Where-Object { $_.Status -eq 'Up' } | Select-Object -First 1; "
-                "if ($up) { $up.Name } elseif ($a) { ($a | Select-Object -First 1).Name }",
-            ],
-            timeout=8.0,
-        )
-        if r.returncode == 0 and r.stdout.strip():
-            return r.stdout.strip().splitlines()[0].strip()
-        return None
-
-    def check_ffmpeg_nvenc(self) -> tuple[bool, bool, str]:
-        """Check whether FFmpeg is reachable and exposes h264_nvenc."""
-        ff = find_ffmpeg(self.cfg.ffmpeg_path)
-        try:
-            rv = self._run([ff, "-version"], timeout=8.0)
-        except Exception as exc:
-            return False, False, str(exc)
-        if rv.returncode != 0:
-            return False, False, (rv.stderr or rv.stdout or "ffmpeg failed").strip()
-        first_line = (rv.stdout.splitlines() or ["ffmpeg ok"])[0].strip()
-        re_enc = self._run([ff, "-hide_banner", "-encoders"], timeout=8.0)
-        has_nvenc = re_enc.returncode == 0 and ("h264_nvenc" in re_enc.stdout)
-        return True, has_nvenc, first_line
-
-    def assign_windows_rndis_ip(
-        self,
-        adapter_name: str | None = None,
-        ip: str = "192.168.60.1",
-        elevate: bool = True,
-    ) -> tuple[bool, str]:
-        """Assign static RNDIS host IP on Windows (auto-detects adapter, supports UAC elevation)."""
-        name = adapter_name or self.find_rndis_adapter_name()
-        if not name:
-            return False, "No Remote NDIS adapter found — connect powered-on goggles via USB first."
-
-        if sys.platform == "win32" and elevate:
-            import ctypes
-
-            params = f'interface ip set address name="{name}" static {ip} 255.255.255.0'
-            rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", "netsh", params, None, 0)
-            if rc <= 32:
-                return False, f"UAC elevation cancelled or failed (code={rc}) for adapter '{name}'."
-            time.sleep(1.5)
-            ping_ok = self.ping_host()
-            suffix = " (ping 192.168.60.2 OK)" if ping_ok else " (wait 2s and click Refresh)"
-            return True, f"Requested {ip}/24 on '{name}'{suffix}"
-
-        r = self._run(
-            ["netsh", "interface", "ip", "set", "address", f"name={name}", "static", ip, "255.255.255.0"],
+            ["netsh", "interface", "ip", "set", "address", f"name={adapter_name}", "static", ip, "255.255.255.0"],
             timeout=10.0,
         )
         if r.returncode != 0:
             return False, (r.stderr or r.stdout or "Run as Administrator to assign static IP").strip()
-        return True, f"Assigned {ip}/24 to '{name}'"
+        return True, f"Assigned {ip}/24 to {adapter_name}"

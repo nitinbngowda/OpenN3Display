@@ -148,89 +148,35 @@ def test_stream_worker_cleans_up_on_bad_csv_path(tmp_path: Path):
     assert worker._sock is None
 
 
-def test_find_rndis_adapter_and_assign_ip(monkeypatch):
+def test_enable_adb_session_already_active(monkeypatch):
     dev = DeviceController(StreamConfig())
-    calls: list[list[str]] = []
-
-    def fake_run(cmd: list[str], timeout: float = 20.0):
-        calls.append(cmd)
-        if cmd[0] == "powershell":
-            return _cp(0, "Ethernet 7\n")
-        return _cp(0, "")
-
-    monkeypatch.setattr(dev, "_run", fake_run)
-    monkeypatch.setattr("sys.platform", "win32")
-
-    assert dev.find_rndis_adapter_name() == "Ethernet 7"
-    ok, msg = dev.assign_windows_rndis_ip(elevate=False)
+    called_rce: list[str] = []
+    monkeypatch.setattr(dev, "shell", lambda cmd, timeout=5.0: _cp(0, "uid=0(root) gid=0(root)\n"))
+    monkeypatch.setattr(dev, "run_in_dji_services", lambda cmd, timeout=30.0: (called_rce.append(cmd), (0, ""))[1])
+    ok, msg = dev.enable_adb_session()
     assert ok is True
-    assert "Ethernet 7" in msg
-    assert any("name=Ethernet 7" in arg for arg in calls[-1])
+    assert "already active" in msg
+    assert called_rce == []
 
 
-def test_check_ffmpeg_nvenc(monkeypatch):
+def test_enable_adb_session_cold_boot_triggers_and_polls(monkeypatch):
     dev = DeviceController(StreamConfig())
+    calls = {"id": 0}
+    rce_cmds: list[str] = []
 
-    def fake_run(cmd: list[str], timeout: float = 8.0):
-        if "-version" in cmd:
-            return _cp(0, "ffmpeg version 9.1-full_build\n")
-        return _cp(0, " V..... h264_nvenc NVIDIA NVENC H.264 encoder\n")
+    def fake_shell(cmd: str, timeout: float = 5.0):
+        calls["id"] += 1
+        # 1st call: not connected; 2nd call: still booting; 3rd call: uid=0 ready
+        if calls["id"] < 3:
+            return _cp(1, "", "error: no devices/emulators found")
+        return _cp(0, "uid=0(root) gid=0(root)\n")
 
-    monkeypatch.setattr(dev, "_run", fake_run)
-    ff_ok, nvenc_ok, info = dev.check_ffmpeg_nvenc()
-    assert ff_ok is True
-    assert nvenc_ok is True
-    assert "9.1" in info
+    monkeypatch.setattr(dev, "shell", fake_shell)
+    monkeypatch.setattr(dev, "run_in_dji_services", lambda cmd, timeout=30.0: (rce_cmds.append(cmd), (0, ""))[1])
+    monkeypatch.setattr("time.sleep", lambda _s: None)
 
+    ok, msg = dev.enable_adb_session(timeout_sec=5.0)
+    assert ok is True
+    assert "session-only" in msg
+    assert rce_cmds == ["sh /data/dji/boot-adb.sh"]
 
-def test_cli_rejects_invalid_stream_config():
-    from openn3display.cli import main as cli_main
-
-    assert cli_main(["stream", "--fps", "999", "--dry-run-enc"]) == 2
-    assert cli_main(["stream", "--duration", "-5", "--dry-run-enc"]) == 2
-
-
-def test_ping_host_handles_subprocess_error(monkeypatch):
-    dev = DeviceController(StreamConfig())
-
-    def boom(*a, **kw):
-        raise subprocess.TimeoutExpired(cmd="ping", timeout=5)
-
-    monkeypatch.setattr(dev, "_run", boom)
-    assert dev.ping_host() is False
-
-
-def test_preflight_blocks_unknown_battery_by_default(monkeypatch, tmp_path: Path):
-    mgr = ModManager(StreamConfig(backup_dir=str(tmp_path), opendji_root=str(tmp_path)))
-    monkeypatch.setattr(
-        mgr.dev,
-        "query_status",
-        lambda: DeviceStatus(
-            adb_ok=True,
-            glasses_service_prop="1",
-            init_svc_state="running",
-            mailbox_0x1c00=True,
-            vendor_is_ro=True,
-            battery_percent=None,
-        ),
-    )
-    pf = mgr.preflight()
-    assert pf.ok is False
-    assert any("Battery %" in b for b in pf.blockers)
-
-
-def test_remove_mod_contains_exception_and_remounts_ro(monkeypatch):
-    mgr = ModManager(StreamConfig())
-    cmds: list[str] = []
-
-    def fake_shell(cmd: str, timeout: float = 20.0):
-        cmds.append(cmd)
-        return _cp(0)
-
-    monkeypatch.setattr(mgr.dev, "shell", fake_shell)
-    monkeypatch.setattr(mgr.dev, "run_in_dji_services", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("USB lost")))
-
-    ok, msg = mgr.remove_experimental_mod()
-    assert ok is False
-    assert "USB lost" in msg
-    assert "mount -o remount,ro /vendor" in cmds

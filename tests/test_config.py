@@ -100,8 +100,20 @@ def test_load_settings_falls_back_on_invalid_values(tmp_path: Path):
 def test_bundled_device_assets_present_and_lf():
     so = bundled_mod_so()
     sh = bundled_launcher_sh()
+    sums_file = so.parent / "SHA256SUMS.txt"
     assert so.is_file()
-    assert so.stat().st_size == 29216
-    assert hashlib.md5(so.read_bytes()).hexdigest() == "c9fe7017dfb6508690ec3f65be2e3359"
     assert sh.is_file()
+    assert sums_file.is_file()
     assert b"\r\n" not in sh.read_bytes()
+
+    by_name = {}
+    for line in sums_file.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        sha = line.split()[0]
+        rel = line.split()[1]
+        by_name[Path(rel).name] = sha
+
+    assert hashlib.sha256(so.read_bytes()).hexdigest() == by_name[so.name]
+    assert hashlib.sha256(sh.read_bytes()).hexdigest() == by_name[sh.name]

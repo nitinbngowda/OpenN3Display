@@ -42,6 +42,7 @@ flowchart LR
 
 - **Standalone Windows GUI (`OpenN3Display.exe`)** built with CustomTkinter & PyInstaller:
   - **Stream Control:** One-click Start / Stop, presets (`FPV Sim Low-Latency 38–52 ms`, `Ultra-Low Buffer`, `High Quality 20 Mbps`, `Stock Control`), encoder/FPS/bitrate/VBV/GOP controls, all OMX receiver toggles, and live FPS / Mbps / TCP send-duration telemetry.
+  - **Auto-Enable ADB on Connect (Session-Only):** On freshly rebooted N3 (`01.00.0900`) goggles, OpenN3Display automatically activates the session root ADB shell (`/data/dji/boot-adb.sh`) over USB before streaming — zero boot-persistence risk, and a reboot always returns the goggles to 100% stock.
   - **Safe Auto-Restore:** Stopping the stream, closing the window, or hitting any error automatically restores the stock goggle UI (`setprop dji.glasses_service 1`) and verifies `init.svc.dji_glasses == running` + `@/duss/mb/0x1c00`.
   - **Device & Diagnostics:** Live ADB, RNDIS ping, stock UI state, battery percentage, `/vendor` read-only mount check, mod MD5 checksums, one-click RNDIS IP assignment, and remote `pc-display.log` / `ui.out` viewer.
   - **Mod Manager:** Pre-flight checks (battery `>= 40%`, `manifest.json` backup SHA-256 verification, `/vendor` `ro` check), explicit user confirmation, atomic `/vendor/mod_pc_display_exp.so` install, post-push verification, and one-click safe removal.

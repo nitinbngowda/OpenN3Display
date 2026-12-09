@@ -41,9 +41,8 @@ class OpenN3DisplayApp(ctk.CTk):
         self._build_ui()
         self._apply_cfg_to_ui(self.cfg)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
-        self._safe_after(100, self._drain_queues)
-        self._safe_after(400, self._refresh_status_async)
-        self._safe_after(450, self._refresh_setup_async)
+        self.after(100, self._drain_queues)
+        self.after(400, self._refresh_status_async)
 
     # ------------------------------------------------------------------ UI --
 
@@ -82,183 +81,15 @@ class OpenN3DisplayApp(ctk.CTk):
         self.tabs = ctk.CTkTabview(self, anchor="nw")
         self.tabs.pack(fill="both", expand=True, padx=14, pady=(10, 14))
 
-        self.tab_setup = self.tabs.add("Guided Setup")
         self.tab_stream = self.tabs.add("Stream Control")
         self.tab_device = self.tabs.add("Device & Diagnostics")
         self.tab_mod = self.tabs.add("Mod Manager (/vendor)")
         self.tab_logs = self.tabs.add("Live Logs")
 
-        self._build_setup_tab()
         self._build_stream_tab()
         self._build_device_tab()
         self._build_mod_tab()
         self._build_logs_tab()
-
-    def _build_setup_tab(self) -> None:
-        hdr = ctk.CTkFrame(self.tab_setup)
-        hdr.pack(fill="x", padx=8, pady=8)
-        ctk.CTkLabel(
-            hdr,
-            text="End-to-End Readiness Checklist",
-            font=ctk.CTkFont(size=15, weight="bold"),
-        ).pack(side="left", padx=12, pady=10)
-        ctk.CTkButton(hdr, text="Recheck All", width=120, command=self._refresh_setup_async).pack(
-            side="right", padx=12, pady=10
-        )
-
-        self._setup_rows: dict[str, tuple[ctk.CTkLabel, ctk.CTkLabel]] = {}
-        container = ctk.CTkFrame(self.tab_setup, fg_color="transparent")
-        container.pack(fill="both", expand=True, padx=8, pady=4)
-
-        self._add_setup_row(
-            container,
-            "usb",
-            "1. Goggles USB Connection (2CA3:0020)",
-            "Plug in powered-on DJI Goggles N3 via USB data cable.",
-            btn_text=None,
-            btn_cmd=None,
-        )
-        self._add_setup_row(
-            container,
-            "adb",
-            "2. ADB Session Active",
-            "Requires N3 session ADB enabled via OpenDJI prerequisite.",
-            btn_text="Refresh",
-            btn_cmd=self._refresh_setup_async,
-        )
-        self._add_setup_row(
-            container,
-            "rndis",
-            "3. Direct USB RNDIS Link (192.168.60.1 -> 192.168.60.2)",
-            "Auto-detects Windows Remote NDIS adapter and assigns static IP via UAC.",
-            btn_text="Configure RNDIS IP (UAC)",
-            btn_cmd=self._on_assign_rndis,
-        )
-        self._add_setup_row(
-            container,
-            "ffmpeg",
-            "4. FFmpeg & NVIDIA NVENC Encoder",
-            "Auto-detects FFmpeg (winget install Gyan.FFmpeg) and verifies h264_nvenc.",
-            btn_text="Browse FFmpeg",
-            btn_cmd=lambda: self.tabs.set("Device & Diagnostics"),
-        )
-        self._add_setup_row(
-            container,
-            "mod",
-            "5. Low-Latency Receiver Mod (/vendor/mod_pc_display_exp.so)",
-            "Verified 38-52 ms OMX tunnel & timestamp mod (leaves stock mods intact).",
-            btn_text="Open Mod Manager",
-            btn_cmd=lambda: self.tabs.set("Mod Manager (/vendor)"),
-        )
-
-        footer = ctk.CTkFrame(self.tab_setup)
-        footer.pack(fill="x", padx=8, pady=(6, 8))
-        ctk.CTkButton(
-            footer,
-            text="Ready -> Go to Stream Control",
-            fg_color="#1f7a4c",
-            hover_color="#17613b",
-            height=38,
-            font=ctk.CTkFont(weight="bold"),
-            command=lambda: self.tabs.set("Stream Control"),
-        ).pack(side="right", padx=12, pady=10)
-
-    def _add_setup_row(self, parent, key: str, title: str, subtitle: str, btn_text: str | None, btn_cmd) -> None:
-        row = ctk.CTkFrame(parent)
-        row.pack(fill="x", pady=5)
-
-        badge = ctk.CTkLabel(
-            row,
-            text="CHECKING",
-            width=96,
-            font=ctk.CTkFont(size=11, weight="bold"),
-            fg_color="#2a3140",
-            corner_radius=6,
-            padx=8,
-            pady=4,
-        )
-        badge.pack(side="left", padx=12, pady=12)
-
-        info = ctk.CTkFrame(row, fg_color="transparent")
-        info.pack(side="left", fill="x", expand=True, padx=4, pady=8)
-        ctk.CTkLabel(info, text=title, font=ctk.CTkFont(size=13, weight="bold")).pack(anchor="w")
-        detail = ctk.CTkLabel(info, text=subtitle, font=ctk.CTkFont(size=11), text_color="#9aa4b2")
-        detail.pack(anchor="w")
-
-        if btn_text and btn_cmd:
-            ctk.CTkButton(row, text=btn_text, width=175, command=btn_cmd).pack(side="right", padx=12, pady=10)
-
-        self._setup_rows[key] = (badge, detail)
-
-    def _set_setup_badge(self, key: str, ok: bool, status_text: str, detail_text: str) -> None:
-        pair = self._setup_rows.get(key)
-        if not pair:
-            return
-        badge, detail = pair
-        badge.configure(text=status_text, fg_color="#1f7a4c" if ok else "#8f2929")
-        detail.configure(text=detail_text)
-
-    def _refresh_setup_async(self) -> None:
-        try:
-            cfg = self._collect_cfg_from_ui()
-        except Exception:
-            cfg = self.cfg
-
-        def work() -> None:
-            dev = DeviceController(cfg)
-            usb_ok = dev.detect_usb_goggles()
-            st = dev.query_status()
-            adapter = dev.find_rndis_adapter_name()
-            ff_ok, nvenc_ok, ff_info = dev.check_ffmpeg_nvenc()
-            from .mod_manager import file_md5
-            from .paths import bundled_mod_so
-
-            local_so = bundled_mod_so()
-            local_md5 = file_md5(local_so) if local_so.is_file() else ""
-            mod_ok = bool(st.exp_mod_md5)
-            mod_match = bool(mod_ok and local_md5 and st.exp_mod_md5 == local_md5)
-
-            def update_ui() -> None:
-                self._set_setup_badge(
-                    "usb",
-                    usb_ok,
-                    "CONNECTED" if usb_ok else "NOT FOUND",
-                    "DJI Goggles N3 (2CA3:0020) detected on USB." if usb_ok else "Connect powered-on N3 goggles via USB cable.",
-                )
-                self._set_setup_badge(
-                    "adb",
-                    st.adb_ok,
-                    "ONLINE" if st.adb_ok else "OFFLINE",
-                    f"Stock UI={'UP' if st.stock_ui_up else 'DOWN'} | Battery={st.battery_percent}%"
-                    if st.adb_ok and st.battery_percent is not None
-                    else ("ADB connected." if st.adb_ok else "Enable session ADB on the N3 via OpenDJI, then click Refresh."),
-                )
-                self._set_setup_badge(
-                    "rndis",
-                    st.rndis_ok,
-                    "PING OK" if st.rndis_ok else "NEEDS IP",
-                    f"Adapter: {adapter or 'not found'} | {cfg.host} reachable."
-                    if st.rndis_ok
-                    else f"Detected adapter: {adapter or 'none'} — click Configure RNDIS IP (UAC).",
-                )
-                self._set_setup_badge(
-                    "ffmpeg",
-                    ff_ok and nvenc_ok,
-                    "NVENC OK" if (ff_ok and nvenc_ok) else ("NO NVENC" if ff_ok else "MISSING"),
-                    ff_info if ff_ok else f"FFmpeg not found ({ff_info}). Install via: winget install Gyan.FFmpeg",
-                )
-                self._set_setup_badge(
-                    "mod",
-                    mod_ok,
-                    "MATCHES" if mod_match else ("INSTALLED" if mod_ok else "NOT INSTALLED"),
-                    f"/vendor/mod_pc_display_exp.so md5={st.exp_mod_md5}"
-                    if mod_ok
-                    else "Optional but recommended for 38-52 ms — install via Mod Manager tab.",
-                )
-
-            self._safe_after(0, update_ui)
-
-        threading.Thread(target=work, daemon=True).start()
 
     def _build_stream_tab(self) -> None:
         # Telemetry cards row
@@ -335,6 +166,7 @@ class OpenN3DisplayApp(ctk.CTk):
         self.var_duration = tk.StringVar()
         self.var_dup = tk.BooleanVar()
         self.var_auto_dev = tk.BooleanVar()
+        self.var_auto_adb = tk.BooleanVar()
 
         self._row_entry(left, 1, "Goggles RNDIS IP", self.var_host)
         self._row_entry(left, 2, "TCP Port", self.var_port)
@@ -349,7 +181,10 @@ class OpenN3DisplayApp(ctk.CTk):
             row=9, column=0, columnspan=2, sticky="w", padx=14, pady=(8, 4)
         )
         ctk.CTkCheckBox(left, text="Auto-launch receiver & restore stock UI", variable=self.var_auto_dev).grid(
-            row=10, column=0, columnspan=2, sticky="w", padx=14, pady=(4, 12)
+            row=10, column=0, columnspan=2, sticky="w", padx=14, pady=(4, 4)
+        )
+        ctk.CTkCheckBox(left, text="Auto-enable ADB session after reboot (N3 0900)", variable=self.var_auto_adb).grid(
+            row=11, column=0, columnspan=2, sticky="w", padx=14, pady=(4, 12)
         )
 
         # Right: Goggles OMX settings
@@ -399,9 +234,18 @@ class OpenN3DisplayApp(ctk.CTk):
         top = ctk.CTkFrame(self.tab_device)
         top.pack(fill="x", padx=8, pady=8)
 
-        ctk.CTkButton(top, text="Refresh Status", width=140, command=self._refresh_status_async).pack(
-            side="left", padx=10, pady=10
+        ctk.CTkButton(top, text="Refresh Status", width=130, command=self._refresh_status_async).pack(
+            side="left", padx=(10, 6), pady=10
         )
+        self.btn_enable_adb = ctk.CTkButton(
+            top,
+            text="Enable ADB Session",
+            fg_color="#1f7a4c",
+            hover_color="#17613b",
+            command=self._on_enable_adb,
+        )
+        self.btn_enable_adb.pack(side="left", padx=6, pady=10)
+        self._device_action_buttons.append(self.btn_enable_adb)
         ctk.CTkButton(
             top,
             text="Assign RNDIS IP (192.168.60.1)",
@@ -587,6 +431,7 @@ class OpenN3DisplayApp(ctk.CTk):
         self.var_duration.set(str(int(cfg.duration_sec) if cfg.duration_sec.is_integer() else cfg.duration_sec))
         self.var_dup.set(cfg.dup_frames)
         self.var_auto_dev.set(cfg.auto_start_device)
+        self.var_auto_adb.set(cfg.auto_enable_adb)
 
         self.var_use_exp.set(cfg.use_experimental_mod)
         self.var_reorder.set(cfg.omx.disable_reorder)
@@ -614,6 +459,7 @@ class OpenN3DisplayApp(ctk.CTk):
             duration_sec=float(self.var_duration.get().strip() or "0"),
             use_experimental_mod=self.var_use_exp.get(),
             auto_start_device=self.var_auto_dev.get(),
+            auto_enable_adb=self.var_auto_adb.get(),
             ffmpeg_path=self.var_ffmpeg.get().strip(),
             adb_path=self.var_adb.get().strip(),
             opendji_root=self.var_opendji.get().strip(),
@@ -737,6 +583,20 @@ class OpenN3DisplayApp(ctk.CTk):
 
         threading.Thread(target=wrapper, daemon=True).start()
 
+    def _on_enable_adb(self) -> None:
+        try:
+            cfg = self._collect_cfg_from_ui()
+        except Exception:
+            cfg = self.cfg
+
+        def work() -> None:
+            ok, msg = DeviceController(cfg, on_log=self._log).enable_adb_session()
+            self._log(("ADB: " if ok else "ADB ERROR: ") + msg)
+            if not ok:
+                self._safe_after(0, lambda m=msg: messagebox.showwarning("Enable ADB Session", m))
+
+        self._run_serialized_device_op("ENABLING ADB...", work)
+
     def _on_force_restore(self) -> None:
         try:
             cfg = self._collect_cfg_from_ui()
@@ -775,15 +635,11 @@ class OpenN3DisplayApp(ctk.CTk):
         threading.Thread(target=work, daemon=True).start()
 
     def _on_assign_rndis(self) -> None:
-        def work() -> None:
-            ok, msg = DeviceController(self.cfg).assign_windows_rndis_ip(elevate=True)
-            self._log(msg)
-            if not ok:
-                self._safe_after(0, lambda m=msg: messagebox.showwarning("RNDIS IP Assignment", m))
-            self._safe_after(0, self._refresh_status_async)
-            self._safe_after(100, self._refresh_setup_async)
-
-        threading.Thread(target=work, daemon=True).start()
+        ok, msg = DeviceController(self.cfg).assign_windows_rndis_ip()
+        self._log(msg)
+        if not ok:
+            messagebox.showwarning("RNDIS IP Assignment", msg)
+        self._refresh_status_async()
 
     def _on_pull_device_logs(self) -> None:
         cfg = self._collect_cfg_from_ui()
@@ -832,14 +688,13 @@ class OpenN3DisplayApp(ctk.CTk):
             "Confirm /vendor Write",
             "This will atomically install /vendor/mod_pc_display_exp.so using OpenDJI's vendor_push.py "
             "(leaving stock /vendor/mod_pc_display.so and /vendor/mod_display_hook.so untouched).\n\n"
-            "Have you visually confirmed goggles battery is >= 40% (or charging) and the USB cable is secure?",
+            "Confirm goggles battery >= 40% and USB cable is secure?",
         ):
             return
         cfg = self._collect_cfg_from_ui()
 
         def work() -> None:
-            # User explicitly confirmed >= 40% battery on the goggles OSD above
-            ok, msg = ModManager(cfg, on_log=self._log).install_experimental_mod(allow_unknown_battery=True)
+            ok, msg = ModManager(cfg, on_log=self._log).install_experimental_mod()
             out = ("SUCCESS: " if ok else "FAILED: ") + msg
             self._safe_after(0, lambda o=out: self._set_textbox(self.txt_mod, o))
 
@@ -866,26 +721,11 @@ class OpenN3DisplayApp(ctk.CTk):
         widget.insert("1.0", text)
 
     def _on_close(self) -> None:
-        if self._op_lock.locked() and not self._streaming:
-            messagebox.showwarning(
-                "Operation in Progress",
-                "A device/mod operation is currently running. Please wait for it to finish before closing.",
-            )
-            return
-        if self._streaming and self._stream_worker:
-            self._log("Closing requested — stopping stream and restoring stock UI...")
-            self.badge_status.configure(text="CLOSING...", fg_color="#b07d2b")
+        self._closing = True
+        if self._stream_worker:
             self._stream_worker.stop()
-            self._poll_close_ready()
-            return
-        self._closing = True
-        self.destroy()
-
-    def _poll_close_ready(self) -> None:
-        if self._op_lock.locked() or (self._stream_thread and self._stream_thread.is_alive()):
-            self.after(150, self._poll_close_ready)
-            return
-        self._closing = True
+        if self._stream_thread and self._stream_thread.is_alive():
+            self._stream_thread.join(timeout=4.0)
         self.destroy()
 
 

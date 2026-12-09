@@ -59,7 +59,6 @@ int pc_display_parse(const uint8_t *buf, size_t len, size_t *off,
 
 static volatile int g_run;
 static pthread_t g_thread;
-static int g_thread_started;
 static int g_listen = -1;
 static void logline(const char *fmt, ...)
 {
@@ -284,7 +283,6 @@ static int mod_init(void)
         __atomic_store_n(&g_run, 0, __ATOMIC_RELEASE);
         return 1;
     }
-    __atomic_store_n(&g_thread_started, 1, __ATOMIC_RELEASE);
     return 0;
 }
 
@@ -296,9 +294,7 @@ static void mod_exit(void)
         shutdown(ls, SHUT_RDWR);
         close(ls);
     }
-    if (__atomic_exchange_n(&g_thread_started, 0, __ATOMIC_ACQ_REL)) {
-        pthread_join(g_thread, NULL);
-    }
+    pthread_join(g_thread, NULL);
 #ifdef ODJI_PC_DISPLAY_OMX
     if (g_omx) {
         pc_omx_close(g_omx);

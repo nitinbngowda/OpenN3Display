@@ -70,6 +70,7 @@ class StreamConfig:
     listen_timeout_sec: int = 60
     use_experimental_mod: bool = True
     auto_start_device: bool = True
+    auto_enable_adb: bool = True
     ffmpeg_path: str = ""
     adb_path: str = ""
     opendji_root: str = r"C:\Development\OpenDJI"

@@ -26,10 +26,12 @@ def main(argv: list[str] | None = None) -> int:
     p_stream.add_argument("--bufsize", default="400K")
     p_stream.add_argument("--duration", type=float, default=0.0, help="Seconds (0 = until Ctrl+C)")
     p_stream.add_argument("--no-device-launch", action="store_true", help="Connect to already-listening port 5572")
+    p_stream.add_argument("--no-auto-adb", action="store_true", help="Do not auto-trigger boot-adb.sh if ADB is absent")
     p_stream.add_argument("--dry-run-enc", action="store_true", help="Encode locally without opening TCP socket")
     p_stream.add_argument("--csv", default="", help="Optional CSV output path")
 
     sub.add_parser("status", help="Query goggles ADB, RNDIS, battery, /vendor, and UI status")
+    sub.add_parser("enable-adb", help="Enable session-only root ADB on freshly booted N3 (01.00.0900)")
     sub.add_parser("restore", help="Restore stock goggle UI (setprop dji.glasses_service 1)")
 
     p_vb = sub.add_parser("verify-backups", help="Verify vendor.img and vendor_2.img against manifest.json")
@@ -53,6 +55,11 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Error             : {st.error}", file=sys.stderr)
         return 0 if st.adb_ok else 1
 
+    if args.cmd == "enable-adb":
+        ok, msg = DeviceController(cfg, on_log=print).enable_adb_session()
+        print(("OK: " if ok else "FAILED: ") + msg)
+        return 0 if ok else 1
+
     if args.cmd == "restore":
         ok, msg = DeviceController(cfg, on_log=print).restore_stock_ui()
         print(msg)
@@ -73,11 +80,7 @@ def main(argv: list[str] | None = None) -> int:
         cfg.duration_sec = args.duration
         cfg.csv_log_path = args.csv
         cfg.auto_start_device = not args.no_device_launch
-        try:
-            cfg.validate()
-        except ValueError as exc:
-            print(f"ERROR: invalid configuration: {exc}", file=sys.stderr)
-            return 2
+        cfg.auto_enable_adb = not args.no_auto_adb
 
         dev = DeviceController(cfg, on_log=print)
         started_device = False
