@@ -14,6 +14,7 @@ import time
 from typing import Callable
 
 from .config import StreamConfig
+from .elf_validate import ElfValidationError, validate_executable
 from .paths import bundled_launcher_sh, bundled_video0_rx, find_adb, find_opendji_root
 
 DEVICE_SCRATCH = "/data/local/tmp/odji"
@@ -287,11 +288,29 @@ class DeviceController:
         return False, f"Timed out after {timeout_sec:.0f}s waiting for ADB root session"
 
     def sync_video0_binary(self) -> tuple[bool, str]:
-        """Push standalone `n3_video0_rx` to `/data/local/tmp/odji/` and verify SHA-256 (zero /vendor writes)."""
+        """Validate and push standalone `n3_video0_rx` to `/data/local/tmp/odji/` (zero /vendor writes)."""
         src = bundled_video0_rx()
         if not src.is_file():
             return False, f"Bundled VIDEO0 receiver missing: {src}"
+        try:
+            validate_executable(src)
+        except ElfValidationError as exc:
+            return False, f"Invalid VIDEO0 receiver ELF ({src}): {exc}"
+
         want = hashlib.sha256(src.read_bytes()).hexdigest()
+        manifest = src.parent / "SHA256SUMS.txt"
+        if manifest.is_file():
+            expected_hash = ""
+            for line in manifest.read_text(encoding="utf-8").splitlines():
+                parts = line.strip().split()
+                if len(parts) >= 2 and parts[-1] == src.name:
+                    expected_hash = parts[0].lower()
+                    break
+            if expected_hash and expected_hash != want.lower():
+                return False, (
+                    f"VIDEO0 binary manifest SHA-256 mismatch: "
+                    f"file={want[:12]} manifest={expected_hash[:12]}"
+                )
 
         r_dir = self.shell(f"mkdir -p {DEVICE_SCRATCH}")
         if r_dir.returncode != 0:
@@ -324,7 +343,9 @@ class DeviceController:
             ok, msg = self.stop_stock_ui()
             if not ok:
                 return False, msg
-            self._stop_video0_receiver()
+            if not self._stop_video0_receiver():
+                self.restore_stock_ui(stability_sec=0.0)
+                return False, "Existing n3_video0_rx process did not terminate after SIGKILL"
             launch = (
                 f"nohup {DEVICE_VIDEO0_RX} --port {self.cfg.port} "
                 f"--width {self.cfg.width} --height {self.cfg.height} "
@@ -370,7 +391,8 @@ class DeviceController:
                 return False, f"Failed creating arm file: {r_arm.stderr or r_arm.stdout}"
 
         port_hex = f"{self.cfg.port:04X}"
-        deadline = time.monotonic() + self.cfg.listen_timeout_sec
+        start_wait = time.monotonic()
+        deadline = start_wait + self.cfg.listen_timeout_sec
         self._log(f"Waiting for port {self.cfg.port} LISTEN on {self.cfg.host}...")
         while time.monotonic() < deadline:
             hit = self.shell(f"grep -i ':{port_hex} .* 0A ' /proc/net/tcp /proc/net/tcp6 2>/dev/null")
@@ -378,21 +400,34 @@ class DeviceController:
                 if self.ping_host():
                     self._log(f"Receiver listening on {self.cfg.host}:{self.cfg.port}")
                     return True, "Receiver ready"
+            if self.cfg.receiver_backend == "video0" and (time.monotonic() - start_wait) >= 1.5:
+                alive = self.shell("pgrep -x n3_video0_rx 2>/dev/null")
+                if not alive.stdout.strip():
+                    tail = self.shell(f"tail -n 20 {DEVICE_VIDEO0_LOG} 2>&1").stdout.strip()
+                    self.restore_stock_ui(stability_sec=0.0)
+                    return False, f"n3_video0_rx exited before LISTEN: {tail or 'no log output'}"
             time.sleep(0.3)
 
         self.restore_stock_ui(stability_sec=0.0)
         return False, f"Timed out after {self.cfg.listen_timeout_sec}s waiting for port {self.cfg.port} LISTEN"
 
-    def _stop_video0_receiver(self) -> None:
-        """Terminate any running `n3_video0_rx` process and verify it exits (escalating to SIGKILL)."""
+    def _stop_video0_receiver(self) -> bool:
+        """Terminate any running `n3_video0_rx` process and verify exit (escalating to SIGKILL)."""
         self.shell("pkill -x n3_video0_rx 2>/dev/null || true")
         deadline = time.monotonic() + 2.0
         while time.monotonic() < deadline:
             chk = self.shell("pgrep -x n3_video0_rx 2>/dev/null")
             if not chk.stdout.strip():
-                return
+                return True
             time.sleep(0.15)
         self.shell("pkill -9 -x n3_video0_rx 2>/dev/null || true")
+        kill_deadline = time.monotonic() + 2.0
+        while time.monotonic() < kill_deadline:
+            chk = self.shell("pgrep -x n3_video0_rx 2>/dev/null")
+            if not chk.stdout.strip():
+                return True
+            time.sleep(0.15)
+        return False
 
     def restore_stock_ui(self, timeout_sec: float = 30.0, stability_sec: float = 4.0) -> tuple[bool, str]:
         """Restore stock goggle UI and verify `dji.glasses_service==1`, `running`, and `0x1c00`."""

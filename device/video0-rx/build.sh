@@ -3,11 +3,22 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-OUT="${SCRIPT_DIR}/../prebuilt/n3_video0_rx"
+PREBUILT_DIR="${SCRIPT_DIR}/../prebuilt"
+OUT="${PREBUILT_DIR}/n3_video0_rx"
+MANIFEST="${PREBUILT_DIR}/SHA256SUMS.txt"
 CC="${NDK_CC:-aarch64-linux-android28-clang}"
 
 "$CC" -O2 -Wall -Wextra -fPIE -pie -Wl,--export-dynamic \
     "${SCRIPT_DIR}/n3_video0_rx.c" -o "$OUT" -ldl
 
 ls -lh "$OUT"
-sha256sum "$OUT"
+HASH="$(sha256sum "$OUT" | awk '{print $1}')"
+echo "${HASH}  n3_video0_rx"
+
+if [ -f "$MANIFEST" ]; then
+    TMP_MANIFEST="$(mktemp)"
+    grep -v '  n3_video0_rx$' "$MANIFEST" > "$TMP_MANIFEST" || true
+    echo "${HASH}  n3_video0_rx" >> "$TMP_MANIFEST"
+    mv "$TMP_MANIFEST" "$MANIFEST"
+    echo "Updated ${MANIFEST}"
+fi

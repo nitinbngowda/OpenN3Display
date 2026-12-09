@@ -17,8 +17,10 @@
 #include <arpa/inet.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
@@ -184,8 +186,7 @@ typedef struct {
 } rx_ctx_t;
 
 static volatile sig_atomic_t g_stop = 0;
-static volatile sig_atomic_t g_lfd = -1;
-static volatile sig_atomic_t g_cfd = -1;
+static int g_sig_pipe[2] = { -1, -1 };
 
 /* Stub out DJI's optional codec debug_hub inotify watcher (which asserts under
  * u:r:su:s0 on /data/codec_debug_hub) via --export-dynamic symbol interposition.
@@ -204,10 +205,11 @@ static void on_sig(int s)
 {
     (void)s;
     g_stop = 1;
-    int lfd = (int)g_lfd;
-    if (lfd >= 0) close(lfd);
-    int cfd = (int)g_cfd;
-    if (cfd >= 0) close(cfd);
+    if (g_sig_pipe[1] >= 0) {
+        char b = 1;
+        ssize_t r = write(g_sig_pipe[1], &b, 1);
+        (void)r;
+    }
 }
 
 static uint32_t align_up(uint32_t v, uint32_t a)
@@ -580,10 +582,40 @@ static int init_pipeline(rx_ctx_t *c)
 
 /* ------------------------------------------------------------- TCP server */
 
+static int wait_fd_or_stop(int fd)
+{
+    while (!g_stop) {
+        struct pollfd pfds[2];
+        nfds_t nfds = 1;
+        pfds[0].fd = fd;
+        pfds[0].events = POLLIN;
+        pfds[0].revents = 0;
+        if (g_sig_pipe[0] >= 0) {
+            pfds[1].fd = g_sig_pipe[0];
+            pfds[1].events = POLLIN;
+            pfds[1].revents = 0;
+            nfds = 2;
+        }
+        int pr = poll(pfds, nfds, -1);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (nfds == 2 && (pfds[1].revents & POLLIN)) {
+            return -1;
+        }
+        if (pfds[0].revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL)) {
+            return 0;
+        }
+    }
+    return -1;
+}
+
 static int read_exact(int fd, uint8_t *buf, size_t n)
 {
     size_t got = 0;
     while (got < n && !g_stop) {
+        if (wait_fd_or_stop(fd) != 0) return -1;
         ssize_t r = read(fd, buf + got, n - got);
         if (r == 0) return -1;
         if (r < 0) {
@@ -632,15 +664,16 @@ static int serve_tcp(rx_ctx_t *c, int port)
     fprintf(stderr, "listening on 0.0.0.0:%d (VIDEO0 zero-copy)\n", port);
     fflush(stderr);
 
-    g_lfd = lfd;
+    if (wait_fd_or_stop(lfd) != 0) {
+        close(lfd);
+        return -1;
+    }
     int cfd = accept(lfd, NULL, NULL);
-    g_lfd = -1;
     close(lfd);
     if (cfd < 0) {
         if (!g_stop) perror("accept");
         return -1;
     }
-    g_cfd = cfd;
     setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
     fprintf(stderr, "client connected\n");
     fflush(stderr);
@@ -683,7 +716,6 @@ static int serve_tcp(rx_ctx_t *c, int port)
         }
     }
 
-    g_cfd = -1;
     close(cfd);
     fprintf(stderr, "client closed: sub=%lu dec=%lu push=%lu pop=%lu reclaim=%lu skip=%lu err=%lu\n",
             c->st_submitted,
@@ -752,6 +784,11 @@ int main(int argc, char **argv)
         }
     }
 
+    if (pipe(g_sig_pipe) == 0) {
+        fcntl(g_sig_pipe[0], F_SETFL, O_NONBLOCK);
+        fcntl(g_sig_pipe[1], F_SETFL, O_NONBLOCK);
+    }
+
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
     sa.sa_handler = on_sig;
@@ -777,6 +814,9 @@ int main(int argc, char **argv)
     if (init_pipeline(c) != 0) _exit(3);
 
     if (smoke_test) {
+        /* Intentional live hardware HAL/VDEC/VIDEO0 init verification.
+         * _exit(0) skips DJI DUSS C++ destructors (which hang on teardown);
+         * the Linux kernel automatically closes /dev/ion and /dev/dji_display fds. */
         fprintf(stderr, "SMOKE_TEST_OK\n");
         fflush(stderr);
         _exit(0);

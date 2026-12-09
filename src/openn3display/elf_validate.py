@@ -136,3 +136,61 @@ def validate_library(path: str | Path, *, require_entry: bool = True) -> ElfRepo
     with Path(path).open("rb") as f:
         data = f.read(MAX_LIBRARY_BYTES + 1)
     return validate_bytes(data, require_entry=require_entry)
+
+
+def validate_executable_bytes(data: bytes) -> ElfReport:
+    """Verify ELF64 little-endian AArch64 executable (ET_DYN PIE or ET_EXEC) bounds."""
+    if len(data) > MAX_LIBRARY_BYTES:
+        raise ElfValidationError("executable exceeds 64 MiB host size bound")
+    header = _slice(data, 0, 64, "ELF header")
+    ident = header[:16]
+    if ident[:4] != b"\x7fELF":
+        raise ElfValidationError("not an ELF file")
+    if ident[4:7] != b"\x02\x01\x01":
+        raise ElfValidationError("requires ELF64, little-endian, ELF version 1")
+
+    (
+        _,
+        kind,
+        machine,
+        version,
+        _,
+        phoff,
+        shoff,
+        _,
+        ehsize,
+        phentsize,
+        phnum,
+        _,
+        shnum,
+        _,
+    ) = struct.unpack("<16sHHIQQQIHHHHHH", header)
+    if kind not in (2, 3) or machine != EM_AARCH64 or version != 1 or ehsize != 64:
+        raise ElfValidationError("requires an AArch64 ELF64 executable")
+    if phnum == 0 or phnum == 0xFFFF or (shoff != 0 and shnum == 0):
+        raise ElfValidationError("invalid or extended ELF program-header count")
+    if phentsize != 56 or phoff < 64:
+        raise ElfValidationError("invalid program-header table")
+
+    _slice(data, phoff, phnum * phentsize, "program-header table")
+    has_load = False
+    for idx in range(phnum):
+        ptype, _, offset, _, _, filesz, memsz, _ = struct.unpack_from(
+            "<IIQQQQQQ", data, phoff + idx * phentsize
+        )
+        _slice(data, offset, filesz, "program segment")
+        if ptype == 1:  # PT_LOAD
+            if filesz > memsz:
+                raise ElfValidationError("load segment file size exceeds memory size")
+            has_load = True
+    if not has_load:
+        raise ElfValidationError("executable has no PT_LOAD segments")
+
+    return ElfReport(machine=machine, entry_found=False, size_bytes=len(data))
+
+
+def validate_executable(path: str | Path) -> ElfReport:
+    """Read and validate an on-disk AArch64 executable before any device I/O."""
+    with Path(path).open("rb") as f:
+        data = f.read(MAX_LIBRARY_BYTES + 1)
+    return validate_executable_bytes(data)

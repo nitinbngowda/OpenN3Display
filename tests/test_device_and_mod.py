@@ -375,4 +375,89 @@ def test_mod_manager_refuses_overwrite_when_different_md5_without_force(monkeypa
     assert "already exists with a different MD5" in msg
 
 
+def test_validate_executable_accepts_prebuilt_video0_rx_and_rejects_junk():
+    from openn3display.elf_validate import ElfValidationError, validate_executable, validate_executable_bytes
+    from openn3display.paths import bundled_video0_rx
+
+    rep = validate_executable(bundled_video0_rx())
+    assert rep.machine == 183
+    assert rep.size_bytes > 4096
+
+    with pytest.raises(ElfValidationError):
+        validate_executable_bytes(b"not an elf binary" * 8)
+
+
+def test_sync_video0_binary_rejects_manifest_sha_mismatch(monkeypatch, tmp_path):
+    from openn3display import device as device_mod
+    from openn3display.paths import bundled_video0_rx
+
+    fake_bin = tmp_path / "n3_video0_rx"
+    fake_bin.write_bytes(bundled_video0_rx().read_bytes())
+    (tmp_path / "SHA256SUMS.txt").write_text("0" * 64 + "  n3_video0_rx\n", encoding="utf-8")
+
+    monkeypatch.setattr(device_mod, "bundled_video0_rx", lambda: fake_bin)
+    dev = DeviceController(StreamConfig())
+    ok, msg = dev.sync_video0_binary()
+    assert ok is False
+    assert "manifest SHA-256 mismatch" in msg
+
+
+def test_stop_video0_receiver_verifies_exit_after_sigkill(monkeypatch):
+    dev = DeviceController(StreamConfig())
+    calls: list[str] = []
+
+    def fake_shell(cmd: str, timeout: float = 15.0):
+        calls.append(cmd)
+        if "pgrep -x n3_video0_rx" in cmd:
+            return subprocess.CompletedProcess(["adb"], 0, "1234\n", "")
+        return subprocess.CompletedProcess(["adb"], 0, "", "")
+
+    monkeypatch.setattr(dev, "shell", fake_shell)
+    monkeypatch.setattr("openn3display.device.time.sleep", lambda _s: None)
+    # Advance monotonic clock fast so both 2s deadlines expire quickly
+    t = [0.0]
+
+    def fast_mono():
+        t[0] += 0.7
+        return t[0]
+
+    monkeypatch.setattr("openn3display.device.time.monotonic", fast_mono)
+    assert dev._stop_video0_receiver() is False
+    assert any("pkill -9 -x n3_video0_rx" in c for c in calls)
+
+
+def test_start_receiver_video0_detects_early_process_exit(monkeypatch):
+    cfg = StreamConfig(receiver_backend="video0", auto_enable_adb=False, listen_timeout_sec=20.0)
+    dev = DeviceController(cfg)
+    monkeypatch.setattr(dev, "sync_video0_binary", lambda: (True, "ok"))
+    monkeypatch.setattr(dev, "stop_stock_ui", lambda: (True, "stopped"))
+    monkeypatch.setattr(dev, "_stop_video0_receiver", lambda: True)
+    restored = []
+    monkeypatch.setattr(dev, "restore_stock_ui", lambda stability_sec=0.0: (restored.append(True) or True, "up"))
+
+    def fake_shell(cmd: str, timeout: float = 15.0):
+        if "nohup" in cmd:
+            return subprocess.CompletedProcess(["adb"], 0, "", "")
+        if "/proc/net/tcp" in cmd:
+            return subprocess.CompletedProcess(["adb"], 1, "", "")
+        if "pgrep -x n3_video0_rx" in cmd:
+            return subprocess.CompletedProcess(["adb"], 1, "", "")
+        if "tail -n 20" in cmd:
+            return subprocess.CompletedProcess(["adb"], 0, "vdec open failed", "")
+        return subprocess.CompletedProcess(["adb"], 0, "", "")
+
+    monkeypatch.setattr(dev, "shell", fake_shell)
+    monkeypatch.setattr("openn3display.device.time.sleep", lambda _s: None)
+    t = [0.0]
+
+    def fast_mono():
+        t[0] += 1.0
+        return t[0]
+
+    monkeypatch.setattr("openn3display.device.time.monotonic", fast_mono)
+    ok, msg = dev.start_receiver()
+    assert ok is False
+    assert "exited before LISTEN" in msg
+    assert "vdec open failed" in msg
+    assert restored == [True]
 
