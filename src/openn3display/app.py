@@ -438,6 +438,33 @@ class OpenN3DisplayApp(tk.Tk):
         self.btn_restore_dev.pack(side="right", padx=10, pady=10)
         self._device_action_buttons.append(self.btn_restore_dev)
 
+        persist_bar = tk.Frame(self.tab_device, bg=panel_bg, highlightthickness=1, highlightbackground="#2e3544", bd=0)
+        persist_bar.pack(fill="x", padx=10, pady=(0, 10))
+        tk.Label(
+            persist_bar,
+            text="Untethered Boot Persistence (/cache/upgrade_test, zero /vendor writes):",
+            bg=panel_bg,
+            fg="#dce4ee",
+            font=("Segoe UI", 9, "bold"),
+        ).pack(side="left", padx=(12, 8), pady=8)
+        self.btn_install_persist = self._mk_button(
+            persist_bar,
+            text="Install Persistent Root",
+            bg="#1f7a4c",
+            hover="#17613b",
+            command=self._on_install_persist,
+        )
+        self.btn_install_persist.pack(side="left", padx=6, pady=8)
+        self.btn_uninstall_persist = self._mk_button(
+            persist_bar,
+            text="Uninstall Persistent Root",
+            bg="#6b3a3a",
+            hover="#572e2e",
+            command=self._on_uninstall_persist,
+        )
+        self.btn_uninstall_persist.pack(side="left", padx=6, pady=8)
+        self._device_action_buttons.extend([self.btn_install_persist, self.btn_uninstall_persist])
+
         self.txt_status = self._make_textbox(self.tab_device, height_lines=9, font_size=10, expand=False)
         self.txt_dev_logs = self._make_textbox(self.tab_device, height_lines=12, font_size=9, expand=True)
 
@@ -749,6 +776,46 @@ class OpenN3DisplayApp(tk.Tk):
 
         self._run_serialized_device_op("RESTORING UI...", work)
 
+    def _on_install_persist(self) -> None:
+        if not messagebox.askyesno(
+            "Install Persistent Root",
+            "Install self-rearming boot persistence into /cache/upgrade_test/persist.sh?\n\n"
+            "- Enables root ADB automatically after every cold reboot (no PC trigger needed)\n"
+            "- Runs optional /data/dji/on_boot.sh for standalone mods\n"
+            "- Zero /vendor or /system writes, zero devmem, instant 1-click uninstall",
+        ):
+            return
+        cfg = self.cfg
+
+        def work() -> None:
+            ok, msg = DeviceController(cfg, on_log=self._log).install_persistent_root()
+            if ok:
+                self._safe_after(0, lambda m=msg: messagebox.showinfo("Persistent Root Installed", m))
+            else:
+                self._safe_after(0, lambda m=msg: messagebox.showwarning("Persistent Root", m))
+            self._safe_after(0, self._refresh_status_async)
+
+        self._run_serialized_device_op("INSTALLING PERSIST...", work)
+
+    def _on_uninstall_persist(self) -> None:
+        if not messagebox.askyesno(
+            "Uninstall Persistent Root",
+            "Remove /cache/upgrade_test/persist.sh and trigger files?\n"
+            "Your goggles will boot 100% stock on the next reboot.",
+        ):
+            return
+        cfg = self.cfg
+
+        def work() -> None:
+            ok, msg = DeviceController(cfg, on_log=self._log).uninstall_persistent_root()
+            if ok:
+                self._safe_after(0, lambda m=msg: messagebox.showinfo("Persistent Root Removed", m))
+            else:
+                self._safe_after(0, lambda m=msg: messagebox.showwarning("Persistent Root", m))
+            self._safe_after(0, self._refresh_status_async)
+
+        self._run_serialized_device_op("REMOVING PERSIST...", work)
+
     def _on_enable_adb(self) -> None:
         try:
             cfg = self._collect_cfg_from_ui()
@@ -786,14 +853,18 @@ class OpenN3DisplayApp(tk.Tk):
             cfg = self.cfg
 
         def work() -> None:
-            st = DeviceController(cfg).query_status()
-            text = self._format_status(st, cfg)
+            dev = DeviceController(cfg)
+            st = dev.query_status()
+            persist_str = "unknown"
+            if st.adb_ok:
+                _, persist_str = dev.check_persistent_root()
+            text = self._format_status(st, cfg, persist_str)
             self._safe_after(0, lambda t=text: self._set_textbox(self.txt_status, t))
 
         threading.Thread(target=work, daemon=True).start()
 
     @staticmethod
-    def _format_status(st: DeviceStatus, cfg: StreamConfig) -> str:
+    def _format_status(st: DeviceStatus, cfg: StreamConfig, persist_str: str = "unknown") -> str:
         bat = f"{st.battery_percent}%" if st.battery_percent is not None else "unknown (check goggle OSD)"
         lines = [
             f"ADB Connected       : {'YES' if st.adb_ok else 'NO'}",
@@ -802,6 +873,7 @@ class OpenN3DisplayApp(tk.Tk):
             f"(prop={st.glasses_service_prop or '?'}, svc={st.init_svc_state or '?'}, 0x1c00={st.mailbox_0x1c00})",
             f"Port {cfg.port} LISTEN    : {'YES' if st.port_5572_listening else 'NO'}",
             f"Goggles Battery     : {bat}",
+            f"Persistent Root     : {persist_str}",
             f"Receiver Backend    : VIDEO0 Zero-Copy (zero /vendor writes)",
         ]
         if st.error:

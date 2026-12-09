@@ -461,3 +461,47 @@ def test_start_receiver_video0_detects_early_process_exit(monkeypatch):
     assert "vdec open failed" in msg
     assert restored == [True]
 
+
+def test_persistent_root_install_check_and_uninstall(monkeypatch):
+    cfg = StreamConfig(auto_enable_adb=False)
+    dev = DeviceController(cfg)
+    armed_state = {"armed": False}
+    dji_cmds: list[str] = []
+
+    def fake_adb(*args: str, timeout: float = 15.0):
+        return subprocess.CompletedProcess(["adb", *args], 0, "", "")
+
+    def fake_shell(cmd: str, timeout: float = 15.0):
+        if "cat /data/local/tmp/odji/pchk" in cmd:
+            txt = "ARMED\n" if armed_state["armed"] else "NO\n"
+            return subprocess.CompletedProcess(["adb"], 0, txt, "")
+        if "tail -n 3 /data/local/tmp/odji/persist.log" in cmd:
+            return subprocess.CompletedProcess(["adb"], 0, "persist_ran_boot_225\n", "")
+        return subprocess.CompletedProcess(["adb"], 0, "", "")
+
+    def fake_dji(cmd: str, timeout: float = 15.0):
+        dji_cmds.append(cmd)
+        if "UP_INFO_BLK_UP_TEST_SAVED_CMD" in cmd and "cp " in cmd:
+            armed_state["armed"] = True
+        if "rm -f" in cmd:
+            armed_state["armed"] = False
+        return 0, ""
+
+    monkeypatch.setattr(dev, "adb", fake_adb)
+    monkeypatch.setattr(dev, "shell", fake_shell)
+    monkeypatch.setattr(dev, "run_in_dji_services", fake_dji)
+
+    ok_i, msg_i = dev.install_persistent_root()
+    assert ok_i is True
+    assert "zero /vendor writes" in msg_i
+
+    armed, detail = dev.check_persistent_root()
+    assert armed is True
+    assert "ARMED" in detail
+
+    ok_u, msg_u = dev.uninstall_persistent_root()
+    assert ok_u is True
+    assert "100% stock" in msg_u
+    armed2, _ = dev.check_persistent_root()
+    assert armed2 is False
+

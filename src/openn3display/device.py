@@ -27,6 +27,63 @@ DEVICE_LOCK = f"{DEVICE_SCRATCH}/pc-display.lock"
 DEVICE_ARM = f"{DEVICE_SCRATCH}/pc-display-arm"
 DEVICE_LOG = f"{DEVICE_SCRATCH}/pc-display.log"
 DEVICE_UI_OUT = f"{DEVICE_SCRATCH}/ui.out"
+PERSIST_DIR = "/cache/upgrade_test"
+PERSIST_ARMED_CMD = "/system/bin/sh /cache/upgrade_test/persist.sh # upgrade_test"
+PERSIST_SCRIPT = """#!/system/bin/sh
+# OpenN3Display self-rearming boot persistence for DJI Goggles N3 (e3t_zv300, fw 01.00.0900)
+# Triggered at boot by stock /system/bin/upgrade_test load_cmd via /cache/upgrade_test/upgrade_info.
+# Zero /vendor writes, zero /system writes, zero devmem.
+
+LOG=/cache/upgrade_test/persist.log
+LOG2=/data/local/tmp/odji/persist.log
+log() {
+  echo "$1" >> "$LOG" 2>/dev/null
+  echo "$1" >> "$LOG2" 2>/dev/null
+}
+
+BOOT=$(getprop persist.sys.boot_index)
+CTX=$(id -Z 2>/dev/null)
+log "persist_ran_boot_${BOOT}_$(date +%s) ctx=${CTX}"
+
+# 1) Delayed self-rearm after upgrade_test removes UP_INFO_BLK_UP_TEST_SAVED_CMD
+(
+  sleep 8
+  CMD="/system/bin/sh /cache/upgrade_test/persist.sh # upgrade_test"
+  LEN=$(printf '%s' "$CMD" | busybox wc -c)
+  printf '%s' "$CMD" > /cache/upgrade_test/UP_INFO_BLK_UP_TEST_SAVED_CMD
+  printf 'upgrade_tag:client_saved_cmd_size\\nvalue:0x%x\\n' "$LEN" > /cache/upgrade_test/upgrade_info
+  sync
+  log "rearmed_boot_${BOOT}_$(date +%s) len=${LEN}"
+) >/dev/null 2>&1 </dev/null &
+
+# 2) Persistent root ADB after setup_usb.sh completes
+(
+  sleep 6
+  CUR=$(getprop sys.usb.config)
+  case "$CUR" in
+    *adb*)
+      log "adb_already_on_boot_${BOOT} cfg=${CUR}"
+      ;;
+    *)
+      setprop sys.usb.config none
+      sleep 1
+      setprop sys.usb.config rndis,mass_storage,bulk,acm,adb
+      sleep 1
+      log "adb_enabled_boot_${BOOT} cfg=$(getprop sys.usb.config)"
+      ;;
+  esac
+) >/dev/null 2>&1 </dev/null &
+
+# 3) Optional standalone user boot hook (/data/dji/on_boot.sh)
+(
+  sleep 10
+  if [ -f /data/dji/on_boot.sh ]; then
+    log "on_boot_start_boot_${BOOT}"
+    /system/bin/sh /data/dji/on_boot.sh >> "$LOG" 2>&1
+    log "on_boot_rc_$?_boot_${BOOT}"
+  fi
+) >/dev/null 2>&1 </dev/null &
+"""
 
 
 @dataclass
@@ -526,3 +583,102 @@ class DeviceController:
         if r.returncode != 0:
             return False, (r.stderr or r.stdout or f"Run as Administrator to assign static IP on '{target}'").strip()
         return True, f"Assigned {ip}/24 to '{target}'"
+
+    def check_persistent_root(self) -> tuple[bool, str]:
+        """Check whether `/cache/upgrade_test/persist.sh` boot persistence is armed."""
+        probe_out = f"{DEVICE_SCRATCH}/pchk"
+        # Keep command compact (<160 bytes) for dji_mb_ctrl payload size limit
+        cmd = (
+            f"P={PERSIST_DIR}; [ -f $P/persist.sh ] && [ -f $P/UP_INFO_BLK_UP_TEST_SAVED_CMD ] && "
+            f"[ -s $P/upgrade_info ] && echo ARMED > {probe_out} || echo NO > {probe_out}"
+        )
+        rc, err = self.run_in_dji_services(cmd)
+        if rc != 0:
+            return False, f"Status check failed (rc={rc}): {err}"
+        raw = self.shell(f"cat {probe_out} 2>/dev/null").stdout.strip()
+        if raw.startswith("ARMED"):
+            tail = self.shell(f"tail -n 3 {DEVICE_SCRATCH}/persist.log 2>/dev/null").stdout.strip()
+            summary = " | ".join(ln.strip() for ln in tail.splitlines() if ln.strip())
+            return True, f"ARMED (zero /vendor writes){(': ' + summary) if summary else ''}"
+        return False, "NOT INSTALLED"
+
+    def install_persistent_root(self) -> tuple[bool, str]:
+        """Install self-rearming `/cache/upgrade_test/persist.sh` (zero /vendor writes, zero devmem)."""
+        if self.cfg.auto_enable_adb:
+            ok_adb, msg_adb = self.enable_adb_session()
+            if not ok_adb:
+                return False, msg_adb
+
+        r_dir = self.shell(f"mkdir -p {DEVICE_SCRATCH}")
+        if r_dir.returncode != 0:
+            return False, f"Failed creating {DEVICE_SCRATCH}: {r_dir.stderr or r_dir.stdout}"
+
+        cmd_bytes = PERSIST_ARMED_CMD.encode("ascii")
+        tag_bytes = f"upgrade_tag:client_saved_cmd_size\nvalue:0x{len(cmd_bytes):x}\n".encode("ascii")
+        sh_bytes = PERSIST_SCRIPT.replace("\r\n", "\n").encode("utf-8")
+
+        stage_pairs = (
+            ("persist.sh.stage", sh_bytes),
+            ("blk.stage", cmd_bytes),
+            ("tag.stage", tag_bytes),
+        )
+        tmp_files: list[Path] = []
+        try:
+            for name, payload in stage_pairs:
+                with tempfile.NamedTemporaryFile(delete=False) as tf:
+                    tf.write(payload)
+                    local_p = Path(tf.name)
+                tmp_files.append(local_p)
+                r_push = self.adb("push", str(local_p), f"{DEVICE_SCRATCH}/{name}", timeout=15.0)
+                if r_push.returncode != 0:
+                    return False, f"adb push {name} failed: {r_push.stderr or r_push.stdout}"
+        finally:
+            for p in tmp_files:
+                try:
+                    p.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+        # Split across two short dji_services commands to stay well under dji_mb_ctrl's ~256B limit
+        self._log("Installing /cache/upgrade_test/persist.sh via dji_services (zero /vendor writes)...")
+        rc1, err1 = self.run_in_dji_services(
+            f"mkdir -p {PERSIST_DIR}; "
+            f"cp {DEVICE_SCRATCH}/persist.sh.stage {PERSIST_DIR}/persist.sh; "
+            f"chmod 755 {PERSIST_DIR}/persist.sh"
+        )
+        if rc1 != 0:
+            return False, f"Failed installing persist.sh (rc={rc1}): {err1}"
+
+        rc2, err2 = self.run_in_dji_services(
+            f"cp {DEVICE_SCRATCH}/blk.stage {PERSIST_DIR}/UP_INFO_BLK_UP_TEST_SAVED_CMD; "
+            f"cp {DEVICE_SCRATCH}/tag.stage {PERSIST_DIR}/upgrade_info; sync"
+        )
+        if rc2 != 0:
+            return False, f"Failed arming upgrade_test trigger (rc={rc2}): {err2}"
+
+        armed, detail = self.check_persistent_root()
+        if not armed:
+            return False, f"Post-install verification failed: {detail}"
+        self._log(f"Persistent root installed and verified: {detail}")
+        return True, f"Persistent root armed in {PERSIST_DIR} (survives untethered reboots; zero /vendor writes)"
+
+    def uninstall_persistent_root(self) -> tuple[bool, str]:
+        """Remove `/cache/upgrade_test/persist.sh` and trigger files so goggles boot 100% stock."""
+        if self.cfg.auto_enable_adb:
+            ok_adb, msg_adb = self.enable_adb_session()
+            if not ok_adb:
+                return False, msg_adb
+
+        self._log("Removing /cache/upgrade_test persistence files...")
+        rc, err = self.run_in_dji_services(
+            f"rm -f {PERSIST_DIR}/UP_INFO_BLK_UP_TEST_SAVED_CMD "
+            f"{PERSIST_DIR}/upgrade_info {PERSIST_DIR}/persist.sh {PERSIST_DIR}/persist.log; sync"
+        )
+        if rc != 0:
+            return False, f"Failed removing persistence files (rc={rc}): {err}"
+
+        armed, detail = self.check_persistent_root()
+        if armed:
+            return False, f"Persistence still appears armed after removal: {detail}"
+        self._log("Persistent root uninstalled; goggles will boot 100% stock.")
+        return True, "Persistent root removed (goggles will boot 100% stock on next reboot)"

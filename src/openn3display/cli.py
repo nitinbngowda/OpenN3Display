@@ -37,6 +37,9 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("status", help="Query goggles ADB, RNDIS, battery, /vendor, and UI status")
     sub.add_parser("probe-gpu", help="Auto-detect available hardware H.264 encoders (DXGI-NVENC, NVENC, QSV, AMF)")
     sub.add_parser("enable-adb", help="Enable session-only root ADB on freshly booted N3 (01.00.0900)")
+    sub.add_parser("install-persist", help="Install self-rearming /cache/upgrade_test persistent root ADB + /data/dji/on_boot.sh hook (zero /vendor writes)")
+    sub.add_parser("uninstall-persist", help="Remove /cache/upgrade_test persistence so goggles boot 100% stock")
+    sub.add_parser("persist-status", help="Check whether /cache/upgrade_test persistent root is armed")
     sub.add_parser("restore", help="Restore stock goggle UI (setprop dji.glasses_service 1)")
 
     p_vb = sub.add_parser("verify-backups", help="Verify vendor.img and vendor_2.img against manifest.json")
@@ -74,6 +77,21 @@ def main(argv: list[str] | None = None) -> int:
         ok, msg = DeviceController(cfg, on_log=print).enable_adb_session()
         print(("OK: " if ok else "FAILED: ") + msg)
         return 0 if ok else 1
+
+    if args.cmd == "install-persist":
+        ok, msg = DeviceController(cfg, on_log=print).install_persistent_root()
+        print(("OK: " if ok else "FAILED: ") + msg)
+        return 0 if ok else 1
+
+    if args.cmd == "uninstall-persist":
+        ok, msg = DeviceController(cfg, on_log=print).uninstall_persistent_root()
+        print(("OK: " if ok else "FAILED: ") + msg)
+        return 0 if ok else 1
+
+    if args.cmd == "persist-status":
+        armed, msg = DeviceController(cfg, on_log=print).check_persistent_root()
+        print(f"Persistent Root: {msg}")
+        return 0 if armed else 1
 
     if args.cmd == "restore":
         ok, msg = DeviceController(cfg, on_log=print).restore_stock_ui()
