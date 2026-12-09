@@ -46,6 +46,7 @@ jobs:
         run: |
           if (-not (Test-Path "dist\OpenN3Display.exe")) { throw "Missing dist\OpenN3Display.exe" }
           if ((Get-Item "dist\OpenN3Display.exe").Length -lt 5MB) { throw "Unexpectedly small exe" }
+          python -c "from openn3display.paths import bundled_mod_so, bundled_video0_rx; assert bundled_mod_so().is_file(); assert bundled_video0_rx().is_file()"
           python -m openn3display --help | Out-Null
 
       - name: Upload Windows Executable Artifact

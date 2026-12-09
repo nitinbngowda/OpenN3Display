@@ -184,6 +184,8 @@ typedef struct {
 } rx_ctx_t;
 
 static volatile sig_atomic_t g_stop = 0;
+static volatile sig_atomic_t g_lfd = -1;
+static volatile sig_atomic_t g_cfd = -1;
 
 /* Stub out DJI's optional codec debug_hub inotify watcher (which asserts under
  * u:r:su:s0 on /data/codec_debug_hub) via --export-dynamic symbol interposition.
@@ -202,6 +204,10 @@ static void on_sig(int s)
 {
     (void)s;
     g_stop = 1;
+    int lfd = (int)g_lfd;
+    if (lfd >= 0) close(lfd);
+    int cfd = (int)g_cfd;
+    if (cfd >= 0) close(cfd);
 }
 
 static uint32_t align_up(uint32_t v, uint32_t a)
@@ -626,12 +632,15 @@ static int serve_tcp(rx_ctx_t *c, int port)
     fprintf(stderr, "listening on 0.0.0.0:%d (VIDEO0 zero-copy)\n", port);
     fflush(stderr);
 
+    g_lfd = lfd;
     int cfd = accept(lfd, NULL, NULL);
+    g_lfd = -1;
     close(lfd);
     if (cfd < 0) {
         if (!g_stop) perror("accept");
         return -1;
     }
+    g_cfd = cfd;
     setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
     fprintf(stderr, "client connected\n");
     fflush(stderr);
@@ -674,6 +683,7 @@ static int serve_tcp(rx_ctx_t *c, int port)
         }
     }
 
+    g_cfd = -1;
     close(cfd);
     fprintf(stderr, "client closed: sub=%lu dec=%lu push=%lu pop=%lu reclaim=%lu skip=%lu err=%lu\n",
             c->st_submitted,
@@ -687,28 +697,68 @@ static int serve_tcp(rx_ctx_t *c, int port)
     return 0;
 }
 
+static int parse_int_range(const char *s, int lo, int hi, int *out)
+{
+    char *end = NULL;
+    errno = 0;
+    long v = strtol(s, &end, 10);
+    if (errno != 0 || !end || end == s || *end != '\0' || v < lo || v > hi) {
+        return -1;
+    }
+    *out = (int)v;
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     int port = 5572;
     int width = 1920;
     int height = 1080;
     int nframes = 8;
-    int max_queued = 2;
+    int max_queued = 3;
     int smoke_test = 0;
 
     for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) port = atoi(argv[++i]);
-        else if (strcmp(argv[i], "--width") == 0 && i + 1 < argc) width = atoi(argv[++i]);
-        else if (strcmp(argv[i], "--height") == 0 && i + 1 < argc) height = atoi(argv[++i]);
-        else if (strcmp(argv[i], "--nframes") == 0 && i + 1 < argc) nframes = atoi(argv[++i]);
-        else if (strcmp(argv[i], "--max-queued") == 0 && i + 1 < argc) max_queued = atoi(argv[++i]);
-        else if (strcmp(argv[i], "--smoke-test") == 0) smoke_test = 1;
+        if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
+            if (parse_int_range(argv[++i], 1, 65535, &port) != 0) {
+                fprintf(stderr, "invalid --port (must be 1..65535)\n");
+                return 2;
+            }
+        } else if (strcmp(argv[i], "--width") == 0 && i + 1 < argc) {
+            if (parse_int_range(argv[++i], 320, 3840, &width) != 0 || (width & 1)) {
+                fprintf(stderr, "invalid --width (must be even 320..3840)\n");
+                return 2;
+            }
+        } else if (strcmp(argv[i], "--height") == 0 && i + 1 < argc) {
+            if (parse_int_range(argv[++i], 240, 2160, &height) != 0 || (height & 1)) {
+                fprintf(stderr, "invalid --height (must be even 240..2160)\n");
+                return 2;
+            }
+        } else if (strcmp(argv[i], "--nframes") == 0 && i + 1 < argc) {
+            if (parse_int_range(argv[++i], 4, MAX_FRM_BUFS, &nframes) != 0) {
+                fprintf(stderr, "invalid --nframes (must be 4..%d)\n", MAX_FRM_BUFS);
+                return 2;
+            }
+        } else if (strcmp(argv[i], "--max-queued") == 0 && i + 1 < argc) {
+            if (parse_int_range(argv[++i], 0, MAX_FRM_BUFS, &max_queued) != 0) {
+                fprintf(stderr, "invalid --max-queued (must be 0..%d)\n", MAX_FRM_BUFS);
+                return 2;
+            }
+        } else if (strcmp(argv[i], "--smoke-test") == 0) {
+            smoke_test = 1;
+        } else {
+            fprintf(stderr, "unknown argument: %s\n", argv[i]);
+            return 2;
+        }
     }
-    if (nframes < 4) nframes = 4;
-    if (nframes > MAX_FRM_BUFS) nframes = MAX_FRM_BUFS;
 
-    signal(SIGINT, on_sig);
-    signal(SIGTERM, on_sig);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_sig;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0; /* Do NOT set SA_RESTART so accept()/read() unblock immediately */
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);
 
     rx_ctx_t *c = calloc(1, sizeof *c);

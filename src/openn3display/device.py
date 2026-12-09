@@ -324,7 +324,7 @@ class DeviceController:
             ok, msg = self.stop_stock_ui()
             if not ok:
                 return False, msg
-            self.shell("pkill -x n3_video0_rx 2>/dev/null || true")
+            self._stop_video0_receiver()
             launch = (
                 f"nohup {DEVICE_VIDEO0_RX} --port {self.cfg.port} "
                 f"--width {self.cfg.width} --height {self.cfg.height} "
@@ -383,10 +383,21 @@ class DeviceController:
         self.restore_stock_ui(stability_sec=0.0)
         return False, f"Timed out after {self.cfg.listen_timeout_sec}s waiting for port {self.cfg.port} LISTEN"
 
+    def _stop_video0_receiver(self) -> None:
+        """Terminate any running `n3_video0_rx` process and verify it exits (escalating to SIGKILL)."""
+        self.shell("pkill -x n3_video0_rx 2>/dev/null || true")
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            chk = self.shell("pgrep -x n3_video0_rx 2>/dev/null")
+            if not chk.stdout.strip():
+                return
+            time.sleep(0.15)
+        self.shell("pkill -9 -x n3_video0_rx 2>/dev/null || true")
+
     def restore_stock_ui(self, timeout_sec: float = 30.0, stability_sec: float = 4.0) -> tuple[bool, str]:
         """Restore stock goggle UI and verify `dji.glasses_service==1`, `running`, and `0x1c00`."""
         self._log("Restoring stock goggle UI...")
-        self.shell("pkill -x n3_video0_rx 2>/dev/null || true")
+        self._stop_video0_receiver()
         r_set = self.shell("setprop dji.glasses_service 1")
         if r_set.returncode != 0:
             return False, f"setprop dji.glasses_service 1 failed (rc={r_set.returncode}): {(r_set.stderr or r_set.stdout).strip()}"
