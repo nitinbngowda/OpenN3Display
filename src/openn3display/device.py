@@ -16,6 +16,7 @@ from typing import Callable
 
 from .config import StreamConfig
 from .elf_validate import ElfValidationError, validate_executable
+from .hud import GogglesTelemetry
 from .paths import bundled_launcher_sh, bundled_video0_rx, find_adb, find_opendji_root
 
 DEVICE_SCRATCH = "/data/local/tmp/odji"
@@ -176,7 +177,7 @@ class DeviceController:
                 "echo MD5_EXP=$(md5sum /vendor/mod_pc_display_exp.so 2>/dev/null | cut -d' ' -f1); "
                 "echo MD5_STOCK=$(md5sum /vendor/mod_pc_display.so 2>/dev/null | cut -d' ' -f1); "
                 "echo MD5_HOOK=$(md5sum /vendor/mod_display_hook.so 2>/dev/null | cut -d' ' -f1); "
-                "echo BAT=$(grep 'batteryPercent' /blackbox/system/system.log 2>/dev/null | tail -n 1)",
+                "echo BAT=$(tail -c 4194304 /blackbox/system/system.log 2>/dev/null | grep cur_vol: | tail -n 1)",
                 timeout=15.0,
             )
         except Exception as exc:
@@ -208,7 +209,7 @@ class DeviceController:
             elif line.startswith("MD5_HOOK="):
                 st.hook_mod_md5 = line.split("=", 1)[1].strip()
             elif line.startswith("BAT="):
-                m = re.search(r'batteryPercent["\s,:]+(\d+)', line)
+                m = re.search(r'(?:capacity|batteryPercent)["\s,:=]+(\d+)', line)
                 if m:
                     st.battery_percent = int(m.group(1))
         return st
@@ -552,6 +553,41 @@ class DeviceController:
 
         self._log("Stock goggle UI verified running.")
         return True, "Stock UI running"
+
+    def read_telemetry(self) -> GogglesTelemetry:
+        """Fast read of live N3 battery %, voltage (mV), and max SoC die temp (°C) over ADB."""
+        cmd = (
+            "echo BAT=$(tail -c 4194304 /blackbox/system/system.log 2>/dev/null | grep cur_vol: | tail -n 1); "
+            "echo TEMP=$(cat /sys/devices/platform/soc/f8100000.apb/f8046000.omc/temp* 2>/dev/null | tr '\\n' ' ')"
+        )
+        try:
+            r = self.shell(cmd, timeout=3.0)
+        except Exception:
+            return GogglesTelemetry()
+        if r.returncode != 0:
+            return GogglesTelemetry()
+
+        bat_pct: int | None = None
+        bat_mv: int | None = None
+        soc_c: float | None = None
+        for line in r.stdout.splitlines():
+            line = line.strip()
+            if line.startswith("BAT="):
+                m_cap = re.search(r'(?:capacity|batteryPercent)["\s,:=]+(\d+)', line)
+                if m_cap:
+                    bat_pct = int(m_cap.group(1))
+                m_vol = re.search(r"cur_vol:(\d+)", line)
+                if m_vol:
+                    bat_mv = int(m_vol.group(1))
+            elif line.startswith("TEMP="):
+                vals: list[float] = []
+                for tok in line[5:].split():
+                    if tok.isdigit():
+                        v = int(tok)
+                        vals.append(v / 1000.0 if v > 1000 else float(v))
+                if vals:
+                    soc_c = max(vals)
+        return GogglesTelemetry(battery_percent=bat_pct, battery_mv=bat_mv, soc_temp_c=soc_c)
 
     def read_device_logs(self) -> tuple[str, str]:
         if self.cfg.receiver_backend == "video0":

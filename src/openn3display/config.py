@@ -80,6 +80,7 @@ class StreamConfig:
     video0_max_queued: int = 3
     auto_start_device: bool = True
     auto_enable_adb: bool = True
+    show_hud: bool = True
     ffmpeg_path: str = ""
     adb_path: str = ""
     opendji_root: str = r"C:\Development\OpenDJI"

@@ -505,3 +505,16 @@ def test_persistent_root_install_check_and_uninstall(monkeypatch):
     armed2, _ = dev.check_persistent_root()
     assert armed2 is False
 
+
+def test_read_telemetry_parses_battery_voltage_and_soc_temp(monkeypatch):
+    dev = DeviceController(StreamConfig())
+    out = (
+        "BAT=12-09 18:33:28.246 1036 1036 I DUSS7F : cur_vol:8314,soc_warning:0,capacity:96,bat_charge:2\n"
+        "TEMP=64333 62333 65100 63250 62000\n"
+    )
+    monkeypatch.setattr(dev, "shell", lambda _cmd, timeout=3.0: subprocess.CompletedProcess(["adb"], 0, out, ""))
+    tel = dev.read_telemetry()
+    assert tel.battery_percent == 96
+    assert tel.battery_mv == 8314
+    assert tel.soc_temp_c == pytest.approx(65.1, abs=0.05)
+

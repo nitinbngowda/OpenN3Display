@@ -21,6 +21,7 @@ from . import __app_name__, __version__
 from .config import StreamConfig, load_settings, save_settings
 from .device import DeviceController, DeviceStatus
 from .gpu_probe import detect_best_encoder
+from .hud import GogglesTelemetry, TelemetryHud
 from .streamer import StreamStats, StreamWorker
 
 # Minimalistic OLED-obsidian dark palette
@@ -64,6 +65,8 @@ class OpenN3DisplayApp(tk.Tk):
         self._stream_worker: StreamWorker | None = None
         self._stream_thread: threading.Thread | None = None
         self._cancel_start = threading.Event()
+        self._hud_stop = threading.Event()
+        self._hud = TelemetryHud(self, output_idx=self.cfg.output_idx)
         self._op_lock = threading.Lock()
         self._streaming = False
         self._started_device = False
@@ -332,6 +335,7 @@ class OpenN3DisplayApp(tk.Tk):
         self.var_output_idx = tk.StringVar()
         self.var_mode = tk.StringVar()
         self.var_auto_adb = tk.BooleanVar()
+        self.var_show_hud = tk.BooleanVar()
 
         self._row_combo(
             settings, 1, "Connection", self.var_transport_label, list(TRANSPORT_LABELS.keys()), readonly=True
@@ -352,10 +356,17 @@ class OpenN3DisplayApp(tk.Tk):
             text="Auto-enable ADB session after goggles reboot (N3 fw 01.00.0900)",
             variable=self.var_auto_adb,
             bg=BG_CARD,
-        ).grid(row=5, column=0, columnspan=2, sticky="w", padx=18, pady=(12, 6))
+        ).grid(row=5, column=0, columnspan=2, sticky="w", padx=18, pady=(10, 2))
+
+        self._mk_check(
+            settings,
+            text="Show live Goggles Battery % & SoC Temp HUD pill while streaming",
+            variable=self.var_show_hud,
+            bg=BG_CARD,
+        ).grid(row=6, column=0, columnspan=2, sticky="w", padx=18, pady=(2, 6))
 
         footer = tk.Frame(settings, bg=BG_CARD, highlightthickness=0, bd=0)
-        footer.grid(row=6, column=0, columnspan=2, sticky="ew", padx=18, pady=(12, 16))
+        footer.grid(row=7, column=0, columnspan=2, sticky="ew", padx=18, pady=(10, 14))
 
         self._mk_button(
             footer, text="Save Settings", bg=ACCENT_BLUE, hover=ACCENT_BLUE_H, padx=16, pady=6, command=self._on_save_settings
@@ -593,6 +604,7 @@ class OpenN3DisplayApp(tk.Tk):
         self.var_output_idx.set(str(cfg.output_idx))
         self.var_mode.set(cfg.encoder_mode)
         self.var_auto_adb.set(cfg.auto_enable_adb)
+        self.var_show_hud.set(cfg.show_hud)
 
     def _collect_cfg_from_ui(self) -> StreamConfig:
         transport = TRANSPORT_LABELS.get(self.var_transport_label.get().strip(), "rndis-tcp")
@@ -605,6 +617,7 @@ class OpenN3DisplayApp(tk.Tk):
             bitrate=self.var_bitrate.get().strip() or "12M",
             auto_start_device=True,
             auto_enable_adb=self.var_auto_adb.get(),
+            show_hud=self.var_show_hud.get(),
         )
         cfg.validate()
         return cfg
@@ -657,6 +670,17 @@ class OpenN3DisplayApp(tk.Tk):
                     self._log("Startup cancelled right after receiver launch; restoring stock UI...")
                     return
                 self._safe_after(0, lambda: self._set_badge("LIVE", ACCENT_GREEN))
+                if cfg.show_hud:
+                    self._hud_stop.clear()
+                    self._safe_after(0, lambda idx=cfg.output_idx: self._hud.show(idx))
+
+                    def hud_poll() -> None:
+                        while not self._hud_stop.is_set() and not self._closing:
+                            tel = dev.read_telemetry()
+                            self._safe_after(0, lambda t=tel: self._hud.update_telemetry(t))
+                            self._hud_stop.wait(3.0)
+
+                    threading.Thread(target=hud_poll, daemon=True).start()
                 worker = StreamWorker(
                     cfg,
                     on_stats=lambda s: self._stats_queue.put(s),
@@ -670,6 +694,8 @@ class OpenN3DisplayApp(tk.Tk):
                     err_msg = str(exc)
                 self._log(f"Stream error: {exc}")
             finally:
+                self._hud_stop.set()
+                self._safe_after(0, self._hud.hide)
                 self._stream_worker = None
                 if self._started_device:
                     dev.restore_stock_ui()
@@ -870,6 +896,8 @@ class OpenN3DisplayApp(tk.Tk):
     def _on_close(self) -> None:
         self._closing = True
         self._cancel_start.set()
+        self._hud_stop.set()
+        self._hud.hide()
         if self._hotkey_registered and sys.platform == "win32":
             try:
                 ctypes.windll.user32.UnregisterHotKey(None, 0x4E33)
