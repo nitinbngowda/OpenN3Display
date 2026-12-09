@@ -59,7 +59,9 @@ int pc_display_parse(const uint8_t *buf, size_t len, size_t *off,
 
 static volatile int g_run;
 static pthread_t g_thread;
+static int g_thread_started = 0;
 static int g_listen = -1;
+static int g_client = -1;
 static void logline(const char *fmt, ...)
 {
     FILE *f = fopen(PC_LOG, "a");
@@ -180,6 +182,7 @@ static void *worker(void *arg)
     while (__atomic_load_n(&g_run, __ATOMIC_ACQUIRE)) {
         int c = accept(s, NULL, NULL);
         if (c < 0) break;
+        __atomic_store_n(&g_client, c, __ATOMIC_RELEASE);
         logline("client connected");
         const char *nd_env = getenv("ODJI_PC_TCP_NODELAY");
         if (nd_env && nd_env[0] == '1') {
@@ -233,6 +236,7 @@ static void *worker(void *arg)
             if (bad) break;
         }
         free(buf);
+        __atomic_store_n(&g_client, -1, __ATOMIC_RELEASE);
         close(c);
         logline("client closed");
 #ifdef ODJI_PC_DISPLAY_OMX
@@ -283,18 +287,22 @@ static int mod_init(void)
         __atomic_store_n(&g_run, 0, __ATOMIC_RELEASE);
         return 1;
     }
+    __atomic_store_n(&g_thread_started, 1, __ATOMIC_RELEASE);
     return 0;
 }
 
 static void mod_exit(void)
 {
     __atomic_store_n(&g_run, 0, __ATOMIC_RELEASE);
+    int cs = __atomic_load_n(&g_client, __ATOMIC_ACQUIRE);
+    if (cs >= 0) shutdown(cs, SHUT_RDWR);
     int ls = __atomic_exchange_n(&g_listen, -1, __ATOMIC_ACQ_REL);
     if (ls >= 0) {
         shutdown(ls, SHUT_RDWR);
         close(ls);
     }
-    pthread_join(g_thread, NULL);
+    if (__atomic_exchange_n(&g_thread_started, 0, __ATOMIC_ACQ_REL))
+        pthread_join(g_thread, NULL);
 #ifdef ODJI_PC_DISPLAY_OMX
     if (g_omx) {
         pc_omx_close(g_omx);

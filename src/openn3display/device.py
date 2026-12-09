@@ -74,8 +74,11 @@ class DeviceController:
         flag = "-n" if sys.platform == "win32" else "-c"
         wflag = "-w" if sys.platform == "win32" else "-W"
         wval = "500" if sys.platform == "win32" else "1"
-        r = self._run(["ping", flag, "1", wflag, wval, target], timeout=5.0)
-        return r.returncode == 0
+        try:
+            r = self._run(["ping", flag, "1", wflag, wval, target], timeout=5.0)
+            return r.returncode == 0
+        except Exception:
+            return False
 
     def query_status(self) -> DeviceStatus:
         st = DeviceStatus()
@@ -315,7 +318,9 @@ class DeviceController:
     def restore_stock_ui(self, timeout_sec: float = 30.0, stability_sec: float = 4.0) -> tuple[bool, str]:
         """Restore stock goggle UI and verify `dji.glasses_service==1`, `running`, and `0x1c00`."""
         self._log("Restoring stock goggle UI...")
-        self.shell("setprop dji.glasses_service 1")
+        r_set = self.shell("setprop dji.glasses_service 1")
+        if r_set.returncode != 0:
+            return False, f"setprop dji.glasses_service 1 failed (rc={r_set.returncode}): {(r_set.stderr or r_set.stdout).strip()}"
         t0 = time.monotonic()
         up = False
         while time.monotonic() - t0 < timeout_sec:

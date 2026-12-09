@@ -16,6 +16,11 @@ def test_split_aus_preserves_trailing_partial():
     assert out == [au1, au2]
     assert bytes(buf) == partial
 
+    # Flushing at EOF emits the trailing AU and clears the buffer
+    tail = split_aus(buf, flush=True)
+    assert tail == [partial]
+    assert bytes(buf) == b""
+
 
 def test_analyze_au_idr_and_p_frame():
     idr = AUD + b"\x10" + b"\x00\x00\x00\x01\x67\x42" + b"\x00\x00\x00\x01\x68\xce" + b"\x00\x00\x00\x01\x65\x88"

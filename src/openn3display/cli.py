@@ -81,6 +81,11 @@ def main(argv: list[str] | None = None) -> int:
         cfg.csv_log_path = args.csv
         cfg.auto_start_device = not args.no_device_launch
         cfg.auto_enable_adb = not args.no_auto_adb
+        try:
+            cfg.validate()
+        except ValueError as exc:
+            print(f"ERROR: invalid configuration: {exc}", file=sys.stderr)
+            return 2
 
         dev = DeviceController(cfg, on_log=print)
         started_device = False

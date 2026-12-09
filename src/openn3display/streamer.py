@@ -55,8 +55,11 @@ def analyze_au(au: bytes) -> tuple[int, int]:
     return first_non_aud, is_idr
 
 
-def split_aus(buf: bytearray) -> list[bytes]:
-    """Extract all complete AUD-delimited Annex-B access units in-place from `buf`."""
+def split_aus(buf: bytearray, flush: bool = False) -> list[bytes]:
+    """Extract all complete AUD-delimited Annex-B access units in-place from `buf`.
+
+    When `flush=True` (EOF), also emits the final trailing AU if present.
+    """
     aus: list[bytes] = []
     p0 = buf.find(AUD)
     if p0 < 0:
@@ -67,7 +70,10 @@ def split_aus(buf: bytearray) -> list[bytes]:
             break
         aus.append(bytes(buf[p0:p1]))
         p0 = p1
-    if p0 > 0:
+    if flush and len(buf) > p0 + 5:
+        aus.append(bytes(buf[p0:]))
+        buf.clear()
+    elif p0 > 0:
         del buf[:p0]
     return aus
 
@@ -295,6 +301,23 @@ class StreamWorker:
                 except OSError:
                     break
                 if not chunk:
+                    # Flush final trailing AU at EOF
+                    for au in split_aus(buf, flush=True):
+                        t_enc = time.perf_counter_ns()
+                        if sock is not None:
+                            sock.sendall(struct.pack("<I", len(au)) + au)
+                        t_done = time.perf_counter_ns()
+                        nal_type, is_idr = analyze_au(au)
+                        send_ms = (t_done - t_enc) / 1e6
+                        if writer:
+                            writer.writerow(
+                                [stats.frames, f"{(t_enc - t0_ns) / 1e6:.3f}", f"{send_ms:.3f}", len(au), nal_type, is_idr]
+                            )
+                        stats.frames += 1
+                        stats.idr_frames += is_idr
+                        stats.last_au_bytes = len(au)
+                        stats.last_send_ms = send_ms
+                        stats.elapsed_sec = (t_done - t0_ns) / 1e9
                     break
                 buf.extend(chunk)
                 for au in split_aus(buf):

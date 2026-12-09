@@ -186,3 +186,28 @@ def test_enable_adb_session_cold_boot_triggers_and_polls(monkeypatch):
     assert len(rce_cmds) == 1
     assert "sys.usb.config none" in rce_cmds[0]
 
+
+def test_ping_host_swallows_timeout(monkeypatch):
+    dev = DeviceController(StreamConfig())
+
+    def raise_timeout(*a, **kw):
+        raise subprocess.TimeoutExpired(cmd="ping", timeout=5)
+
+    monkeypatch.setattr(dev, "_run", raise_timeout)
+    assert dev.ping_host() is False
+
+
+def test_restore_stock_ui_surfaces_setprop_failure(monkeypatch):
+    dev = DeviceController(StreamConfig())
+    monkeypatch.setattr(dev, "shell", lambda cmd, timeout=20.0: _cp(1, "", "adb offline"))
+    ok, msg = dev.restore_stock_ui(timeout_sec=1.0, stability_sec=0.0)
+    assert ok is False
+    assert "setprop dji.glasses_service 1 failed" in msg
+
+
+def test_cli_stream_validates_config():
+    from openn3display.cli import main as cli_main
+
+    rc = cli_main(["stream", "--port", "99999", "--dry-run-enc"])
+    assert rc == 2
+
