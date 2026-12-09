@@ -75,9 +75,17 @@ struct Config {
 };
 
 struct DxgiNvenc {
+    // Capture device (owns desktop output; equals `dev` when display is on NVIDIA GPU)
+    ID3D11Device* cap_dev = nullptr;
+    ID3D11DeviceContext* cap_ctx = nullptr;
+    IDXGIOutputDuplication* dupl = nullptr;
+    bool dual_adapter = false;
+    ID3D11Texture2D* cap_stage = nullptr; // CPU-read staging on iGPU (Optimus only)
+    ID3D11Texture2D* nv_upload = nullptr; // BGRA upload target on NVIDIA GPU (Optimus only)
+
+    // Encode device (always NVIDIA GPU)
     ID3D11Device* dev = nullptr;
     ID3D11DeviceContext* ctx = nullptr;
-    IDXGIOutputDuplication* dupl = nullptr;
     UINT src_w = 0;
     UINT src_h = 0;
 
@@ -125,7 +133,16 @@ struct DxgiNvenc {
         safe_release(vdev);
         safe_release(vp_in_tex);
         safe_release(enc_tex);
+        safe_release(nv_upload);
+        safe_release(cap_stage);
         safe_release(dupl);
+        if (dual_adapter) {
+            safe_release(cap_ctx);
+            safe_release(cap_dev);
+        } else {
+            cap_ctx = nullptr;
+            cap_dev = nullptr;
+        }
         safe_release(ctx);
         safe_release(dev);
     }
@@ -138,24 +155,32 @@ struct DxgiNvenc {
             return false;
         }
 
-        IDXGIAdapter1* chosen_adapter = nullptr;
+        IDXGIAdapter1* nv_adapter = nullptr;
+        IDXGIAdapter1* cap_adapter = nullptr;
         IDXGIOutput1* chosen_output = nullptr;
+        LUID nv_luid{};
+        LUID cap_luid{};
 
+        // Pass 1: find NVIDIA adapter (and prefer NVIDIA-attached desktop output if present)
         for (UINT ai = 0;; ++ai) {
             IDXGIAdapter1* ad = nullptr;
             if (fac->EnumAdapters1(ai, &ad) == DXGI_ERROR_NOT_FOUND) break;
             DXGI_ADAPTER_DESC1 desc{};
             ad->GetDesc1(&desc);
-            // Require NVIDIA GPU (VendorId 0x10DE) owning the desktop output for true 0-copy DXGI->NVENC
-            if (desc.VendorId == 0x10DE) {
+            if (desc.VendorId == 0x10DE && !nv_adapter) {
+                nv_adapter = ad;
+                nv_adapter->AddRef();
+                nv_luid = desc.AdapterLuid;
+            }
+            if (!chosen_output) {
                 IDXGIOutput* out = nullptr;
                 if (SUCCEEDED(ad->EnumOutputs(static_cast<UINT>(cfg.output_idx), &out)) && out) {
                     IDXGIOutput1* out1 = nullptr;
                     if (SUCCEEDED(out->QueryInterface(__uuidof(IDXGIOutput1), reinterpret_cast<void**>(&out1))) && out1) {
-                        chosen_adapter = ad;
+                        cap_adapter = ad;
+                        cap_adapter->AddRef();
+                        cap_luid = desc.AdapterLuid;
                         chosen_output = out1;
-                        out->Release();
-                        break;
                     }
                     out->Release();
                 }
@@ -164,10 +189,17 @@ struct DxgiNvenc {
         }
         fac->Release();
 
-        if (!chosen_adapter || !chosen_output) {
+        if (!nv_adapter) {
             safe_release(chosen_output);
-            safe_release(chosen_adapter);
-            std::fprintf(stderr, "No desktop output attached to an NVIDIA GPU (Optimus iGPU display active?)\n");
+            safe_release(cap_adapter);
+            std::fprintf(stderr, "No NVIDIA GPU adapter found for NVENC\n");
+            return false;
+        }
+        if (!cfg.self_test && (!cap_adapter || !chosen_output)) {
+            safe_release(chosen_output);
+            safe_release(cap_adapter);
+            safe_release(nv_adapter);
+            std::fprintf(stderr, "No desktop output %d found for DXGI Desktop Duplication\n", cfg.output_idx);
             return false;
         }
 
@@ -175,22 +207,42 @@ struct DxgiNvenc {
         D3D_FEATURE_LEVEL fl_out{};
         UINT flags = D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
         hr = D3D11CreateDevice(
-            chosen_adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, flags,
+            nv_adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, flags,
             &fl_in, 1, D3D11_SDK_VERSION, &dev, &fl_out, &ctx);
-        chosen_adapter->Release();
+        nv_adapter->Release();
         if (FAILED(hr) || !dev || !ctx) {
-            chosen_output->Release();
-            std::fprintf(stderr, "D3D11CreateDevice failed: 0x%08lx\n", static_cast<unsigned long>(hr));
+            safe_release(chosen_output);
+            safe_release(cap_adapter);
+            std::fprintf(stderr, "D3D11CreateDevice(NVIDIA) failed: 0x%08lx\n", static_cast<unsigned long>(hr));
             return false;
         }
 
         if (!cfg.self_test) {
-            hr = chosen_output->DuplicateOutput(dev, &dupl);
+            bool same = (nv_luid.LowPart == cap_luid.LowPart && nv_luid.HighPart == cap_luid.HighPart);
+            dual_adapter = !same;
+            if (same) {
+                cap_dev = dev;
+                cap_ctx = ctx;
+                cap_adapter->Release();
+            } else {
+                D3D_FEATURE_LEVEL cfl{};
+                hr = D3D11CreateDevice(
+                    cap_adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0,
+                    &fl_in, 1, D3D11_SDK_VERSION, &cap_dev, &cfl, &cap_ctx);
+                cap_adapter->Release();
+                if (FAILED(hr) || !cap_dev || !cap_ctx) {
+                    chosen_output->Release();
+                    std::fprintf(stderr, "D3D11CreateDevice(capture iGPU) failed: 0x%08lx\n", static_cast<unsigned long>(hr));
+                    return false;
+                }
+            }
+
+            hr = chosen_output->DuplicateOutput(cap_dev, &dupl);
             if (FAILED(hr) || !dupl) {
                 IDXGIOutput5* out5 = nullptr;
                 if (SUCCEEDED(chosen_output->QueryInterface(__uuidof(IDXGIOutput5), reinterpret_cast<void**>(&out5))) && out5) {
                     DXGI_FORMAT fmts[] = { DXGI_FORMAT_B8G8R8A8_UNORM };
-                    hr = out5->DuplicateOutput1(dev, 0, 1, fmts, &dupl);
+                    hr = out5->DuplicateOutput1(cap_dev, 0, 1, fmts, &dupl);
                     out5->Release();
                 }
             }
@@ -204,8 +256,38 @@ struct DxgiNvenc {
             dupl->GetDesc(&dd);
             src_w = dd.ModeDesc.Width;
             src_h = dd.ModeDesc.Height;
+
+            if (dual_adapter) {
+                D3D11_TEXTURE2D_DESC sd{};
+                sd.Width = src_w;
+                sd.Height = src_h;
+                sd.MipLevels = 1;
+                sd.ArraySize = 1;
+                sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+                sd.SampleDesc.Count = 1;
+                sd.Usage = D3D11_USAGE_STAGING;
+                sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                if (FAILED(cap_dev->CreateTexture2D(&sd, nullptr, &cap_stage)) || !cap_stage) {
+                    std::fprintf(stderr, "CreateTexture2D(cap_stage) failed\n");
+                    return false;
+                }
+                D3D11_TEXTURE2D_DESC ud{};
+                ud.Width = src_w;
+                ud.Height = src_h;
+                ud.MipLevels = 1;
+                ud.ArraySize = 1;
+                ud.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+                ud.SampleDesc.Count = 1;
+                ud.Usage = D3D11_USAGE_DEFAULT;
+                ud.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+                if (FAILED(dev->CreateTexture2D(&ud, nullptr, &nv_upload)) || !nv_upload) {
+                    std::fprintf(stderr, "CreateTexture2D(nv_upload) failed\n");
+                    return false;
+                }
+            }
         } else {
-            chosen_output->Release();
+            safe_release(chosen_output);
+            safe_release(cap_adapter);
             src_w = static_cast<UINT>(cfg.width);
             src_h = static_cast<UINT>(cfg.height);
         }
@@ -378,20 +460,32 @@ struct DxgiNvenc {
     }
 
     bool convert_to_enc_tex(ID3D11Texture2D* desktop_tex) {
+        ID3D11Texture2D* nv_src = desktop_tex;
+        if (dual_adapter) {
+            cap_ctx->CopyResource(cap_stage, desktop_tex);
+            D3D11_MAPPED_SUBRESOURCE mapped{};
+            if (FAILED(cap_ctx->Map(cap_stage, 0, D3D11_MAP_READ, 0, &mapped))) {
+                return false;
+            }
+            ctx->UpdateSubresource(nv_upload, 0, nullptr, mapped.pData, mapped.RowPitch, 0);
+            cap_ctx->Unmap(cap_stage, 0);
+            nv_src = nv_upload;
+        }
+
         if (vp_out_view && vdev && vctx && vpenum && vproc) {
             D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC ivd{};
             ivd.FourCC = 0;
             ivd.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
             ivd.Texture2D.MipSlice = 0;
             ivd.Texture2D.ArraySlice = 0;
-            ID3D11Texture2D* src_for_vp = desktop_tex;
+            ID3D11Texture2D* src_for_vp = nv_src;
             ID3D11VideoProcessorInputView* in_view = nullptr;
             HRESULT hr_iv = vdev->CreateVideoProcessorInputView(src_for_vp, vpenum, &ivd, &in_view);
             if (FAILED(hr_iv) || !in_view) {
                 // Some DXGI desktop textures lack VideoProcessor bind flags; copy VRAM->VRAM once
                 if (!vp_in_tex) {
                     D3D11_TEXTURE2D_DESC d{};
-                    desktop_tex->GetDesc(&d);
+                    nv_src->GetDesc(&d);
                     d.Usage = D3D11_USAGE_DEFAULT;
                     d.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
                     d.CPUAccessFlags = 0;
@@ -400,7 +494,7 @@ struct DxgiNvenc {
                         return false;
                     }
                 }
-                ctx->CopyResource(vp_in_tex, desktop_tex);
+                ctx->CopyResource(vp_in_tex, nv_src);
                 hr_iv = vdev->CreateVideoProcessorInputView(vp_in_tex, vpenum, &ivd, &in_view);
                 if (FAILED(hr_iv) || !in_view) {
                     std::fprintf(stderr, "CreateVideoProcessorInputView failed: 0x%08lx\n", static_cast<unsigned long>(hr_iv));
@@ -418,7 +512,7 @@ struct DxgiNvenc {
             }
             return true;
         }
-        ctx->CopyResource(enc_tex, desktop_tex);
+        ctx->CopyResource(enc_tex, nv_src);
         return true;
     }
 };
@@ -483,8 +577,9 @@ int main(int argc, char** argv) {
     }
 
     if (cfg.probe) {
-        std::printf("PROBE_OK src=%ux%u fmt=%s\n",
+        std::printf("PROBE_OK src=%ux%u mode=%s fmt=%s\n",
                     pipe.src_w, pipe.src_h,
+                    pipe.dual_adapter ? "optimus_dual" : "dgpu_zerocopy",
                     pipe.nv_fmt == NV_ENC_BUFFER_FORMAT_NV12 ? "NV12_VP" : "BGRA_DIRECT");
         std::fflush(stdout);
         return 0;
