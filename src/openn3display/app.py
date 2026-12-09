@@ -1,4 +1,4 @@
-"""Streamlined native dark desktop GUI for OpenN3Display (zero-jitter Win32 resize).
+"""Sleek, minimalistic native dark desktop GUI for OpenN3Display (83 FPS Win32 resize).
 
 Focuses exclusively on the verified zero-/vendor-write VIDEO0 zero-copy pipeline
 (25-30 ms with native DXGI->D3D11 NVENC). Legacy OMX /vendor tooling remains
@@ -23,6 +23,23 @@ from .device import DeviceController, DeviceStatus
 from .gpu_probe import detect_best_encoder
 from .streamer import StreamStats, StreamWorker
 
+# Minimalistic OLED-obsidian dark palette
+BG_ROOT = "#0d1117"
+BG_CARD = "#161b22"
+BG_WELL = "#0b0e14"
+BORDER = "#262c36"
+FG_PRIMARY = "#f0f6fc"
+FG_SECONDARY = "#8b949e"
+FG_MUTED = "#6e7681"
+ACCENT_BLUE = "#2f81f7"
+ACCENT_BLUE_H = "#1f6feb"
+ACCENT_GREEN = "#238636"
+ACCENT_GREEN_H = "#2ea043"
+ACCENT_RED = "#da3633"
+ACCENT_RED_H = "#b62324"
+BTN_GHOST = "#21262d"
+BTN_GHOST_H = "#30363d"
+
 TRANSPORT_LABELS: dict[str, str] = {
     "RNDIS USB (Fastest, 25-30 ms)": "rndis-tcp",
     "USB Plug-and-Play (No IP Setup)": "usb-adb",
@@ -33,20 +50,20 @@ TRANSPORT_TO_LABEL: dict[str, str] = {v: k for k, v in TRANSPORT_LABELS.items()}
 class OpenN3DisplayApp(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
-        self.title(f"{__app_name__} v{__version__} — DJI Goggles N3 Display Streamer")
-        self.geometry("880x620")
-        self.minsize(780, 540)
-        self.configure(bg="#12151a")
+        self.title(f"{__app_name__} v{__version__}")
+        self.geometry("840x590")
+        self.minsize(740, 520)
+        self.configure(bg=BG_ROOT)
         self._apply_dark_theme()
 
         self.cfg = load_settings()
-        # GUI always uses the safe zero-/vendor-write VIDEO0 zero-copy receiver
         self.cfg.receiver_backend = "video0"
 
         self._log_queue: queue.Queue[str] = queue.Queue()
         self._stats_queue: queue.Queue[StreamStats] = queue.Queue()
         self._stream_worker: StreamWorker | None = None
         self._stream_thread: threading.Thread | None = None
+        self._cancel_start = threading.Event()
         self._op_lock = threading.Lock()
         self._streaming = False
         self._started_device = False
@@ -68,7 +85,7 @@ class OpenN3DisplayApp(tk.Tk):
         self.after(700, self._probe_gpu_async)
 
     def _apply_dark_theme(self) -> None:
-        """Configure dark ttk combobox styling and Windows 10/11 DWM dark titlebar."""
+        """Configure minimalistic dark ttk combobox styling and Win10/11 DWM dark titlebar."""
         style = ttk.Style(self)
         try:
             style.theme_use("clam")
@@ -76,25 +93,25 @@ class OpenN3DisplayApp(tk.Tk):
             pass
         style.configure(
             "Dark.TCombobox",
-            fieldbackground="#15181e",
-            background="#232834",
-            foreground="#f0f4f8",
-            arrowcolor="#dce4ee",
-            bordercolor="#3a4354",
-            lightcolor="#232834",
-            darkcolor="#15181e",
-            padding=(6, 4),
+            fieldbackground=BG_WELL,
+            background=BTN_GHOST,
+            foreground=FG_PRIMARY,
+            arrowcolor=FG_SECONDARY,
+            bordercolor=BORDER,
+            lightcolor=BTN_GHOST,
+            darkcolor=BG_WELL,
+            padding=(8, 5),
         )
         style.map(
             "Dark.TCombobox",
-            fieldbackground=[("readonly", "#15181e")],
-            foreground=[("readonly", "#f0f4f8")],
-            selectbackground=[("readonly", "#1f6aa5")],
+            fieldbackground=[("readonly", BG_WELL)],
+            foreground=[("readonly", FG_PRIMARY)],
+            selectbackground=[("readonly", ACCENT_BLUE)],
             selectforeground=[("readonly", "#ffffff")],
         )
-        self.option_add("*TCombobox*Listbox.background", "#1a1e26")
-        self.option_add("*TCombobox*Listbox.foreground", "#f0f4f8")
-        self.option_add("*TCombobox*Listbox.selectBackground", "#1f6aa5")
+        self.option_add("*TCombobox*Listbox.background", BG_CARD)
+        self.option_add("*TCombobox*Listbox.foreground", FG_PRIMARY)
+        self.option_add("*TCombobox*Listbox.selectBackground", ACCENT_BLUE)
         self.option_add("*TCombobox*Listbox.selectForeground", "#ffffff")
 
         if sys.platform == "win32":
@@ -115,12 +132,12 @@ class OpenN3DisplayApp(tk.Tk):
         *,
         text: str,
         command,
-        bg: str = "#1f6aa5",
-        hover: str = "#1a5a8c",
-        fg: str = "#ffffff",
+        bg: str = BTN_GHOST,
+        hover: str = BTN_GHOST_H,
+        fg: str = FG_PRIMARY,
         bold: bool = False,
-        padx: int = 12,
-        pady: int = 6,
+        padx: int = 14,
+        pady: int = 7,
         state: str = "normal",
     ) -> tk.Button:
         btn = tk.Button(
@@ -131,7 +148,7 @@ class OpenN3DisplayApp(tk.Tk):
             fg=fg,
             activebackground=hover,
             activeforeground=fg,
-            disabledforeground="#7d8590",
+            disabledforeground=FG_MUTED,
             relief="flat",
             bd=0,
             highlightthickness=0,
@@ -153,10 +170,10 @@ class OpenN3DisplayApp(tk.Tk):
             text=text,
             variable=variable,
             bg=bg,
-            fg="#dce4ee",
+            fg=FG_SECONDARY,
             activebackground=bg,
-            activeforeground="#ffffff",
-            selectcolor="#15181e",
+            activeforeground=FG_PRIMARY,
+            selectcolor=BG_WELL,
             highlightthickness=0,
             bd=0,
             font=("Segoe UI", 9),
@@ -165,71 +182,65 @@ class OpenN3DisplayApp(tk.Tk):
     # ------------------------------------------------------------------ UI --
 
     def _build_ui(self) -> None:
-        bg_root = "#12151a"
-        bg_header = "#15181e"
-        bg_tab = "#1b1f27"
-
-        header = tk.Frame(self, bg=bg_header, highlightthickness=0, bd=0)
-        header.pack(fill="x", padx=0, pady=0)
+        # Unified minimalistic top navigation bar
+        topbar = tk.Frame(self, bg=BG_CARD, highlightthickness=0, bd=0)
+        topbar.pack(fill="x")
 
         tk.Label(
-            header,
-            text=f"{__app_name__}",
-            bg=bg_header,
-            fg="#f0f4f8",
-            font=("Segoe UI", 18, "bold"),
-        ).pack(side="left", padx=18, pady=12)
+            topbar,
+            text=__app_name__,
+            bg=BG_CARD,
+            fg=FG_PRIMARY,
+            font=("Segoe UI", 14, "bold"),
+        ).pack(side="left", padx=(20, 22), pady=13)
 
-        tk.Label(
-            header,
-            text="DJI Goggles N3 · 25-30 ms Zero-Copy VIDEO0 · Ctrl+Alt+S Toggle",
-            bg=bg_header,
-            fg="#9aa4b2",
-            font=("Segoe UI", 10),
-        ).pack(side="left", padx=(0, 12), pady=12)
+        nav = tk.Frame(topbar, bg=BG_CARD, highlightthickness=0, bd=0)
+        nav.pack(side="left", pady=10)
 
         self.badge_status = tk.Label(
-            header,
-            text="IDLE",
-            bg="#2a3140",
-            fg="#f0f4f8",
-            font=("Segoe UI", 10, "bold"),
+            topbar,
+            text="●  IDLE",
+            bg=BTN_GHOST,
+            fg=FG_SECONDARY,
+            font=("Segoe UI", 9, "bold"),
             padx=12,
             pady=4,
         )
-        self.badge_status.pack(side="right", padx=18, pady=12)
+        self.badge_status.pack(side="right", padx=20, pady=12)
 
-        tab_shell = tk.Frame(self, bg=bg_root, highlightthickness=0, bd=0)
-        tab_shell.pack(fill="both", expand=True, padx=14, pady=(10, 14))
+        # Hairline divider under header
+        tk.Frame(self, bg=BORDER, height=1, highlightthickness=0, bd=0).pack(fill="x")
 
-        tab_bar = tk.Frame(tab_shell, bg=bg_root, highlightthickness=0, bd=0)
-        tab_bar.pack(fill="x", pady=(0, 6))
+        # Main content area
+        shell = tk.Frame(self, bg=BG_ROOT, highlightthickness=0, bd=0)
+        shell.pack(fill="both", expand=True, padx=20, pady=16)
 
-        self._tab_container = tk.Frame(tab_shell, bg=bg_tab, highlightthickness=1, highlightbackground="#2a303c", bd=0)
+        self._tab_container = tk.Frame(shell, bg=BG_ROOT, highlightthickness=0, bd=0)
         self._tab_container.pack(fill="both", expand=True)
 
-        self._resize_placeholder = tk.Frame(tab_shell, bg=bg_tab, highlightthickness=1, highlightbackground="#2a303c", bd=0)
+        self._resize_placeholder = tk.Frame(shell, bg=BG_ROOT, highlightthickness=0, bd=0)
 
         self._tab_frames: dict[str, tk.Frame] = {}
         self._tab_buttons: dict[str, tk.Button] = {}
         self._active_tab = ""
 
-        for name in ("Stream", "Device & Setup", "Logs"):
+        for name in ("Stream", "Device", "Logs"):
             btn = self._mk_button(
-                tab_bar,
+                nav,
                 text=name,
-                bg="#232834",
-                hover="#2f3747",
-                padx=16,
-                pady=6,
+                bg=BG_CARD,
+                hover=BTN_GHOST,
+                fg=FG_SECONDARY,
+                padx=14,
+                pady=5,
                 command=lambda n=name: self._select_tab(n),
             )
-            btn.pack(side="left", padx=(0, 6))
+            btn.pack(side="left", padx=(0, 4))
             self._tab_buttons[name] = btn
-            self._tab_frames[name] = tk.Frame(self._tab_container, bg=bg_tab, highlightthickness=0, bd=0)
+            self._tab_frames[name] = tk.Frame(self._tab_container, bg=BG_ROOT, highlightthickness=0, bd=0)
 
         self.tab_stream = self._tab_frames["Stream"]
-        self.tab_device = self._tab_frames["Device & Setup"]
+        self.tab_device = self._tab_frames["Device"]
         self.tab_logs = self._tab_frames["Logs"]
 
         self._build_stream_tab()
@@ -244,79 +255,77 @@ class OpenN3DisplayApp(tk.Tk):
             btn = self._tab_buttons[tname]
             if tname == name:
                 frame.pack(fill="both", expand=True)
-                btn._normal_bg = "#1f6aa5"  # type: ignore[attr-defined]
-                btn._hover_bg = "#1a5a8c"  # type: ignore[attr-defined]
-                btn.configure(bg="#1f6aa5", activebackground="#1a5a8c")
+                btn._normal_bg = BTN_GHOST  # type: ignore[attr-defined]
+                btn._hover_bg = BTN_GHOST_H  # type: ignore[attr-defined]
+                btn.configure(bg=BTN_GHOST, fg=FG_PRIMARY, font=("Segoe UI", 9, "bold"))
             else:
                 frame.pack_forget()
-                btn._normal_bg = "#232834"  # type: ignore[attr-defined]
-                btn._hover_bg = "#2f3747"  # type: ignore[attr-defined]
-                btn.configure(bg="#232834", activebackground="#2f3747")
+                btn._normal_bg = BG_CARD  # type: ignore[attr-defined]
+                btn._hover_bg = BTN_GHOST  # type: ignore[attr-defined]
+                btn.configure(bg=BG_CARD, fg=FG_SECONDARY, font=("Segoe UI", 9, "normal"))
         self._active_tab = name
 
     def _build_stream_tab(self) -> None:
-        tab_bg = "#1b1f27"
-        panel_bg = "#232833"
-
-        # Telemetry cards row
-        cards = tk.Frame(self.tab_stream, bg=tab_bg, highlightthickness=0, bd=0)
-        cards.pack(fill="x", padx=12, pady=(12, 10))
-        cards.grid_columnconfigure((0, 1, 2, 3), weight=1)
+        # 4 minimalistic KPI metric cards
+        cards = tk.Frame(self.tab_stream, bg=BG_ROOT, highlightthickness=0, bd=0)
+        cards.pack(fill="x", pady=(0, 14))
+        cards.grid_columnconfigure((0, 1, 2, 3), weight=1, uniform="kpi")
 
         self.val_fps = self._stat_card(cards, 0, "FPS", "0.0")
-        self.val_mbps = self._stat_card(cards, 1, "Bitrate", "0.0 Mbps")
-        self.val_send = self._stat_card(cards, 2, "TCP Send", "0.00 ms")
-        self.val_frames = self._stat_card(cards, 3, "Frames / IDRs", "0 / 0")
+        self.val_mbps = self._stat_card(cards, 1, "BITRATE", "0.0 Mbps")
+        self.val_send = self._stat_card(cards, 2, "TCP SEND", "0.00 ms")
+        self.val_frames = self._stat_card(cards, 3, "FRAMES / IDR", "0 / 0")
 
-        # Main Start / Stop action bar
-        actions = tk.Frame(self.tab_stream, bg=panel_bg, highlightthickness=1, highlightbackground="#2e3544", bd=0)
-        actions.pack(fill="x", padx=12, pady=(0, 12))
+        # Hero Start / Stop action card
+        hero = tk.Frame(self.tab_stream, bg=BG_CARD, highlightthickness=1, highlightbackground=BORDER, bd=0)
+        hero.pack(fill="x", pady=(0, 14))
 
         self.btn_start = self._mk_button(
-            actions,
-            text="Start Streaming",
-            bg="#1f7a4c",
-            hover="#17613b",
+            hero,
+            text="▶  Start Streaming",
+            bg=ACCENT_GREEN,
+            hover=ACCENT_GREEN_H,
             bold=True,
             padx=22,
-            pady=9,
+            pady=10,
             command=self._on_start_stream,
         )
-        self.btn_start.pack(side="left", padx=(14, 8), pady=12)
+        self.btn_start.pack(side="left", padx=(16, 8), pady=14)
 
         self.btn_stop = self._mk_button(
-            actions,
-            text="Stop & Restore UI",
-            bg="#b33939",
-            hover="#8f2929",
+            hero,
+            text="■  Stop & Restore",
+            bg=ACCENT_RED,
+            hover=ACCENT_RED_H,
             padx=18,
-            pady=9,
+            pady=10,
             state="disabled",
             command=self._on_stop_stream,
         )
-        self.btn_stop.pack(side="left", padx=4, pady=12)
+        self.btn_stop.pack(side="left", padx=4, pady=14)
 
+        meta = tk.Frame(hero, bg=BG_CARD, highlightthickness=0, bd=0)
+        meta.pack(side="right", padx=16, pady=10)
         self.lbl_gpu_hint = tk.Label(
-            actions,
-            text="Detecting GPU...",
-            bg=panel_bg,
-            fg="#9aa4b2",
-            font=("Segoe UI", 9),
+            meta, text="GPU: detecting...", bg=BG_CARD, fg=FG_PRIMARY, font=("Segoe UI", 9, "bold"), anchor="e"
         )
-        self.lbl_gpu_hint.pack(side="right", padx=16, pady=12)
+        self.lbl_gpu_hint.pack(anchor="e")
+        tk.Label(
+            meta, text="VIDEO0 Zero-Copy · Ctrl+Alt+S Toggle", bg=BG_CARD, fg=FG_MUTED, font=("Segoe UI", 8), anchor="e"
+        ).pack(anchor="e")
 
-        # Focused settings card (no legacy OMX or /vendor clutter)
-        settings = tk.Frame(self.tab_stream, bg=panel_bg, highlightthickness=1, highlightbackground="#2e3544", bd=0)
-        settings.pack(fill="both", expand=True, padx=12, pady=(0, 12))
+        # Minimalistic settings card
+        settings = tk.Frame(self.tab_stream, bg=BG_CARD, highlightthickness=1, highlightbackground=BORDER, bd=0)
+        settings.pack(fill="both", expand=True)
         settings.grid_columnconfigure(1, weight=1)
 
         tk.Label(
             settings,
-            text="Stream Settings (Zero /vendor Writes)",
-            bg=panel_bg,
-            fg="#f0f4f8",
-            font=("Segoe UI", 11, "bold"),
-        ).grid(row=0, column=0, columnspan=2, sticky="w", padx=16, pady=(14, 10))
+            text="CONFIGURATION",
+            bg=BG_CARD,
+            fg=FG_MUTED,
+            font=("Segoe UI", 8, "bold"),
+        ).grid(row=0, column=0, columnspan=2, sticky="w", padx=18, pady=(14, 8))
 
         self.var_transport_label = tk.StringVar()
         self.var_bitrate = tk.StringVar()
@@ -325,39 +334,16 @@ class OpenN3DisplayApp(tk.Tk):
         self.var_auto_adb = tk.BooleanVar()
 
         self._row_combo(
-            settings,
-            1,
-            "Connection Mode",
-            self.var_transport_label,
-            list(TRANSPORT_LABELS.keys()),
-            bg=panel_bg,
-            readonly=True,
+            settings, 1, "Connection", self.var_transport_label, list(TRANSPORT_LABELS.keys()), readonly=True
         )
-        self._row_combo(
-            settings,
-            2,
-            "Quality (Bitrate)",
-            self.var_bitrate,
-            ["8M", "12M", "16M", "20M"],
-            bg=panel_bg,
-            readonly=False,
-        )
-        self._row_combo(
-            settings,
-            3,
-            "Monitor Index",
-            self.var_output_idx,
-            ["0", "1", "2", "3"],
-            bg=panel_bg,
-            readonly=True,
-        )
+        self._row_combo(settings, 2, "Bitrate", self.var_bitrate, ["8M", "12M", "16M", "20M"], readonly=False)
+        self._row_combo(settings, 3, "Monitor", self.var_output_idx, ["0", "1", "2", "3"], readonly=True)
         self._row_combo(
             settings,
             4,
-            "GPU Encoder",
+            "Encoder",
             self.var_mode,
             ["auto", "dxgi-nvenc", "d3d11-nvenc", "qsv-zc", "amf-d3d11"],
-            bg=panel_bg,
             readonly=True,
         )
 
@@ -365,135 +351,94 @@ class OpenN3DisplayApp(tk.Tk):
             settings,
             text="Auto-enable ADB session after goggles reboot (N3 fw 01.00.0900)",
             variable=self.var_auto_adb,
-            bg=panel_bg,
-        ).grid(row=5, column=0, columnspan=2, sticky="w", padx=16, pady=(12, 8))
+            bg=BG_CARD,
+        ).grid(row=5, column=0, columnspan=2, sticky="w", padx=18, pady=(12, 6))
 
-        footer = tk.Frame(settings, bg=panel_bg, highlightthickness=0, bd=0)
-        footer.grid(row=6, column=0, columnspan=2, sticky="ew", padx=16, pady=(14, 14))
+        footer = tk.Frame(settings, bg=BG_CARD, highlightthickness=0, bd=0)
+        footer.grid(row=6, column=0, columnspan=2, sticky="ew", padx=18, pady=(12, 16))
 
-        self._mk_button(footer, text="Save Settings", padx=16, pady=6, command=self._on_save_settings).pack(
-            side="left"
-        )
+        self._mk_button(
+            footer, text="Save Settings", bg=ACCENT_BLUE, hover=ACCENT_BLUE_H, padx=16, pady=6, command=self._on_save_settings
+        ).pack(side="left")
         self.btn_restore_quick = self._mk_button(
-            footer,
-            text="Force Restore Stock UI",
-            bg="#495264",
-            hover="#394150",
-            padx=14,
-            pady=6,
-            command=self._on_force_restore,
+            footer, text="Restore Stock UI", bg=BTN_GHOST, hover=BTN_GHOST_H, padx=14, pady=6, command=self._on_force_restore
         )
         self.btn_restore_quick.pack(side="right")
         self._device_action_buttons.extend([self.btn_start, self.btn_restore_quick])
 
     def _build_device_tab(self) -> None:
-        panel_bg = "#232833"
-        top = tk.Frame(self.tab_device, bg=panel_bg, highlightthickness=1, highlightbackground="#2e3544", bd=0)
-        top.pack(fill="x", padx=10, pady=10)
+        top = tk.Frame(self.tab_device, bg=BG_CARD, highlightthickness=1, highlightbackground=BORDER, bd=0)
+        top.pack(fill="x", pady=(0, 10))
 
-        self._mk_button(top, text="Refresh Status", command=self._refresh_status_async).pack(
-            side="left", padx=(10, 6), pady=10
+        self._mk_button(top, text="Refresh", bg=ACCENT_BLUE, hover=ACCENT_BLUE_H, command=self._refresh_status_async).pack(
+            side="left", padx=(12, 6), pady=10
         )
         self.btn_enable_adb = self._mk_button(
-            top,
-            text="Enable ADB Session",
-            bg="#1f7a4c",
-            hover="#17613b",
-            command=self._on_enable_adb,
+            top, text="Enable ADB", bg=ACCENT_GREEN, hover=ACCENT_GREEN_H, command=self._on_enable_adb
         )
-        self.btn_enable_adb.pack(side="left", padx=6, pady=10)
+        self.btn_enable_adb.pack(side="left", padx=5, pady=10)
         self._device_action_buttons.append(self.btn_enable_adb)
 
-        self._mk_button(
-            top,
-            text="Auto-Setup RNDIS IP",
-            bg="#3a506b",
-            hover="#2e4057",
-            command=self._on_assign_rndis,
-        ).pack(side="left", padx=6, pady=10)
-
-        self._mk_button(
-            top,
-            text="Detect GPU",
-            bg="#3a506b",
-            hover="#2e4057",
-            command=self._probe_gpu_async,
-        ).pack(side="left", padx=6, pady=10)
-
-        self._mk_button(
-            top,
-            text="Pull Device Logs",
-            bg="#3a506b",
-            hover="#2e4057",
-            command=self._on_pull_device_logs,
-        ).pack(side="left", padx=6, pady=10)
+        self._mk_button(top, text="Auto-Setup RNDIS", command=self._on_assign_rndis).pack(side="left", padx=5, pady=10)
+        self._mk_button(top, text="Detect GPU", command=self._probe_gpu_async).pack(side="left", padx=5, pady=10)
+        self._mk_button(top, text="Device Logs", command=self._on_pull_device_logs).pack(side="left", padx=5, pady=10)
 
         self.btn_restore_dev = self._mk_button(
-            top,
-            text="Force Restore Stock UI",
-            bg="#b33939",
-            hover="#8f2929",
-            command=self._on_force_restore,
+            top, text="Restore Stock UI", bg=ACCENT_RED, hover=ACCENT_RED_H, command=self._on_force_restore
         )
-        self.btn_restore_dev.pack(side="right", padx=10, pady=10)
+        self.btn_restore_dev.pack(side="right", padx=12, pady=10)
         self._device_action_buttons.append(self.btn_restore_dev)
 
-        persist_bar = tk.Frame(self.tab_device, bg=panel_bg, highlightthickness=1, highlightbackground="#2e3544", bd=0)
-        persist_bar.pack(fill="x", padx=10, pady=(0, 10))
+        persist_bar = tk.Frame(self.tab_device, bg=BG_CARD, highlightthickness=1, highlightbackground=BORDER, bd=0)
+        persist_bar.pack(fill="x", pady=(0, 12))
         tk.Label(
             persist_bar,
-            text="Untethered Boot Persistence (/cache/upgrade_test, zero /vendor writes):",
-            bg=panel_bg,
-            fg="#dce4ee",
-            font=("Segoe UI", 9, "bold"),
-        ).pack(side="left", padx=(12, 8), pady=8)
+            text="PERSISTENT ROOT (/cache/upgrade_test · zero /vendor writes)",
+            bg=BG_CARD,
+            fg=FG_SECONDARY,
+            font=("Segoe UI", 8, "bold"),
+        ).pack(side="left", padx=(14, 10), pady=10)
         self.btn_install_persist = self._mk_button(
-            persist_bar,
-            text="Install Persistent Root",
-            bg="#1f7a4c",
-            hover="#17613b",
-            command=self._on_install_persist,
+            persist_bar, text="Install", bg=ACCENT_GREEN, hover=ACCENT_GREEN_H, padx=14, pady=5, command=self._on_install_persist
         )
-        self.btn_install_persist.pack(side="left", padx=6, pady=8)
+        self.btn_install_persist.pack(side="left", padx=5, pady=8)
         self.btn_uninstall_persist = self._mk_button(
-            persist_bar,
-            text="Uninstall Persistent Root",
-            bg="#6b3a3a",
-            hover="#572e2e",
-            command=self._on_uninstall_persist,
+            persist_bar, text="Uninstall", bg="#5c2323", hover="#732b2b", padx=14, pady=5, command=self._on_uninstall_persist
         )
-        self.btn_uninstall_persist.pack(side="left", padx=6, pady=8)
+        self.btn_uninstall_persist.pack(side="left", padx=5, pady=8)
         self._device_action_buttons.extend([self.btn_install_persist, self.btn_uninstall_persist])
 
-        self.txt_status = self._make_textbox(self.tab_device, height_lines=9, font_size=10, expand=False)
-        self.txt_dev_logs = self._make_textbox(self.tab_device, height_lines=12, font_size=9, expand=True)
+        self.txt_status = self._make_textbox(self.tab_device, height_lines=8, font_size=10, expand=False)
+        self.txt_dev_logs = self._make_textbox(self.tab_device, height_lines=10, font_size=9, expand=True)
 
     def _build_logs_tab(self) -> None:
-        panel_bg = "#232833"
-        bar = tk.Frame(self.tab_logs, bg=panel_bg, highlightthickness=1, highlightbackground="#2e3544", bd=0)
-        bar.pack(fill="x", padx=10, pady=10)
-        self._mk_button(
-            bar, text="Clear Logs", command=lambda: self.txt_logs.delete("1.0", "end")
-        ).pack(side="right", padx=10, pady=8)
+        bar = tk.Frame(self.tab_logs, bg=BG_ROOT, highlightthickness=0, bd=0)
+        bar.pack(fill="x", pady=(0, 8))
+        tk.Label(bar, text="LIVE SESSION LOGS", bg=BG_ROOT, fg=FG_MUTED, font=("Segoe UI", 8, "bold")).pack(
+            side="left", pady=4
+        )
+        self._mk_button(bar, text="Clear", padx=12, pady=4, command=lambda: self.txt_logs.delete("1.0", "end")).pack(
+            side="right"
+        )
         self.txt_logs = self._make_textbox(self.tab_logs, height_lines=20, font_size=9, expand=True)
 
     # ------------------------------------------------------------ Helpers --
 
     def _make_textbox(self, parent: tk.Misc, *, height_lines: int, font_size: int, expand: bool) -> tk.Text:
-        wrap = tk.Frame(parent, bg="#14171d", highlightthickness=1, highlightbackground="#2e3544", bd=0)
-        wrap.pack(fill="both" if expand else "x", expand=expand, padx=10, pady=(0, 10))
+        wrap = tk.Frame(parent, bg=BG_WELL, highlightthickness=1, highlightbackground=BORDER, bd=0)
+        wrap.pack(fill="both" if expand else "x", expand=expand, pady=(0, 10))
         txt = tk.Text(
             wrap,
             height=height_lines,
-            bg="#14171d",
-            fg="#dce4ee",
-            insertbackground="#dce4ee",
-            selectbackground="#1f6aa5",
+            bg=BG_WELL,
+            fg="#c9d1d9",
+            insertbackground=FG_PRIMARY,
+            selectbackground=ACCENT_BLUE,
             font=("Consolas", font_size),
             relief="flat",
             borderwidth=0,
-            padx=8,
-            pady=6,
+            padx=10,
+            pady=8,
             wrap="word",
         )
         sb = tk.Scrollbar(wrap, orient="vertical", command=txt.yview)
@@ -503,14 +448,15 @@ class OpenN3DisplayApp(tk.Tk):
         return txt
 
     def _stat_card(self, parent: tk.Misc, col: int, label: str, initial: str) -> tk.Label:
-        card_bg = "#232833"
-        card = tk.Frame(parent, bg=card_bg, highlightthickness=1, highlightbackground="#2e3544", bd=0)
-        card.grid(row=0, column=col, sticky="ew", padx=5)
-        tk.Label(card, text=label, bg=card_bg, fg="#9aa4b2", font=("Segoe UI", 9)).pack(
-            anchor="w", padx=12, pady=(8, 0)
+        card = tk.Frame(parent, bg=BG_CARD, highlightthickness=1, highlightbackground=BORDER, bd=0)
+        pad_l = 0 if col == 0 else 6
+        pad_r = 0 if col == 3 else 6
+        card.grid(row=0, column=col, sticky="ew", padx=(pad_l, pad_r))
+        tk.Label(card, text=label, bg=BG_CARD, fg=FG_MUTED, font=("Segoe UI", 8, "bold")).pack(
+            anchor="w", padx=14, pady=(10, 2)
         )
-        val = tk.Label(card, text=initial, bg=card_bg, fg="#f0f4f8", font=("Segoe UI", 16, "bold"))
-        val.pack(anchor="w", padx=12, pady=(2, 10))
+        val = tk.Label(card, text=initial, bg=BG_CARD, fg=FG_PRIMARY, font=("Segoe UI", 17, "bold"))
+        val.pack(anchor="w", padx=14, pady=(0, 12))
         return val
 
     def _row_combo(
@@ -521,11 +467,10 @@ class OpenN3DisplayApp(tk.Tk):
         var: tk.StringVar,
         values: list[str],
         *,
-        bg: str,
         readonly: bool = True,
     ) -> None:
-        tk.Label(parent, text=label, bg=bg, fg="#dce4ee", font=("Segoe UI", 10)).grid(
-            row=row, column=0, sticky="w", padx=16, pady=7
+        tk.Label(parent, text=label, bg=BG_CARD, fg=FG_SECONDARY, font=("Segoe UI", 10)).grid(
+            row=row, column=0, sticky="w", padx=18, pady=7
         )
         ttk.Combobox(
             parent,
@@ -535,7 +480,10 @@ class OpenN3DisplayApp(tk.Tk):
             state="readonly" if readonly else "normal",
             style="Dark.TCombobox",
             font=("Segoe UI", 9),
-        ).grid(row=row, column=1, sticky="ew", padx=16, pady=7)
+        ).grid(row=row, column=1, sticky="ew", padx=18, pady=7)
+
+    def _set_badge(self, text: str, bg: str, fg: str = "#ffffff") -> None:
+        self.badge_status.configure(text=f"●  {text}", bg=bg, fg=fg)
 
     def _log(self, msg: str) -> None:
         ts = datetime.now().strftime("%H:%M:%S")
@@ -686,22 +634,29 @@ class OpenN3DisplayApp(tk.Tk):
 
         self.cfg = cfg
         save_settings(cfg)
+        self._cancel_start.clear()
         self._streaming = True
         self._started_device = False
         self._set_device_ops_enabled(False)
         self.btn_stop.configure(state="normal")
-        self.badge_status.configure(text="STARTING...", bg="#b07d2b")
+        self._set_badge("STARTING...", "#9e6a03")
 
         def run_thread() -> None:
             dev = DeviceController(cfg, on_log=self._log)
             err_msg = ""
             try:
-                ok, msg = dev.start_receiver()
+                ok, msg = dev.start_receiver(cancel_event=self._cancel_start)
                 if not ok:
-                    err_msg = msg
+                    if not self._cancel_start.is_set():
+                        err_msg = msg
+                    else:
+                        self._log(f"Startup cancelled: {msg}")
                     return
                 self._started_device = True
-                self._safe_after(0, lambda: self.badge_status.configure(text="STREAMING", bg="#1f7a4c"))
+                if self._cancel_start.is_set():
+                    self._log("Startup cancelled right after receiver launch; restoring stock UI...")
+                    return
+                self._safe_after(0, lambda: self._set_badge("LIVE", ACCENT_GREEN))
                 worker = StreamWorker(
                     cfg,
                     on_stats=lambda s: self._stats_queue.put(s),
@@ -711,7 +666,8 @@ class OpenN3DisplayApp(tk.Tk):
                 stats = worker.run()
                 self._log(f"Stream ended after {stats.frames} frames ({stats.elapsed_sec:.1f}s).")
             except Exception as exc:
-                err_msg = str(exc)
+                if not self._cancel_start.is_set():
+                    err_msg = str(exc)
                 self._log(f"Stream error: {exc}")
             finally:
                 self._stream_worker = None
@@ -728,12 +684,13 @@ class OpenN3DisplayApp(tk.Tk):
     def _on_stream_finished(self, err_msg: str) -> None:
         self._set_device_ops_enabled(True)
         self.btn_stop.configure(state="disabled")
-        self.badge_status.configure(text="IDLE", bg="#2a3140")
+        self._set_badge("IDLE", BTN_GHOST, FG_SECONDARY)
         if err_msg:
             messagebox.showerror("Stream Error", err_msg)
 
     def _on_stop_stream(self) -> None:
         self._log("Stop requested by user...")
+        self._cancel_start.set()
         if self._stream_worker:
             self._stream_worker.stop()
 
@@ -742,7 +699,7 @@ class OpenN3DisplayApp(tk.Tk):
             messagebox.showwarning("Device Busy", "Wait for the current stream or device operation to finish.")
             return
         self._set_device_ops_enabled(False)
-        self.badge_status.configure(text=badge, bg="#b07d2b")
+        self._set_badge(badge, "#9e6a03")
 
         def wrapper() -> None:
             try:
@@ -753,14 +710,12 @@ class OpenN3DisplayApp(tk.Tk):
             finally:
                 self._op_lock.release()
                 self._safe_after(0, lambda: self._set_device_ops_enabled(True))
-                self._safe_after(
-                    0,
-                    lambda: self.badge_status.configure(text="IDLE", bg="#2a3140"),
-                )
+                self._safe_after(0, lambda: self._set_badge("IDLE", BTN_GHOST, FG_SECONDARY))
 
         threading.Thread(target=wrapper, daemon=True).start()
 
     def _on_force_restore(self) -> None:
+        self._cancel_start.set()
         if self._stream_worker:
             self._stream_worker.stop()
         try:
@@ -774,7 +729,7 @@ class OpenN3DisplayApp(tk.Tk):
             self._log(f"Restore result: {ok} ({msg})")
             self._safe_after(0, self._refresh_status_async)
 
-        self._run_serialized_device_op("RESTORING UI...", work)
+        self._run_serialized_device_op("RESTORING...", work)
 
     def _on_install_persist(self) -> None:
         if not messagebox.askyesno(
@@ -795,7 +750,7 @@ class OpenN3DisplayApp(tk.Tk):
                 self._safe_after(0, lambda m=msg: messagebox.showwarning("Persistent Root", m))
             self._safe_after(0, self._refresh_status_async)
 
-        self._run_serialized_device_op("INSTALLING PERSIST...", work)
+        self._run_serialized_device_op("INSTALLING...", work)
 
     def _on_uninstall_persist(self) -> None:
         if not messagebox.askyesno(
@@ -814,7 +769,7 @@ class OpenN3DisplayApp(tk.Tk):
                 self._safe_after(0, lambda m=msg: messagebox.showwarning("Persistent Root", m))
             self._safe_after(0, self._refresh_status_async)
 
-        self._run_serialized_device_op("REMOVING PERSIST...", work)
+        self._run_serialized_device_op("REMOVING...", work)
 
     def _on_enable_adb(self) -> None:
         try:
@@ -835,9 +790,13 @@ class OpenN3DisplayApp(tk.Tk):
         self._run_serialized_device_op("ENABLING ADB...", work)
 
     def _probe_gpu_async(self) -> None:
+        if self._streaming:
+            return
         ff = self.cfg.ffmpeg_path
 
         def work() -> None:
+            if self._streaming:
+                return
             res = detect_best_encoder(ff)
             self._log(f"GPU Encoder Probe: {res.summary()}")
             for k, v in res.details.items():
@@ -868,7 +827,7 @@ class OpenN3DisplayApp(tk.Tk):
         bat = f"{st.battery_percent}%" if st.battery_percent is not None else "unknown (check goggle OSD)"
         lines = [
             f"ADB Connected       : {'YES' if st.adb_ok else 'NO'}",
-            f"RNDIS ({cfg.host}) : {'PING OK' if st.rndis_ok else 'UNREACHABLE (use Auto-Setup RNDIS IP or USB Plug-and-Play)'}",
+            f"RNDIS ({cfg.host}) : {'PING OK' if st.rndis_ok else 'UNREACHABLE (use Auto-Setup RNDIS or USB Plug-and-Play)'}",
             f"Stock Goggle UI     : {'RUNNING' if st.stock_ui_up else 'STOPPED'} "
             f"(prop={st.glasses_service_prop or '?'}, svc={st.init_svc_state or '?'}, 0x1c00={st.mailbox_0x1c00})",
             f"Port {cfg.port} LISTEN    : {'YES' if st.port_5572_listening else 'NO'}",
@@ -910,6 +869,7 @@ class OpenN3DisplayApp(tk.Tk):
 
     def _on_close(self) -> None:
         self._closing = True
+        self._cancel_start.set()
         if self._hotkey_registered and sys.platform == "win32":
             try:
                 ctypes.windll.user32.UnregisterHotKey(None, 0x4E33)
@@ -919,7 +879,13 @@ class OpenN3DisplayApp(tk.Tk):
         if self._stream_worker:
             self._stream_worker.stop()
         if self._stream_thread and self._stream_thread.is_alive():
-            self._stream_thread.join(timeout=12.0)
+            try:
+                self.title(f"{__app_name__} — Restoring goggles UI...")
+                self.update_idletasks()
+            except tk.TclError:
+                pass
+            # Allow full restore_stock_ui() (30s timeout + 4s stability) to finish cleanly
+            self._stream_thread.join(timeout=38.0)
         self.destroy()
 
 

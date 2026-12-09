@@ -220,3 +220,20 @@ def test_output_idx_validation_and_rndis_autodetect(monkeypatch):
     assert ok is True
     assert "Ethernet 7" in msg
     assert any("name=Ethernet 7" in arg for arg in seen[0])
+
+
+def test_bare_bitrate_rejected_and_start_receiver_cancel_event(monkeypatch):
+    import threading
+    from openn3display.device import DeviceController
+
+    with pytest.raises(ValueError):
+        StreamConfig(bitrate="12").validate()
+    with pytest.raises(ValueError):
+        StreamConfig(bufsize="400").validate()
+
+    cancel = threading.Event()
+    cancel.set()
+    dev = DeviceController(StreamConfig(auto_enable_adb=False))
+    ok, msg = dev.start_receiver(cancel_event=cancel)
+    assert ok is False
+    assert "Cancelled" in msg

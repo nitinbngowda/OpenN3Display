@@ -996,6 +996,7 @@ int main(int argc, char** argv) {
     uint64_t win_frames = 0;
     uint64_t win_bytes = 0;
     bool have_frame = false;
+    int exit_code = 0;
     const UINT frame_timeout_ms = static_cast<UINT>(1000 / cfg.fps);
 
     while (!g_stop.load(std::memory_order_relaxed)) {
@@ -1022,11 +1023,13 @@ int main(int argc, char** argv) {
             }
             if (!recovered) {
                 std::fprintf(stderr, "Failed to re-acquire DXGI output duplication\n");
+                exit_code = 6;
                 break;
             }
             continue;
         } else if (FAILED(hr)) {
             std::fprintf(stderr, "AcquireNextFrame failed: 0x%08lx\n", static_cast<unsigned long>(hr));
+            exit_code = 6;
             break;
         } else {
             pipe.update_pointer(fi);
@@ -1047,6 +1050,7 @@ int main(int argc, char** argv) {
         mr.registeredResource = pipe.reg_res;
         if (pipe.nv.nvEncMapInputResource(pipe.enc, &mr) != NV_ENC_SUCCESS) {
             std::fprintf(stderr, "nvEncMapInputResource failed\n");
+            exit_code = 6;
             break;
         }
 
@@ -1067,6 +1071,7 @@ int main(int argc, char** argv) {
         pipe.nv.nvEncUnmapInputResource(pipe.enc, mr.mappedResource);
         if (st != NV_ENC_SUCCESS) {
             std::fprintf(stderr, "nvEncEncodePicture failed: %d\n", static_cast<int>(st));
+            exit_code = 6;
             break;
         }
 
@@ -1075,6 +1080,7 @@ int main(int argc, char** argv) {
         lb.outputBitstream = pipe.bitstream;
         if (pipe.nv.nvEncLockBitstream(pipe.enc, &lb) != NV_ENC_SUCCESS) {
             std::fprintf(stderr, "nvEncLockBitstream failed\n");
+            exit_code = 6;
             break;
         }
 
@@ -1097,7 +1103,10 @@ int main(int argc, char** argv) {
         }
         pipe.nv.nvEncUnlockBitstream(pipe.enc, pipe.bitstream);
         if (!send_ok) {
-            std::fprintf(stderr, "TCP send failed\n");
+            if (!g_stop.load(std::memory_order_relaxed)) {
+                std::fprintf(stderr, "TCP send failed\n");
+                exit_code = 7;
+            }
             break;
         }
 
@@ -1126,5 +1135,5 @@ int main(int argc, char** argv) {
         closesocket(sock);
         WSACleanup();
     }
-    return 0;
+    return exit_code;
 }

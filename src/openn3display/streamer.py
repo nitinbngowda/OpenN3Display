@@ -441,6 +441,7 @@ class StreamWorker:
         stderr_lines: deque[str] = deque(maxlen=32)
         stderr_thread: threading.Thread | None = None
         csv_f = None
+        duration_reached = False
         stats = StreamStats()
         buf = bytearray()
         t0_ns = time.perf_counter_ns()
@@ -487,6 +488,7 @@ class StreamWorker:
 
             while not self._stop.is_set():
                 if self.cfg.duration_sec > 0 and (time.perf_counter_ns() - t0_ns) >= self.cfg.duration_sec * 1e9:
+                    duration_reached = True
                     break
                 try:
                     chunk = os.read(fd, 8192)
@@ -586,6 +588,10 @@ class StreamWorker:
             self._proc = None
             if stderr_lines:
                 self._log("ffmpeg stderr: " + " | ".join(stderr_lines))
+
+        if not self._stop.is_set() and not duration_reached and proc is not None and proc.returncode not in (0, None):
+            tail = " | ".join(stderr_lines)
+            raise RuntimeError(f"FFmpeg exited with code {proc.returncode}: {tail or 'no stderr'}")
 
         if self.on_stats:
             self.on_stats(StreamStats(**stats.__dict__))

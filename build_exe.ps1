@@ -13,6 +13,12 @@ try {
     $ModeFlag = if ($OneDir) { "--onedir" } else { "--onefile" }
     $WinFlag  = if ($Console) { "--console" } else { "--windowed" }
 
+    $ExtraData = @()
+    $DxgiPre = Join-Path $Root "host\dxgi-nvenc-sender\n3_dxgi_nvenc.exe"
+    if (Test-Path $DxgiPre) {
+        $ExtraData += @("--add-data", "host\dxgi-nvenc-sender\n3_dxgi_nvenc.exe;bin")
+    }
+
     Write-Host "Building OpenN3Display.exe ($ModeFlag, $WinFlag)..."
     & python -m PyInstaller `
         --noconfirm `
@@ -25,6 +31,7 @@ try {
         --add-data "device\prebuilt\n3_video0_rx;device\prebuilt" `
         --add-data "device\prebuilt\SHA256SUMS.txt;device\prebuilt" `
         --add-data "device\scripts\run_pcd_exp.sh;device\scripts" `
+        @ExtraData `
         --collect-all "libusb_package" `
         --collect-all "usb" `
         --hidden-import "usb.core" `

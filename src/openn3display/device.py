@@ -10,6 +10,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Callable
 
@@ -65,6 +66,7 @@ log "persist_ran_boot_${BOOT}_$(date +%s) ctx=${CTX}"
       log "adb_already_on_boot_${BOOT} cfg=${CUR}"
       ;;
     *)
+      setprop service.adb.root 1
       setprop sys.usb.config none
       sleep 1
       setprop sys.usb.config rndis,mass_storage,bulk,acm,adb
@@ -401,12 +403,16 @@ class DeviceController:
         except Exception:
             pass
 
-    def start_receiver(self) -> tuple[bool, str]:
+    def start_receiver(self, cancel_event: threading.Event | None = None) -> tuple[bool, str]:
         """Prepare device, launch receiver (`video0` or `omx`), and wait for port 5572 LISTEN."""
+        if cancel_event is not None and cancel_event.is_set():
+            return False, "Cancelled before start"
         if self.cfg.auto_enable_adb:
             ok_adb, msg_adb = self.enable_adb_session()
             if not ok_adb:
                 return False, msg_adb
+            if cancel_event is not None and cancel_event.is_set():
+                return False, "Cancelled during ADB setup"
 
         if self.cfg.receiver_backend == "video0":
             ok, msg = self.sync_video0_binary()
@@ -467,6 +473,9 @@ class DeviceController:
         deadline = start_wait + self.cfg.listen_timeout_sec
         self._log(f"Waiting for port {self.cfg.port} LISTEN on {self.cfg.host}...")
         while time.monotonic() < deadline:
+            if cancel_event is not None and cancel_event.is_set():
+                self.restore_stock_ui(stability_sec=0.0)
+                return False, "Cancelled while waiting for receiver"
             hit = self.shell(f"grep -i ':{port_hex} .* 0A ' /proc/net/tcp /proc/net/tcp6 2>/dev/null")
             if hit.returncode == 0 and hit.stdout.strip():
                 if self.cfg.transport_mode == "usb-adb":
@@ -676,6 +685,7 @@ class DeviceController:
         )
         if rc != 0:
             return False, f"Failed removing persistence files (rc={rc}): {err}"
+        self.shell(f"rm -f {DEVICE_SCRATCH}/persist.sh.stage {DEVICE_SCRATCH}/blk.stage {DEVICE_SCRATCH}/tag.stage {DEVICE_SCRATCH}/pchk 2>/dev/null || true")
 
         armed, detail = self.check_persistent_root()
         if armed:

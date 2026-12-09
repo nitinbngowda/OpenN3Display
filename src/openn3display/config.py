@@ -17,7 +17,7 @@ VALID_ENCODER_MODES = ("auto", "dxgi-nvenc", "d3d11-nvenc", "nvenc-cpu", "qsv-zc
 VALID_RECEIVER_BACKENDS = ("video0", "omx")
 VALID_TRANSPORT_MODES = ("usb-adb", "rndis-tcp")
 _HOST_RE = re.compile(r"^[A-Za-z0-9._:-]{1,253}$")
-_RATE_RE = re.compile(r"^[1-9]\d*[kKmM]?$")
+_RATE_RE = re.compile(r"^[1-9]\d*[kKmM]$")
 
 
 @dataclass
@@ -252,7 +252,9 @@ def settings_file_path() -> Path:
 def save_settings(cfg: StreamConfig, path: Path | None = None) -> Path:
     target = path or settings_file_path()
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(json.dumps(cfg.to_dict(), indent=2), encoding="utf-8")
+    tmp = target.with_suffix(target.suffix + ".tmp")
+    tmp.write_text(json.dumps(cfg.to_dict(), indent=2), encoding="utf-8")
+    tmp.replace(target)
     return target
 
 
