@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 import queue
 import threading
+import time
 import tkinter as tk
 from tkinter import filedialog, messagebox
 import customtkinter as ctk
@@ -36,10 +37,13 @@ class OpenN3DisplayApp(ctk.CTk):
         self._streaming = False
         self._started_device = False
         self._closing = False
+        self._resizing_until = 0.0
+        self._last_win_size = (0, 0)
         self._device_action_buttons: list[ctk.CTkButton] = []
 
         self._build_ui()
         self._apply_cfg_to_ui(self.cfg)
+        self.bind("<Configure>", self._on_root_configure)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.after(100, self._drain_queues)
         self.after(400, self._refresh_status_async)
@@ -77,8 +81,8 @@ class OpenN3DisplayApp(ctk.CTk):
         )
         self.badge_status.pack(side="right", padx=18, pady=12)
 
-        # Tabs
-        self.tabs = ctk.CTkTabview(self, anchor="nw")
+        # Tabs (corner_radius=0 avoids costly per-pixel canvas re-rasterization on resize)
+        self.tabs = ctk.CTkTabview(self, anchor="nw", corner_radius=0)
         self.tabs.pack(fill="both", expand=True, padx=14, pady=(10, 14))
 
         self.tab_stream = self.tabs.add("Stream Control")
@@ -92,8 +96,9 @@ class OpenN3DisplayApp(ctk.CTk):
         self._build_logs_tab()
 
     def _build_stream_tab(self) -> None:
-        # Telemetry cards row
-        cards = ctk.CTkFrame(self.tab_stream, fg_color="transparent")
+        tab_bg = "#2b2b2b"
+        # Telemetry cards row (native tk.Frame avoids extra CTkCanvas overhead on resize)
+        cards = tk.Frame(self.tab_stream, bg=tab_bg, highlightthickness=0, bd=0)
         cards.pack(fill="x", padx=8, pady=(6, 10))
         cards.grid_columnconfigure((0, 1, 2, 3), weight=1)
 
@@ -103,7 +108,7 @@ class OpenN3DisplayApp(ctk.CTk):
         self.val_frames = self._stat_card(cards, 3, "Frames / IDRs", "0 / 0")
 
         # Action bar
-        actions = ctk.CTkFrame(self.tab_stream)
+        actions = ctk.CTkFrame(self.tab_stream, corner_radius=0)
         actions.pack(fill="x", padx=8, pady=(0, 10))
 
         ctk.CTkLabel(actions, text="Preset:", font=ctk.CTkFont(weight="bold")).pack(side="left", padx=(12, 6), pady=10)
@@ -140,15 +145,15 @@ class OpenN3DisplayApp(ctk.CTk):
         )
         self.btn_start.pack(side="right", padx=6, pady=10)
 
-        # Two-column settings
-        body = ctk.CTkFrame(self.tab_stream, fg_color="transparent")
+        # Two-column settings (native tk.Frame wrapper + corner_radius=0 panels for smooth resize)
+        body = tk.Frame(self.tab_stream, bg=tab_bg, highlightthickness=0, bd=0)
         body.pack(fill="both", expand=True, padx=8, pady=0)
         body.grid_columnconfigure((0, 1), weight=1)
         body.grid_rowconfigure(0, weight=1)
 
-        left = ctk.CTkFrame(body)
+        left = ctk.CTkFrame(body, corner_radius=0)
         left.grid(row=0, column=0, sticky="nsew", padx=(0, 6), pady=4)
-        right = ctk.CTkFrame(body)
+        right = ctk.CTkFrame(body, corner_radius=0)
         right.grid(row=0, column=1, sticky="nsew", padx=(6, 0), pady=4)
 
         ctk.CTkLabel(left, text="Host Capture & Encoder", font=ctk.CTkFont(size=14, weight="bold")).grid(
@@ -417,8 +422,18 @@ class OpenN3DisplayApp(ctk.CTk):
             except tk.TclError:
                 pass
 
+    def _on_root_configure(self, event: tk.Event) -> None:
+        if event.widget is self:
+            sz = (event.width, event.height)
+            if sz != self._last_win_size:
+                self._last_win_size = sz
+                self._resizing_until = time.monotonic() + 0.15
+
     def _drain_queues(self) -> None:
         if self._closing:
+            return
+        if time.monotonic() < self._resizing_until:
+            self._safe_after(150, self._drain_queues)
             return
         while not self._log_queue.empty():
             line = self._log_queue.get_nowait()
