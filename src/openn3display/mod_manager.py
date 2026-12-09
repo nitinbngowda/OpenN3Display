@@ -11,6 +11,7 @@ from typing import Callable
 
 from .config import StreamConfig
 from .device import DeviceController, DeviceStatus
+from .elf_validate import ElfValidationError, validate_library
 from .paths import bundled_mod_so
 
 REMOTE_EXP_SO = "/vendor/mod_pc_display_exp.so"
@@ -104,6 +105,10 @@ class ModManager:
         else:
             l_md5 = file_md5(local_so)
             l_bytes = local_so.stat().st_size
+            try:
+                validate_library(local_so, require_entry=True)
+            except ElfValidationError as exc:
+                blockers.append(f"Bundled mod ELF validation failed: {exc}")
 
         if not st.adb_ok:
             blockers.append(f"ADB not connected: {st.error or 'no device'}")
@@ -113,6 +118,13 @@ class ModManager:
             )
         if st.adb_ok and not st.vendor_is_ro:
             blockers.append(f"/vendor is not mounted ro: {st.vendor_mount}")
+        if st.adb_ok:
+            mapped = self.dev.find_mapped_pids(REMOTE_EXP_SO)
+            if mapped:
+                blockers.append(
+                    f"{REMOTE_EXP_SO} is currently mapped by {', '.join(mapped)} — "
+                    "stop stream / restore stock UI before modifying /vendor"
+                )
 
         if st.battery_percent is None:
             msg = "Battery % not yet logged in system.log — verify >= 40% on the goggles display"
@@ -204,6 +216,14 @@ class ModManager:
 
     def remove_experimental_mod(self) -> tuple[bool, str]:
         """Safely remove only `/vendor/mod_pc_display_exp.so` and remount `/vendor` read-only."""
+        mapped = self.dev.find_mapped_pids(REMOTE_EXP_SO)
+        if mapped:
+            return (
+                False,
+                f"Refused removal: {REMOTE_EXP_SO} is currently mapped by {', '.join(mapped)} "
+                "(would cause remount,ro EBUSY). Stop stream / restore stock UI first.",
+            )
+
         self._log(f"Remounting /vendor rw to remove {REMOTE_EXP_SO}...")
         r_rw = self.dev.shell("mount -o remount,rw /vendor")
         if r_rw.returncode != 0:

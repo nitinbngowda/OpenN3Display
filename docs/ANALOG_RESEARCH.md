@@ -1,0 +1,128 @@
+# 5.8 GHz Native Analog FPV Research — DJI Goggles N3 (`e3t_zv300`, fw `01.00.0900`)
+
+This document consolidates all verified hardware, firmware, RF/SDR, and display-pipeline research across **OpenDJI** (`f528130`), **free-visor** (`451448c`), **OpenGoggles** (`42fcb01`), **OpenG3** (`d2660cd`), and **tinkerglass** (`0134fcd`) to serve as the technical foundation for adding **receive-only 5.8 GHz analog FPV reception** to DJI Goggles N3 (`e3t_zv300`, fw `01.00.0900`).
+
+---
+
+## 1. Executive Summary
+
+- **Native 5.8 GHz analog FPV on DJI Goggles N3 is feasible with zero modem flash writes and zero `/system` writes.**
+- The N3's internal **Sparrow2 ("C5")** radio die (`2ca3:1020`, USB 3.0 SuperSpeed `5000 Mbps`, bus `2-1`) is hardware-shared with Goggles 3 (`e3t_zv902`), using the same BootROM (`2ca3:0040`), Little Kernel fastboot (`18d1:d00d`), UART console (`/dev/ttyS1`, `921600 8N1`), 12-stage RAM load order, and `0x731d8000` SHARERAM I/Q DMA ring.
+- **OpenDJI** has already live-verified on **N3 `01.00.0900`**: volatile AP hook bring-up, Band 4 expansion (`5470.5–5969.5 MHz`), 2x2 MIMO `RXDFE2/3` I/Q capture over `usb0bulk10` (`25.6–27.4 MB/s`), 47-channel spectrum scanner, `<100 ms` digital O4 restore, and `30/30` route/antenna matrix.
+- **free-visor** has pushed the same Sparrow2 architecture on G3 (`01.00.1600`) from `6.4` to **`~22 locked fields/s` (`99.3%` lock, `0` stalls over 40 min)** via four key improvements: **L1C2 mute-lock**, **settle-gap stall fix**, **on-M7 fast FM discriminator (`m7pick-fa`)**, and **chase-ring overlapped capture (`m7pick-ov` + `fix33`)**.
+- **Critical discovery:** `free-visor`'s `hook_m7pick_ov.c` **already contains all N3 `01.00.0900` AP & L1C symbols** in its `#else` (non-`TARGET_G3_1400`) branch. The only major missing piece for N3 to match G3's ~22 fields/s performance is reverse-engineering the **5-word L1C2 mute-lock patch** (and optionally `GAIN_WORD_ADDR`) for N3's `l1c.img` (`547,616 B`).
+
+---
+
+## 2. Hardware & Firmware Comparison: N3 (`e3t_zv300`) vs. G3 (`e3t_zv902`)
+
+### 2.1 Shared Architecture (Identical on N3 and G3)
+
+| Subsystem | Verified Fact |
+|---|---|
+| Radio Die | Sparrow2 ("C5"), internal USB 3.0 `2ca3:1020` (`5000 Mbps`, bus `2-1`), 11 vendor-specific `ff/43/01` interfaces. Stock `dji_sdrs_agent` claims `{4,7,8,9}`; volatile AP hook binds **`iface 10` (`usb0bulk10`, `EP 0x0b` OUT / `0x8b` IN)** concurrently. |
+| Reset & Boot Chain | `gpio0` active-low pulse (11–20 ms) -> BootROM `2ca3:0040` -> `die_probe brload bootarea.img` (`enuflag 0x7c2a5260`, `'D'->'J'->'I'`) -> LK fastboot `18d1:d00d` + UART console `]` on `/dev/ttyS1` (`921600 8N1`). |
+| 12-Stage RAM Load | `modem-pub_key`, `scp`, `info`, `amt`, `pwr`, `cpnvram`, `rfnvram`, `ipc`, `dsp`, `l1c`, `cp`, `ap`; LK `tbb` bypass `mb 0x6110bcc9 0x57`; AP boot trigger `0x6110bcca..d1 = 0x06` + `fbflash modem-sparrow-dsp`. |
+| AP Memory Map | Hook code in AP ITCM `0x00051000` (MPU `R0` RX); `.bss` at `0x61180000` (256 KiB); MPU `R12` (`RBAR=0x7300001c`, `RASR=0x1308002b`) maps 4 MiB SHARERAM `0x73000000..0x733fffff` RW/XN. |
+| Hardware I/Q Ring | `IQ_DUMP_DST = 0x731d8000`, `IQ_DUMP_MAX = 0x001e8000` (~1.95 MiB; 16.00 ms @ `15.36 MSPS` = `0x001e0000` / 245,760 pairs), `shminfo = 0x731b6850`, dump block `0x50020000` (Ch1 `+0x20..+0x5c`, stop latch `+0x38`). |
+| Receive-Only Guard | AP hook blocks writes to `TXDFE` (`0x52080000..0x5209ffff` -> `0xe0000001`) and `CP/TX-release` (`0x50013150..0x5001315f`). |
+| Bandwidth Codes | `bw=4` (`15.36 MSPS`, 10 MHz — ideal for analog FM CVBS), `bw=5` (`30.72 MSPS`, 20 MHz). **Never use `bw=3` during idle scan** (watchdog reset). |
+| Sample Packing | 8 bytes/pair (`word0=[I:s16,Q:s16]` chain A, `word1=[I:s16,Q:s16]` chain B). Single-antenna (`0x04` or `0x08`) writes true un-duplicated 15.36 MSPS; 2-ant `0x0c` duplicates beats (50% ZOH). |
+
+### 2.2 Target-Specific Differences (N3 `01.00.0900` vs. G3 `01.00.1400`/`1600`)
+
+| Dimension | Goggles N3 (`e3t_zv300`, fw `01.00.0900`) | Goggles 3 (`e3t_zv902`, fw `01.00.1400`/`1600`) |
+|---|---|---|
+| Active RX Chains | `za530_lite` / `wa520`: **2 active chains** (`RXDFE2` `0x04`, `RXDFE3` `0x08` @ 1000 Hz; `RXDFE0/1` idle) | `wa521`: **4 active chains** (`RXDFE0..3` `0x01/0x02/0x04/0x08`; ANT1 has dead Q) |
+| Antennas | Integrated **LHCP** (use linear or LHCP VTX antenna; RHCP loses 20–30 dB) | Integrated LHCP |
+| Modem Firmware Sizes | `ap` 298,688 B, `l1c` **547,616 B**, `cp` 411,200 B, `dsp` 358,784 B | `ap` 317,344 B, `l1c` **644,736 B**, `cp` 509,312 B, `dsp` 255,648 B |
+| `do_system_init` Hook | `0x00000890` (`0x00028781` -> `0x00051001`) | `0x00000898` (`0x0000a625` -> `0x00051001`) |
+| AP Thumb-2 Symbols | `AP_LOG=0x587d`, `KAL_TASK_CREATE=0x23391`, `VTASK_DELAY=0x3a7d9`, `XTASK_GET_TICK=0x3f6e9`, `DEV_FIND/OPEN/READ/WRITE=0xe4cd/e529/e555/e5e1` | `AP_LOG=0x6409`, `KAL_TASK_CREATE=0x1e3d1`, `VTASK_DELAY=0x31809`, `XTASK_GET_TICK=0x350ed`, `DEV_FIND/OPEN/READ/WRITE=0xe311/e36d/e399/e425` |
+| L1C DTCM Symbols | `DUMP_BASE_PTR=0x71201ddc`, `RXDFE_DUMP_CTL=0x71202e64`, `SCAN_BW=0x7125331c`, `SCAN_SLOT0/1=0x71253324/28`, `RF_CUR_NF=0x71238dac` | `DUMP_BASE_PTR=0x71202780`, `RXDFE_DUMP_CTL=0x71203634`, `SCAN_SLOT0_A..1_B=0x71286ab0..c8`, `RF_CUR_NF=0x71248f7c` |
+| L1C Band 4 Patch (`5470.5–5969.5 MHz`) | `0x71047e30..48` & `0x7104b054..68` (**PROVEN live on N3**) | `0x71047078..90` & `0x710493f4..940c` |
+| **L1C2 Mute-Lock (`0x73018000` overlay)** | **NOT YET MAPPED FOR N3 `0900`** | `0x7302a710`, `a798`, `a79c`, `a860`, `a890` (5 words verified on G3 `1400`/`1600`) |
+| **Gain Table Record 0 (`GAIN_WORD_ADDR`)** | **NOT YET MAPPED FOR N3 `0900`** | `0x712161a4` (`s2_sdr_daemon_fix33.c:561`) |
+| SELinux & `.so` Loading | Enforcing (`dji_services` can only exec-map `vendor_file` on `/vendor`; no N3 `devmem` permissive address) | G3 flips permissive via `busybox devmem 0x17B6648/9`, loading `.so` from `/data/local/tmp/odji/` |
+| Boot Persistence | `/cache` has `force_format` in `fstab.e3t` (session-only via host USB trigger) | `/cache/upgrade_test/persist.sh` (self-rearming) |
+| `/proc` Visibility | `hidepid=2,gid=3009` (`su` cannot `pidof dji_glasses`; use `getprop init.svc.*`) | Standard `pidof` works after permissive flip |
+
+---
+
+## 3. High-FPS Analog Pipeline (`free-visor` Architecture)
+
+Measured progression on Sparrow2 (`bw=4`, `15.36 MSPS`, `AMASK=0x04`):
+- `6.4 locked fields/s` — OpenDJI baseline (stock idle-scan has a ~1/3 "dead third" where `gain_b3 == 0xec`, causing `51.8%` empty windows).
+- `17.8 locked fields/s` — L1C2 mute-lock + `fix32` + `settlegap`.
+- `18.5 locked fields/s` — On-M7 fast FM demodulator (`m7pick-fa`, `cmd 18`).
+- **`21.6–21.9 locked fields/s`** (`99.3%` locked, `0` stalls in 40 min, `0.84–0.9%` overrun drops) — **`fix33` + `m7pick-ov`** (chase-ring overlap + despiker).
+
+### Key Techniques to Port to N3
+
+1. **L1C2 Mute-Lock (~3x FPS gain, credit: AnalG3N)**
+   - Patches 5 words in the L1C2 overlay (`0x73018000` region) during LK bring-up to force continuous 5.8 GHz RX (`rx_state = 2`).
+   - Eliminates the 507 ms idle-scan dead third (`51.8% -> 0.0%` empty windows) with no thermal increase (`42 C`).
+   - Trade-off: disables digital O4 search until power-cycle or re-bringup.
+2. **Settle-Gap Stall Fix (`03-m7pick-settle-gap-stall-fix.patch`)**
+   - Prevents 2–4 min DMA pointer freezes (`+0x5c` stuck at `0`) by recording `g_freeze_tick = XTASK_GET_TICK()` on freeze and calling `VTASK_DELAY(2 - d)` if `tick - g_freeze_tick < 2` before clearing stop latch `+0x38`.
+3. **On-M7 Fast FM Discriminator (`m7pick-fa`, `CMD_FM_DEMOD = 16`, fast single-ant `cmd 18`)**
+   - Runs integer `atan` FM discriminator directly on Sparrow2's Cortex-M7 using fast LDM reads (`fmd_run_fast2`), shrinking USB3 payload ~12x (`1.97 MiB` raw int16 I/Q -> `162 KiB` int8 baseband).
+4. **Chase-Ring Overlapped Capture (`m7pick-ov` + `fix33`)**
+   - Re-arms DMA for field `N+1` into the same `0x731d8000` ring while M7 demodulates the tail of field `N` (4096-sample sub-chunks; arms when reader >= 25% through and remaining demod <= 13.125 ms).
+   - Flags trailer `bit30` on DMA overrun so `fix33` drops the torn window cleanly without falling back.
+5. **CVBS Decoder & Click Despiker (`fm_cvbs_demod_fix32.[ch]`)**
+   - Noise-relative colour killer with hysteresis, interlace field-2 relock, VBI blanking, broad-pulse V-sync detector, 2 worker threads on E3T A53/A55, and AnalG3N outlier-gated 3-tap median FM click despiker (`-48.2%` FM clicks).
+6. **Why Two-Antenna MRC Is Parked**
+   - Although ANT2 (`0x04`) and ANT3 (`0x08`) are phase-coherent (`|rho| 0.93–0.96`), M7 uncached AXI read bandwidth (~3.6M pairs/s) + 2x USB payload cuts live FPS by ~35–40%.
+
+---
+
+## 4. On-Goggles Display & IPC Protocol (`OpenDJI` / `OpenGoggles`)
+
+Unlike `OpenN3Display` (which kills `dji_glasses` and drives `OMX vc8000d -> extra_blending` for H.264), native analog SDR rendering uses **non-OMX canvas blitting inside `dji_glasses`**:
+
+- **Daemon output:** `s2_sdr_daemon` renders decoded CVBS (or spectrum/waterfall) via `fm_cvbs_blit_640x360` and atomically writes `/data/local/tmp/odji/sdr-canvas.bin.tmp -> /data/local/tmp/odji/sdr-canvas.bin`.
+- **`sdr-canvas.bin` format (`921,664` B):**
+  - 64-byte header: magic `"OSDR"`, width `640` (`0x0280`), height `360`.
+  - `640 x 360 x 4` (`921,600` B) 32-bit ARGB pixel buffer.
+- **Display injection:** `mod_display_hook.so` interposes `duss_hal_display_push_frame` via `RTLD_NEXT` and exports `odji_display_hook_repush` / `odji_display_hook_set_pre_push`. `mod_sdr_view.so` locates `dji_glasses`'s `1920x1080x4` (`8,294,400` B) `dmabuf` surfaces via `/proc/self/maps`, 2x-upscales `sdr-canvas.bin` (`1280x720` centered), and calls `odji_display_hook_repush()`.
+- **File IPC under `/data/local/tmp/odji/`:**
+  - `analog.cmd` (append-only commands: `set-mode analog band <B> ch <N> freq <MHz>`, `set-mode digital`, `search <common|all>`, `set-amask 0x04`, `set-overlap 1`, `set-demod radio`, `set-workers 2`, etc.).
+  - `analog.status` (atomic `.tmp` rename with link/signal/freq/rssi/stats), `scan-results.txt`, `analog-on`, `overlay-on`.
+- **N3 SELinux requirement:** Because N3 stays SELinux-enforcing, any `LD_PRELOAD` `.so` (`mod_display_hook.so`, `mod_sdr_view.so`, `mod_input_guard.so`) must live flat in `/vendor/` (`u:object_r:vendor_file:s0`), validated offline with `elf_validate.py` before pushing. Meanwhile, `s2_sdr_daemon`, `die_probe`, `s2_usb3_ctl`, and `s2_ap_hook.bin` are standalone binaries/data that run purely from `/data/local/tmp/odji/` with **zero `/vendor` writes**.
+
+---
+
+## 5. Concrete Porting Roadmap for DJI Goggles N3 (`e3t_zv300`, fw `01.00.0900`)
+
+1. **RE N3 `01.00.0900` L1C2 Mute-Lock (5 words — highest impact, ~3x FPS):**
+   - Dump N3 `0900` plaintext L1C2 (`0x73018000`) during the LK fastboot window (`sparrow2_lk_dump.py` / LK `dw`).
+   - Match the G3 Thumb-2 idle-scan mute sequence (`1a12ea4f`, `ea4f1012`, `98261a10`, `faf1fbb2`, `d10fb00e`) in N3's `l1c.img` (`547,616 B`).
+   - Add an `e3t_zv300` mute-lock profile to bring-up.
+2. **Build N3 `m7pick-ov` Hook (`hook_m7pick_ov.c`):**
+   - Compile `free-visor/sim/hook_m7pick_ov/hook_m7pick_ov.c` **without** `-DTARGET_G3_1400` (all N3 `0900` AP & L1C symbols are already in the `#else` branch).
+3. **Adapt `s2_sdr_daemon_fix33.c` for N3:**
+   - Restrict antenna candidate list `g_a4` to N3's 2 active chains `{0x04, 0x08, 0x0c}` (instead of G3's 4-chain list).
+   - Disable hardcoded G3 `GAIN_WORD_ADDR` (`0x712161a4`) via `g_gain_on = 0` until N3's equivalent L1C DTCM gain-table record 0 address is mapped.
+4. **Live N3 Bench Test & Display Verification:**
+   - Test with a real 5.8 GHz analog VTX (linear or LHCP antenna) using `odji_canvas_tx` -> PC viewer first, then verify `mod_sdr_view.so` live inside `dji_glasses` on N3 (or feed decoded CVBS into an alternate full-screen path).
+   - Check N3 thermal stability under continuous L1C2 mute-lock RX.
+
+---
+
+## 6. Hard Safety Rules for Future Analog Work
+
+- **Never write to `/system`** (`dm-verity` mode 2 `restart_on_corruption`) and **never touch modem flash or OTP fuses** (`burn_otp_*`). All Sparrow2 hook/L1C/L1C2 patches must remain **RAM-only** (cleared on power-cycle).
+- **Back up `cali` and `cali_raw1`** before any RF/modem experiments.
+- **Never read/write `0x710xxxxx` (L1C ITCM) from AP at runtime** — causes hardfault/watchdog reset; patch L1C ITCM and L1C2 only during the LK fastboot window.
+- **Keep `bw` in `{4, 5}`** (`15.36` / `30.72 MSPS`); never set `bw=3` during idle scan.
+- **Keep transmit guards enabled** (`TXDFE` `0x52080000..0x5209ffff` and `CP/TX-release` `0x50013150..0x5001315f` blocked) — strictly receive-only.
+
+---
+
+## 7. Primary Sources & Citations
+
+- **OpenDJI** (`LAP87/OpenDJI`, MIT, commit `f528130`): `sdr/s2_ap_hook.c`, `sdr/s2_sdr_daemon.c`, `sdr/s2_ap_bringup.py`, `sdr/fm_s8_ap.h`, `findings/sdr/sparrow2-firmware-map.md`, `findings/sdr/analog-matrix-n3.csv`, `mods/mods/sdr-view/sdr_view.c`.
+- **free-visor** (`mojavemesa-lgtm/fuck-visor`, GPL-3.0-or-later, commit `451448c`): `sim/hook_m7pick_ov/hook_m7pick_ov.c`, `sim/s2_sdr_daemon_fix33.c`, `sim/fm_cvbs_demod_fix32.c`, `sim/patches/03-m7pick-settle-gap-stall-fix.patch`, `sim/patches/04-ap-bringup-l1c2-mutelock.patch`, `notes/combine-1208.md`.
+- **OpenGoggles** (`morrob955/OpenGoggles`, commit `42fcb01`): `analog_bundle/bringup_on.sh`, `app/analog_feature.py`, `THIRD-PARTY.md`.
+- **OpenG3** (`LeZed97/OpenG3`, commit `d2660cd`): `docs/ANALOG.md` (PC-side USB analog grabber approach).
+- **tinkerglass** (`tinkerglass-org/tinkerglass`, commit `0134fcd`): confirmed no Sparrow2/analog code.

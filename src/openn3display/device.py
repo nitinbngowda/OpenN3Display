@@ -80,6 +80,24 @@ class DeviceController:
         except Exception:
             return False
 
+    def find_mapped_pids(self, remote_path: str) -> list[str]:
+        """Return ``pid:comm`` entries for any live device process that maps ``remote_path``.
+
+        Used before replacing or deleting a file on ``/vendor`` to avoid unlinking an
+        in-use shared library and causing ``mount -o remount,ro /vendor`` to fail with EBUSY.
+        """
+        cmd = (
+            f'for m in /proc/[0-9]*/maps; do '
+            f'if grep -Fq "{remote_path}" "$m" 2>/dev/null; then '
+            f'p="${{m#/proc/}}"; p="${{p%/maps}}"; '
+            f'c=$(cat "/proc/$p/comm" 2>/dev/null || echo "?"); '
+            f'echo "$p:$c"; fi; done'
+        )
+        res = self.shell(cmd, timeout=10.0)
+        if res.returncode != 0:
+            return []
+        return [line.strip() for line in res.stdout.splitlines() if line.strip()]
+
     def query_status(self) -> DeviceStatus:
         st = DeviceStatus()
         st.rndis_ok = self.ping_host()

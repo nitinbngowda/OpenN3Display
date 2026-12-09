@@ -211,3 +211,81 @@ def test_cli_stream_validates_config():
     rc = cli_main(["stream", "--port", "99999", "--dry-run-enc"])
     assert rc == 2
 
+
+def test_elf_validate_bundled_mod_ok():
+    from openn3display.elf_validate import EM_AARCH64, validate_library
+    from openn3display.paths import bundled_mod_so
+
+    rep = validate_library(bundled_mod_so(), require_entry=True)
+    assert rep.machine == EM_AARCH64
+    assert rep.entry_found is True
+    assert rep.size_bytes > 0
+
+
+def test_elf_validate_rejects_bad_inputs():
+    import struct
+    from openn3display.elf_validate import ElfValidationError, validate_bytes
+
+    with pytest.raises(ElfValidationError, match="not an ELF"):
+        validate_bytes(b"not an elf" + b"\x00" * 64)
+
+    # ELF64 LE x86_64 (machine=62) ET_DYN should be rejected
+    bad_arch = struct.pack(
+        "<16sHHIQQQIHHHHHH",
+        b"\x7fELF\x02\x01\x01" + b"\x00" * 9,
+        3,
+        62,
+        1,
+        0,
+        0,
+        0,
+        0,
+        64,
+        56,
+        0,
+        64,
+        0,
+        0,
+    )
+    with pytest.raises(ElfValidationError, match="AArch64"):
+        validate_bytes(bad_arch)
+
+
+def test_mod_manager_preflight_blocks_bad_elf_and_active_mapping(monkeypatch, tmp_path: Path):
+    bad_so = tmp_path / "bad.so"
+    bad_so.write_bytes(b"not an elf" * 16)
+
+    mgr = ModManager(StreamConfig(backup_dir=str(tmp_path), opendji_root=str(tmp_path)))
+    monkeypatch.setattr("openn3display.mod_manager.bundled_mod_so", lambda: bad_so)
+    monkeypatch.setattr(
+        mgr.dev,
+        "query_status",
+        lambda: DeviceStatus(
+            adb_ok=True,
+            glasses_service_prop="1",
+            init_svc_state="running",
+            mailbox_0x1c00=True,
+            vendor_is_ro=True,
+            battery_percent=80,
+        ),
+    )
+    monkeypatch.setattr(mgr.dev, "find_mapped_pids", lambda _p: ["5236:dji_glasses"])
+
+    pf = mgr.preflight()
+    assert pf.ok is False
+    assert any("ELF validation failed" in b for b in pf.blockers)
+    assert any("currently mapped by 5236:dji_glasses" in b for b in pf.blockers)
+
+
+def test_mod_manager_remove_refuses_when_mapped(monkeypatch):
+    mgr = ModManager(StreamConfig())
+    shell_calls: list[str] = []
+    monkeypatch.setattr(mgr.dev, "find_mapped_pids", lambda _p: ["5236:odji_pcd"])
+    monkeypatch.setattr(mgr.dev, "shell", lambda cmd, timeout=20.0: (shell_calls.append(cmd), _cp(0))[1])
+
+    ok, msg = mgr.remove_experimental_mod()
+    assert ok is False
+    assert "EBUSY" in msg
+    assert shell_calls == []
+
+

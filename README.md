@@ -80,7 +80,8 @@ python -m openn3display
 
 - [Setup & Installation Guide](docs/SETUP.md) — Step-by-step prerequisites, RNDIS setup, FFmpeg, and running the app.
 - [Research & Benchmark Notes](docs/RESEARCH.md) — Complete empirical findings, A–I test results, OMX `vc8000d`/`extra_blending`/`liveview` behavior, SELinux `dji_services` vs `su` constraints, startup sequencing fix, and Optimus DXGI GPU topology.
-- [Safety & Recovery](docs/SAFETY.md) — Strict safety rules, `/vendor` atomic write protocol, backup verification, and exact removal/recovery commands.
+- [5.8 GHz Native Analog FPV Research](docs/ANALOG_RESEARCH.md) — Deep technical dossier on DJI Goggles N3 (`e3t_zv300`, fw `01.00.0900`) Sparrow2 SDR hardware, verified N3 vs. G3 symbols/addresses, `free-visor` 22 fields/s pipeline, `sdr-canvas.bin` display IPC, and exact porting roadmap.
+- [Safety & Recovery](docs/SAFETY.md) — Strict safety rules, `/vendor` atomic write protocol, ELF64/AArch64 validation, active-mapping `EBUSY` guard, backup verification, and exact removal/recovery commands.
 - [References & Citations](docs/REFERENCES.md) — Full attribution and license matrix (`OpenDJI`, `E420Z` MIT docs, `tinkerglass`, `OpenG3`, `toolya`, `fuck-visor`, Khronos OpenMAX IL).
 
 ---
