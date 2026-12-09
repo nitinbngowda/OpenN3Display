@@ -145,7 +145,7 @@ typedef struct {
     int8_t plane;
     void *vdec;
 
-    int width, height, stride, nframes;
+    int width, height, stride, nframes, max_queued;
     void *strm_mem[N_STRM_BUFS];
     void *strm_va[N_STRM_BUFS];
     void *strm_desc[N_STRM_BUFS];
@@ -179,6 +179,7 @@ typedef struct {
     unsigned long st_pushed;
     unsigned long st_popped;
     unsigned long st_reclaimed;
+    unsigned long st_skipped;
     unsigned long st_errors;
 } rx_ctx_t;
 
@@ -261,11 +262,12 @@ static void *return_worker(void *arg)
 
 /* -------------------------------------------------------------- Callbacks */
 
-static void on_disp_pop(void *inst, int8_t plane, void *fb, void *user)
+static int on_disp_pop(void *inst, int8_t plane, void *fb, void *user)
 {
     (void)inst;
     (void)plane;
     rx_ctx_t *c = (rx_ctx_t *)user;
+    if (!fb || !c) return 0;
     int to_ret[MAX_HELD_SLOTS];
     int n_ret = 0;
 
@@ -297,9 +299,10 @@ static void on_disp_pop(void *inst, int8_t plane, void *fb, void *user)
     for (int i = 0; i < n_ret; i++) {
         enqueue_return(c, to_ret[i]);
     }
+    return 0;
 }
 
-static void cb_strm_empty(void *desc, void *user)
+static int cb_strm_empty(void *user, void *desc)
 {
     rx_ctx_t *c = (rx_ctx_t *)user;
     pthread_mutex_lock(&c->strm_mtx);
@@ -311,47 +314,58 @@ static void cb_strm_empty(void *desc, void *user)
         }
     }
     pthread_mutex_unlock(&c->strm_mtx);
+    return 0;
 }
 
-static void cb_frame_start(void *desc, void *user)
+static int cb_frame_start(void *user, void *desc)
 {
-    (void)desc;
     (void)user;
+    (void)desc;
+    return 0;
 }
 
-static void cb_frame_full(void *desc, void *user)
+static int cb_frame_full(void *user, void *desc)
 {
     rx_ctx_t *c = (rx_ctx_t *)user;
     int idx = find_frm_idx(c, desc);
-    if (idx < 0) return;
+    if (idx < 0) return 0;
 
     uint32_t va = GET_U32(desc, 0x50);
     uint32_t vb = GET_U32(desc, 0x6c);
     if (!va || !vb) {
         enqueue_return(c, idx);
-        return;
+        return 0;
     }
 
     __atomic_add_fetch(&c->st_decoded, 1, __ATOMIC_RELAXED);
 
-    /* Track in held[] before push so on_disp_pop always finds it */
+    /* Track in held[] before push so on_disp_pop always finds it.
+     * Cap in-flight display FIFO depth to prevent startup bursts from
+     * building a permanent multi-frame latency backlog. */
     int slot = -1;
+    int in_flight = 0;
     pthread_mutex_lock(&c->held_mtx);
     for (int i = 0; i < MAX_HELD_SLOTS; i++) {
-        if (!c->held[i].in_use) {
-            slot = i;
-            c->held[i].in_use = 1;
-            c->held[i].frm_idx = idx;
-            c->held[i].seq = ++c->next_seq;
-            c->held[i].fb = desc;
-            break;
-        }
+        if (c->held[i].in_use) in_flight++;
+        else if (slot < 0) slot = i;
+    }
+    if (c->max_queued > 0 && in_flight >= c->max_queued) {
+        pthread_mutex_unlock(&c->held_mtx);
+        __atomic_add_fetch(&c->st_skipped, 1, __ATOMIC_RELAXED);
+        enqueue_return(c, idx);
+        return 0;
+    }
+    if (slot >= 0) {
+        c->held[slot].in_use = 1;
+        c->held[slot].frm_idx = idx;
+        c->held[slot].seq = ++c->next_seq;
+        c->held[slot].fb = desc;
     }
     pthread_mutex_unlock(&c->held_mtx);
 
     if (slot < 0) {
         enqueue_return(c, idx);
-        return;
+        return 0;
     }
 
     int rc = c->sym.disp_push(c->disp_inst, c->plane, desc);
@@ -361,16 +375,18 @@ static void cb_frame_full(void *desc, void *user)
         pthread_mutex_unlock(&c->held_mtx);
         enqueue_return(c, idx);
         __atomic_add_fetch(&c->st_errors, 1, __ATOMIC_RELAXED);
-        return;
+        return 0;
     }
     __atomic_add_fetch(&c->st_pushed, 1, __ATOMIC_RELAXED);
+    return 0;
 }
 
-static void cb_vdec_error(void *desc, void *user)
+static int cb_vdec_error(void *user, void *desc)
 {
     (void)desc;
     rx_ctx_t *c = (rx_ctx_t *)user;
     __atomic_add_fetch(&c->st_errors, 1, __ATOMIC_RELAXED);
+    return 0;
 }
 
 /* ----------------------------------------------------------- HAL bring-up */
@@ -632,7 +648,7 @@ static int serve_tcp(rx_ctx_t *c, int port)
         int sidx = acquire_strm_buf(c);
         if (sidx < 0) break;
         if (read_exact(cfd, (uint8_t *)c->strm_va[sidx], len) != 0) {
-            cb_strm_empty(c->strm_desc[sidx], c);
+            cb_strm_empty(c, c->strm_desc[sidx]);
             break;
         }
         PUT_U32(c->strm_desc[sidx], 0x40, len);
@@ -640,17 +656,18 @@ static int serve_tcp(rx_ctx_t *c, int port)
         void *req[2] = { NULL, c->strm_desc[sidx] };
         int rc = c->sym.vdec_decstrm(c->vdec, req);
         if (rc != 0) {
-            cb_strm_empty(c->strm_desc[sidx], c);
+            cb_strm_empty(c, c->strm_desc[sidx]);
             __atomic_add_fetch(&c->st_errors, 1, __ATOMIC_RELAXED);
         } else {
             c->st_submitted++;
             if (c->st_submitted == 1 || (c->st_submitted % 240) == 0) {
-                fprintf(stderr, "stats: sub=%lu dec=%lu push=%lu pop=%lu reclaim=%lu err=%lu\n",
+                fprintf(stderr, "stats: sub=%lu dec=%lu push=%lu pop=%lu reclaim=%lu skip=%lu err=%lu\n",
                         c->st_submitted,
                         __atomic_load_n(&c->st_decoded, __ATOMIC_RELAXED),
                         __atomic_load_n(&c->st_pushed, __ATOMIC_RELAXED),
                         __atomic_load_n(&c->st_popped, __ATOMIC_RELAXED),
                         __atomic_load_n(&c->st_reclaimed, __ATOMIC_RELAXED),
+                        __atomic_load_n(&c->st_skipped, __ATOMIC_RELAXED),
                         __atomic_load_n(&c->st_errors, __ATOMIC_RELAXED));
                 fflush(stderr);
             }
@@ -658,12 +675,13 @@ static int serve_tcp(rx_ctx_t *c, int port)
     }
 
     close(cfd);
-    fprintf(stderr, "client closed: sub=%lu dec=%lu push=%lu pop=%lu reclaim=%lu err=%lu\n",
+    fprintf(stderr, "client closed: sub=%lu dec=%lu push=%lu pop=%lu reclaim=%lu skip=%lu err=%lu\n",
             c->st_submitted,
             __atomic_load_n(&c->st_decoded, __ATOMIC_RELAXED),
             __atomic_load_n(&c->st_pushed, __ATOMIC_RELAXED),
             __atomic_load_n(&c->st_popped, __ATOMIC_RELAXED),
             __atomic_load_n(&c->st_reclaimed, __ATOMIC_RELAXED),
+            __atomic_load_n(&c->st_skipped, __ATOMIC_RELAXED),
             __atomic_load_n(&c->st_errors, __ATOMIC_RELAXED));
     fflush(stderr);
     return 0;
@@ -675,6 +693,7 @@ int main(int argc, char **argv)
     int width = 1920;
     int height = 1080;
     int nframes = 8;
+    int max_queued = 2;
     int smoke_test = 0;
 
     for (int i = 1; i < argc; i++) {
@@ -682,6 +701,7 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--width") == 0 && i + 1 < argc) width = atoi(argv[++i]);
         else if (strcmp(argv[i], "--height") == 0 && i + 1 < argc) height = atoi(argv[++i]);
         else if (strcmp(argv[i], "--nframes") == 0 && i + 1 < argc) nframes = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--max-queued") == 0 && i + 1 < argc) max_queued = atoi(argv[++i]);
         else if (strcmp(argv[i], "--smoke-test") == 0) smoke_test = 1;
     }
     if (nframes < 4) nframes = 4;
@@ -696,6 +716,7 @@ int main(int argc, char **argv)
     c->width = width;
     c->height = height;
     c->nframes = nframes;
+    c->max_queued = max_queued;
     pthread_mutex_init(&c->strm_mtx, NULL);
     pthread_cond_init(&c->strm_cv, NULL);
     pthread_mutex_init(&c->ret_mtx, NULL);
