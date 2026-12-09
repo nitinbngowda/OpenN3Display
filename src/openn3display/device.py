@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Callable
 
@@ -112,7 +113,7 @@ class DeviceController:
                 st.port_5572_listening = line.endswith("1")
             elif line.startswith("VMOUNT="):
                 st.vendor_mount = line.split("=", 1)[1].strip()
-                st.vendor_is_ro = "(ro," in st.vendor_mount or "(ro)" in st.vendor_mount
+                st.vendor_is_ro = bool(re.search(r"(?:^|[\s(,])ro(?:[,)\s]|$)", st.vendor_mount))
             elif line.startswith("MD5_EXP="):
                 st.exp_mod_md5 = line.split("=", 1)[1].strip()
             elif line.startswith("MD5_STOCK="):
@@ -151,18 +152,34 @@ class DeviceController:
         return rc, err
 
     def sync_launcher_script(self) -> tuple[bool, str]:
-        """Push bundled `run_pcd_exp.sh` to `/data/local/tmp/odji/` and verify SHA-256."""
+        """Push LF-normalized `run_pcd_exp.sh` to `/data/local/tmp/odji/` and verify SHA-256."""
         src = bundled_launcher_sh()
         if not src.is_file():
             return False, f"Bundled launcher missing: {src}"
         data = src.read_bytes().replace(b"\r\n", b"\n")
         want = hashlib.sha256(data).hexdigest()
 
+        r_dir = self.shell(f"mkdir -p {DEVICE_SCRATCH}")
+        if r_dir.returncode != 0:
+            return False, f"Failed creating {DEVICE_SCRATCH}: {r_dir.stderr or r_dir.stdout}"
+
         r_cur = self.shell(f"sha256sum {DEVICE_LAUNCHER} 2>/dev/null | cut -d' ' -f1")
         if r_cur.returncode == 0 and r_cur.stdout.strip() == want:
             return True, f"Launcher up to date ({want[:12]})"
 
-        r_push = self.adb("push", str(src), DEVICE_LAUNCHER, timeout=15.0)
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(delete=False, suffix=".sh") as tf:
+                tf.write(data)
+                tmp_path = Path(tf.name)
+            r_push = self.adb("push", str(tmp_path), DEVICE_LAUNCHER, timeout=15.0)
+        finally:
+            if tmp_path and tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+
         if r_push.returncode != 0:
             return False, f"adb push failed: {r_push.stderr or r_push.stdout}"
         r_ch = self.shell(f"chmod 755 {DEVICE_LAUNCHER} && sha256sum {DEVICE_LAUNCHER}")
@@ -195,7 +212,8 @@ class DeviceController:
         time.sleep(1.0)
         r_rm = self.shell(f"rm -f {DEVICE_LOCK} {DEVICE_ARM}")
         if r_rm.returncode != 0:
-            return False, f"Failed clearing lock/arm: {r_rm.stderr or r_rm.stdout}"
+            self.shell("setprop dji.glasses_service 1")
+            return False, f"Failed clearing lock/arm (stock UI restored): {r_rm.stderr or r_rm.stdout}"
         return True, "Stock UI stopped cleanly"
 
     def start_receiver(self) -> tuple[bool, str]:

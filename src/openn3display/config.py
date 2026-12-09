@@ -5,10 +5,14 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 import json
 from pathlib import Path
+import re
 from typing import Literal
 
 EncoderMode = Literal["d3d11-nvenc", "nvenc-cpu", "qsv-zc", "testsrc2"]
 TimestampMode = Literal["real", "zero", "synthetic"]
+VALID_ENCODER_MODES = ("d3d11-nvenc", "nvenc-cpu", "qsv-zc", "testsrc2")
+_HOST_RE = re.compile(r"^[A-Za-z0-9._:-]{1,253}$")
+_RATE_RE = re.compile(r"^[1-9]\d*[kKmM]?$")
 
 
 @dataclass
@@ -74,16 +78,28 @@ class StreamConfig:
     omx: OmxConfig = field(default_factory=OmxConfig)
 
     def validate(self) -> None:
+        if not _HOST_RE.match(self.host):
+            raise ValueError(f"Invalid host: {self.host!r}")
         if not (1 <= self.port <= 65535):
             raise ValueError(f"Invalid port: {self.port}")
+        if self.encoder_mode not in VALID_ENCODER_MODES:
+            raise ValueError(f"Unsupported encoder_mode: {self.encoder_mode!r}")
         if not (15 <= self.fps <= 240):
             raise ValueError(f"Invalid fps: {self.fps}")
-        if self.width <= 0 or self.height <= 0 or (self.width % 2) or (self.height % 2):
-            raise ValueError("Width and height must be positive even integers")
-        if self.gop < 1:
-            raise ValueError("GOP must be >= 1")
+        if not (320 <= self.width <= 3840) or (self.width % 2):
+            raise ValueError("Width must be an even integer between 320 and 3840")
+        if not (240 <= self.height <= 2160) or (self.height % 2):
+            raise ValueError("Height must be an even integer between 240 and 2160")
+        if not _RATE_RE.match(self.bitrate):
+            raise ValueError(f"Invalid bitrate format: {self.bitrate!r} (expected e.g. '12M' or '6000K')")
+        if not _RATE_RE.match(self.bufsize):
+            raise ValueError(f"Invalid bufsize format: {self.bufsize!r} (expected e.g. '400K')")
+        if self.gop < 1 or self.gop > 600:
+            raise ValueError("GOP must be between 1 and 600")
         if self.duration_sec < 0:
             raise ValueError("duration_sec must be >= 0")
+        if not (5 <= self.listen_timeout_sec <= 300):
+            raise ValueError("listen_timeout_sec must be between 5 and 300")
         self.omx.validate()
 
     def to_dict(self) -> dict:
@@ -185,6 +201,8 @@ def load_settings(path: Path | None = None) -> StreamConfig:
         return StreamConfig()
     try:
         data = json.loads(target.read_text(encoding="utf-8"))
-        return StreamConfig.from_dict(data)
+        cfg = StreamConfig.from_dict(data)
+        cfg.validate()
+        return cfg
     except Exception:
         return StreamConfig()

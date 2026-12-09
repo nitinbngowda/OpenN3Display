@@ -116,7 +116,8 @@ static OMX_ERRORTYPE cb_empty(OMX_HANDLETYPE h, OMX_PTR app,
     } else {
         __atomic_add_fetch(&o->sink_empty, 1, __ATOMIC_RELAXED);
         for (int i = 0; i < o->n_sub; i++)
-            if (b == o->sub[i]) o->sub_busy[i] = 0;
+            if (b == o->sub[i])
+                __atomic_store_n(&o->sub_busy[i], 0, __ATOMIC_RELEASE);
     }
     return OMX_ErrorNone;
 }
@@ -270,7 +271,7 @@ static void feed_sub(pc_omx_t *o)
     if (o->n_sub <= 0) return;
     for (int k = 0; k < o->n_sub; k++) {
         int i = (o->sub_i + k) % o->n_sub;
-        if (o->sub_busy[i]) continue;
+        if (__atomic_load_n(&o->sub_busy[i], __ATOMIC_ACQUIRE)) continue;
         OMX_BUFFERHEADERTYPE *b = o->sub[i];
         long ysz = (long)o->sub_w * o->sub_h;
         memset(b->pBuffer, 16, (size_t)ysz);
@@ -279,7 +280,7 @@ static void feed_sub(pc_omx_t *o)
         b->nOffset = 0;
         b->nFlags = OMX_BUFFERFLAG_ENDOFFRAME;
         b->nTimeStamp = o->ts;
-        o->sub_busy[i] = 1;
+        __atomic_store_n(&o->sub_busy[i], 1, __ATOMIC_RELEASE);
         o->sub_i = (i + 1) % o->n_sub;
         o->api->EmptyThisBuffer(o->sink, b);
         return;

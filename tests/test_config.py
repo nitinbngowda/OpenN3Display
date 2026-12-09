@@ -74,11 +74,34 @@ def test_verify_vendor_backups(tmp_path: Path):
     assert "mismatch" in msg2.lower()
 
 
+def test_stream_config_validation_edge_cases():
+    with pytest.raises(ValueError):
+        StreamConfig(host="bad host; rm -rf").validate()
+    with pytest.raises(ValueError):
+        StreamConfig(bitrate="fast").validate()
+    with pytest.raises(ValueError):
+        StreamConfig(bufsize="0K").validate()
+    with pytest.raises(ValueError):
+        StreamConfig(listen_timeout_sec=-5).validate()
+    with pytest.raises(ValueError):
+        StreamConfig(width=99999).validate()
+    with pytest.raises(ValueError):
+        StreamConfig(encoder_mode="unknown").validate()  # type: ignore[arg-type]
+
+
+def test_load_settings_falls_back_on_invalid_values(tmp_path: Path):
+    p = tmp_path / "bad_settings.json"
+    p.write_text(json.dumps({"port": 999999, "fps": -10}), encoding="utf-8")
+    loaded = load_settings(p)
+    assert loaded.port == 5572
+    assert loaded.fps == 60
+
+
 def test_bundled_device_assets_present_and_lf():
     so = bundled_mod_so()
     sh = bundled_launcher_sh()
     assert so.is_file()
-    assert so.stat().st_size == 28872
-    assert hashlib.md5(so.read_bytes()).hexdigest() == "406c6b7cb85fb45e81a9e6ae6270ca2b"
+    assert so.stat().st_size == 29128
+    assert hashlib.md5(so.read_bytes()).hexdigest() == "c7448c1209b57620fee0ebb5ca4644c9"
     assert sh.is_file()
     assert b"\r\n" not in sh.read_bytes()

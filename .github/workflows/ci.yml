@@ -8,6 +8,16 @@ on:
   workflow_dispatch:
 
 jobs:
+  c-unit-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run C AU parser & fake-OMX host tests
+        run: |
+          bash device/pc-display/test_host.sh
+          bash device/pc-display/test_pc_omx.sh
+
   test-and-build:
     runs-on: windows-latest
     steps:
@@ -24,7 +34,7 @@ jobs:
           pip install -r requirements.txt
           pip install -e .
 
-      - name: Run unit tests
+      - name: Run Python unit tests
         run: pytest -v
 
       - name: Build OpenN3Display.exe

@@ -173,12 +173,15 @@ class ModManager:
         self._log(f"Pushing {local_so.name} ({pf.local_mod_bytes} B) -> {REMOTE_EXP_SO} via vendor_push.py...")
         try:
             vp.push(str(local_so), REMOTE_EXP_SO)
-        except SystemExit as exc:
-            self.dev.shell("mount -o remount,ro /vendor")
+        except BaseException as exc:
             return False, f"vendor_push aborted: {exc}"
         finally:
             usb.core.find = orig_find
             vp.rce_cmd = orig_rce
+            try:
+                self.dev.shell("mount -o remount,ro /vendor")
+            except Exception:
+                pass
 
         # Post-push verification
         after = self.dev.query_status()

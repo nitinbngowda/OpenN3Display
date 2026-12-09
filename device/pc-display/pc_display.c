@@ -20,7 +20,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 
-#include "../../api.h"
+#include "../api.h"
 
 #ifdef ODJI_PC_DISPLAY_OMX
 #include "pc_omx.h"
@@ -175,9 +175,9 @@ static void *worker(void *arg)
         close(s);
         return NULL;
     }
-    g_listen = s;
+    __atomic_store_n(&g_listen, s, __ATOMIC_RELEASE);
     logline("listening on %d", PC_PORT);
-    while (g_run) {
+    while (__atomic_load_n(&g_run, __ATOMIC_ACQUIRE)) {
         int c = accept(s, NULL, NULL);
         if (c < 0) break;
         logline("client connected");
@@ -189,13 +189,25 @@ static void *worker(void *arg)
         }
         uint8_t *buf = NULL;
         size_t cap = 0, off = 0;
-        for (;;) {
+        const size_t max_rx = (size_t)(2 * PC_MAX_AU + 4);
+        while (__atomic_load_n(&g_run, __ATOMIC_ACQUIRE)) {
             uint8_t tmp[65536];
             ssize_t r = read(c, tmp, sizeof tmp);
             if (r <= 0) break;
-            if (off + (size_t)r > cap) {
-                size_t nc = (cap ? cap * 2 : 65536);
-                while (nc < off + (size_t)r) nc *= 2;
+            if ((size_t)r > max_rx || off > max_rx - (size_t)r) {
+                logline("receive buffer limit exceeded");
+                break;
+            }
+            size_t need = off + (size_t)r;
+            if (need > cap) {
+                size_t nc = (cap ? cap : 65536);
+                while (nc < need) {
+                    if (nc > max_rx / 2) {
+                        nc = max_rx;
+                        break;
+                    }
+                    nc *= 2;
+                }
                 uint8_t *nb = realloc(buf, nc);
                 if (!nb) { free(buf); buf = NULL; break; }
                 buf = nb;
@@ -231,8 +243,8 @@ static void *worker(void *arg)
         }
 #endif
     }
-    close(s);
-    g_listen = -1;
+    int ls = __atomic_exchange_n(&g_listen, -1, __ATOMIC_ACQ_REL);
+    if (ls >= 0) close(ls);
     return NULL;
 }
 
@@ -265,10 +277,10 @@ static int mod_init(void)
         return 1;
     }
 
-    g_run = 1;
+    __atomic_store_n(&g_run, 1, __ATOMIC_RELEASE);
     if (pthread_create(&g_thread, NULL, worker, NULL) != 0) {
         logline("pthread_create failed");
-        g_run = 0;
+        __atomic_store_n(&g_run, 0, __ATOMIC_RELEASE);
         return 1;
     }
     return 0;
@@ -276,20 +288,24 @@ static int mod_init(void)
 
 static void mod_exit(void)
 {
-    if (g_lock_fd >= 0) {
-        close(g_lock_fd);
-        unlink("/data/local/tmp/odji/pc-display.lock");
-        g_lock_fd = -1;
+    __atomic_store_n(&g_run, 0, __ATOMIC_RELEASE);
+    int ls = __atomic_exchange_n(&g_listen, -1, __ATOMIC_ACQ_REL);
+    if (ls >= 0) {
+        shutdown(ls, SHUT_RDWR);
+        close(ls);
     }
+    pthread_join(g_thread, NULL);
 #ifdef ODJI_PC_DISPLAY_OMX
     if (g_omx) {
         pc_omx_close(g_omx);
         g_omx = NULL;
     }
 #endif
-    g_run = 0;
-    if (g_listen >= 0) close(g_listen);
-    pthread_join(g_thread, NULL);
+    if (g_lock_fd >= 0) {
+        close(g_lock_fd);
+        unlink("/data/local/tmp/odji/pc-display.lock");
+        g_lock_fd = -1;
+    }
 }
 
 /* Direct-preload autostart (E420Z-loader/direct LD_PRELOAD path), opt-in. */

@@ -22,6 +22,10 @@ try {
         --add-data "device\scripts\run_pcd_exp.sh;device\scripts" `
         --collect-all "customtkinter" `
         --collect-all "libusb_package" `
+        --collect-all "usb" `
+        --hidden-import "usb.core" `
+        --hidden-import "usb.util" `
+        --hidden-import "usb.backend.libusb1" `
         "src\openn3display\__main__.py"
 
     if ($LASTEXITCODE -ne 0) {

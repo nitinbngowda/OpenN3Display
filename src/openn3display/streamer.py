@@ -253,28 +253,8 @@ class StreamWorker:
         )
 
         sock: socket.socket | None = None
-        if not self.dry_run_enc:
-            sock = socket.create_connection((self.cfg.host, self.cfg.port), timeout=6)
-            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            self._sock = sock
-
-        creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            bufsize=0,
-            creationflags=creationflags,
-        )
-        self._proc = proc
-        assert proc.stdout is not None
-        fd = proc.stdout.fileno()
-
-        csv_f = open(self.cfg.csv_log_path, "w", newline="", encoding="utf-8") if self.cfg.csv_log_path else None
-        writer = csv.writer(csv_f) if csv_f else None
-        if writer:
-            writer.writerow(["frame_idx", "t_enc_out_ms", "send_dur_ms", "au_bytes", "nal_type", "is_idr"])
-
+        proc: subprocess.Popen | None = None
+        csv_f = None
         stats = StreamStats()
         buf = bytearray()
         t0_ns = time.perf_counter_ns()
@@ -283,6 +263,30 @@ class StreamWorker:
         win_bytes = 0
 
         try:
+            if self.cfg.csv_log_path:
+                csv_f = open(self.cfg.csv_log_path, "w", newline="", encoding="utf-8")
+                writer = csv.writer(csv_f)
+                writer.writerow(["frame_idx", "t_enc_out_ms", "send_dur_ms", "au_bytes", "nal_type", "is_idr"])
+            else:
+                writer = None
+
+            if not self.dry_run_enc:
+                sock = socket.create_connection((self.cfg.host, self.cfg.port), timeout=6)
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                self._sock = sock
+
+            creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                bufsize=0,
+                creationflags=creationflags,
+            )
+            self._proc = proc
+            assert proc.stdout is not None
+            fd = proc.stdout.fileno()
+
             while not self._stop.is_set():
                 if self.cfg.duration_sec > 0 and (time.perf_counter_ns() - t0_ns) >= self.cfg.duration_sec * 1e9:
                     break
@@ -324,15 +328,20 @@ class StreamWorker:
                         if self.on_stats:
                             self.on_stats(StreamStats(**stats.__dict__))
         finally:
-            if csv_f:
-                csv_f.close()
-            if proc.poll() is None:
-                proc.terminate()
-            try:
-                _, err = proc.communicate(timeout=3)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                _, err = proc.communicate()
+            if csv_f is not None:
+                try:
+                    csv_f.close()
+                except OSError:
+                    pass
+            err = b""
+            if proc is not None:
+                if proc.poll() is None:
+                    proc.terminate()
+                try:
+                    _, err = proc.communicate(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    _, err = proc.communicate()
             if sock is not None:
                 try:
                     sock.close()

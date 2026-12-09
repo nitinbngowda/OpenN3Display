@@ -32,8 +32,11 @@ class OpenN3DisplayApp(ctk.CTk):
         self._stats_queue: queue.Queue[StreamStats] = queue.Queue()
         self._stream_worker: StreamWorker | None = None
         self._stream_thread: threading.Thread | None = None
+        self._op_lock = threading.Lock()
         self._streaming = False
         self._started_device = False
+        self._closing = False
+        self._device_action_buttons: list[ctk.CTkButton] = []
 
         self._build_ui()
         self._apply_cfg_to_ui(self.cfg)
@@ -213,14 +216,15 @@ class OpenN3DisplayApp(ctk.CTk):
         btn_save = ctk.CTkButton(right, text="Save Settings", width=130, command=self._on_save_settings)
         btn_save.grid(row=9, column=0, sticky="w", padx=14, pady=(18, 12))
 
-        btn_restore_quick = ctk.CTkButton(
+        self.btn_restore_quick = ctk.CTkButton(
             right,
             text="Force Restore Stock UI",
             fg_color="#495264",
             hover_color="#394150",
             command=self._on_force_restore,
         )
-        btn_restore_quick.grid(row=9, column=1, sticky="e", padx=14, pady=(18, 12))
+        self.btn_restore_quick.grid(row=9, column=1, sticky="e", padx=14, pady=(18, 12))
+        self._device_action_buttons.extend([self.btn_start, self.btn_restore_quick])
 
     def _build_device_tab(self) -> None:
         top = ctk.CTkFrame(self.tab_device)
@@ -241,13 +245,15 @@ class OpenN3DisplayApp(ctk.CTk):
             fg_color="#3a506b",
             command=self._on_pull_device_logs,
         ).pack(side="left", padx=6, pady=10)
-        ctk.CTkButton(
+        self.btn_restore_dev = ctk.CTkButton(
             top,
             text="Force Restore Stock UI",
             fg_color="#b33939",
             hover_color="#8f2929",
             command=self._on_force_restore,
-        ).pack(side="right", padx=10, pady=10)
+        )
+        self.btn_restore_dev.pack(side="right", padx=10, pady=10)
+        self._device_action_buttons.append(self.btn_restore_dev)
 
         self.txt_status = ctk.CTkTextbox(self.tab_device, height=190, font=ctk.CTkFont(family="Consolas", size=12))
         self.txt_status.pack(fill="x", padx=8, pady=(0, 8))
@@ -290,29 +296,33 @@ class OpenN3DisplayApp(ctk.CTk):
         ctk.CTkButton(btns, text="Run Pre-Flight Check", width=170, command=self._on_preflight).pack(
             side="left", padx=10, pady=10
         )
-        ctk.CTkButton(
+        self.btn_install_mod = ctk.CTkButton(
             btns,
             text="Install / Update Experimental Mod",
             fg_color="#1f7a4c",
             hover_color="#17613b",
             width=230,
             command=self._on_install_mod,
-        ).pack(side="left", padx=6, pady=10)
-        ctk.CTkButton(
+        )
+        self.btn_install_mod.pack(side="left", padx=6, pady=10)
+        self.btn_sync_launcher = ctk.CTkButton(
             btns,
             text="Sync run_pcd_exp.sh Only",
             fg_color="#3a506b",
             width=180,
             command=self._on_sync_launcher,
-        ).pack(side="left", padx=6, pady=10)
-        ctk.CTkButton(
+        )
+        self.btn_sync_launcher.pack(side="left", padx=6, pady=10)
+        self.btn_remove_mod = ctk.CTkButton(
             btns,
             text="Remove Experimental Mod",
             fg_color="#b33939",
             hover_color="#8f2929",
             width=190,
             command=self._on_remove_mod,
-        ).pack(side="right", padx=10, pady=10)
+        )
+        self.btn_remove_mod.pack(side="right", padx=10, pady=10)
+        self._device_action_buttons.extend([self.btn_install_mod, self.btn_sync_launcher, self.btn_remove_mod])
 
         self.txt_mod = ctk.CTkTextbox(self.tab_mod, font=ctk.CTkFont(family="Consolas", size=12))
         self.txt_mod.pack(fill="both", expand=True, padx=8, pady=(0, 8))
@@ -361,7 +371,28 @@ class OpenN3DisplayApp(ctk.CTk):
         ts = datetime.now().strftime("%H:%M:%S")
         self._log_queue.put(f"[{ts}] {msg}")
 
+    def _safe_after(self, ms: int, fn) -> None:
+        if self._closing:
+            return
+        try:
+            def _wrapped() -> None:
+                if not self._closing:
+                    fn()
+            self.after(ms, _wrapped)
+        except tk.TclError:
+            pass
+
+    def _set_device_ops_enabled(self, enabled: bool) -> None:
+        state = "normal" if enabled else "disabled"
+        for btn in self._device_action_buttons:
+            try:
+                btn.configure(state=state)
+            except tk.TclError:
+                pass
+
     def _drain_queues(self) -> None:
+        if self._closing:
+            return
         while not self._log_queue.empty():
             line = self._log_queue.get_nowait()
             self.txt_logs.insert("end", line + "\n")
@@ -374,7 +405,7 @@ class OpenN3DisplayApp(ctk.CTk):
             self.val_mbps.configure(text=f"{latest.bitrate_mbps:.1f} Mbps")
             self.val_send.configure(text=f"{latest.last_send_ms:.2f} ms")
             self.val_frames.configure(text=f"{latest.frames} / {latest.idr_frames}")
-        self.after(100, self._drain_queues)
+        self._safe_after(100, self._drain_queues)
 
     def _apply_cfg_to_ui(self, cfg: StreamConfig) -> None:
         self.var_host.set(cfg.host)
@@ -453,20 +484,24 @@ class OpenN3DisplayApp(ctk.CTk):
             messagebox.showerror("Invalid Settings", str(exc))
 
     def _set_streaming_state(self, active: bool, label: str) -> None:
+        if self._closing:
+            return
         self._streaming = active
-        self.btn_start.configure(state="disabled" if active else "normal")
+        self._set_device_ops_enabled(not active)
         self.btn_stop.configure(state="normal" if active else "disabled")
         color = "#1f7a4c" if label == "STREAMING" else ("#b07d2b" if active else "#2a3140")
         self.badge_status.configure(text=label, fg_color=color)
 
     def _on_start_stream(self) -> None:
-        if self._streaming:
+        if not self._op_lock.acquire(blocking=False):
+            messagebox.showinfo("Operation in Progress", "Wait for the active device operation to finish first.")
             return
         try:
             cfg = self._collect_cfg_from_ui()
             save_settings(cfg)
             self.cfg = cfg
         except Exception as exc:
+            self._op_lock.release()
             messagebox.showerror("Invalid Settings", str(exc))
             return
 
@@ -480,11 +515,11 @@ class OpenN3DisplayApp(ctk.CTk):
                     ok, msg = dev.start_receiver()
                     if not ok:
                         self._log(f"ERROR: {msg}")
-                        self.after(0, lambda: messagebox.showerror("Receiver Launch Failed", msg))
+                        self._safe_after(0, lambda m=msg: messagebox.showerror("Receiver Launch Failed", m))
                         return
                     self._started_device = True
 
-                self.after(0, lambda: self._set_streaming_state(True, "STREAMING"))
+                self._safe_after(0, lambda: self._set_streaming_state(True, "STREAMING"))
                 worker = StreamWorker(
                     cfg,
                     on_stats=lambda s: self._stats_queue.put(s),
@@ -494,15 +529,16 @@ class OpenN3DisplayApp(ctk.CTk):
                 worker.run()
             except Exception as exc:
                 self._log(f"Stream error: {exc}")
-                self.after(0, lambda e=str(exc): messagebox.showerror("Stream Error", e))
+                self._safe_after(0, lambda e=str(exc): messagebox.showerror("Stream Error", e))
             finally:
                 self._stream_worker = None
                 if self._started_device:
-                    self.after(0, lambda: self._set_streaming_state(True, "RESTORING UI..."))
+                    self._safe_after(0, lambda: self._set_streaming_state(True, "RESTORING UI..."))
                     dev.restore_stock_ui(stability_sec=4.0)
                     self._started_device = False
-                self.after(0, lambda: self._set_streaming_state(False, "IDLE"))
-                self.after(200, self._refresh_status_async)
+                self._op_lock.release()
+                self._safe_after(0, lambda: self._set_streaming_state(False, "IDLE"))
+                self._safe_after(200, self._refresh_status_async)
 
         self._stream_thread = threading.Thread(target=run_flow, daemon=True)
         self._stream_thread.start()
@@ -512,15 +548,35 @@ class OpenN3DisplayApp(ctk.CTk):
         if self._stream_worker:
             self._stream_worker.stop()
 
+    def _run_serialized_device_op(self, badge: str, fn) -> None:
+        if not self._op_lock.acquire(blocking=False):
+            messagebox.showinfo("Operation in Progress", "Wait for the active device operation to finish first.")
+            return
+        self._set_device_ops_enabled(False)
+        self.badge_status.configure(text=badge, fg_color="#b07d2b")
+
+        def wrapper() -> None:
+            try:
+                fn()
+            finally:
+                self._op_lock.release()
+                self._safe_after(0, lambda: (
+                    self._set_device_ops_enabled(True),
+                    self.badge_status.configure(text="IDLE", fg_color="#2a3140"),
+                ))
+                self._safe_after(100, self._refresh_status_async)
+
+        threading.Thread(target=wrapper, daemon=True).start()
+
     def _on_force_restore(self) -> None:
-        cfg = self._collect_cfg_from_ui()
-        threading.Thread(
-            target=lambda: (
-                DeviceController(cfg, on_log=self._log).restore_stock_ui(stability_sec=2.0),
-                self.after(0, self._refresh_status_async),
-            ),
-            daemon=True,
-        ).start()
+        try:
+            cfg = self._collect_cfg_from_ui()
+        except Exception:
+            cfg = self.cfg
+        self._run_serialized_device_op(
+            "RESTORING UI...",
+            lambda: DeviceController(cfg, on_log=self._log).restore_stock_ui(stability_sec=2.0),
+        )
 
     def _refresh_status_async(self) -> None:
         try:
@@ -545,7 +601,7 @@ class OpenN3DisplayApp(ctk.CTk):
             if st.error:
                 lines.append(f"Error               : {st.error}")
             text = "\n".join(lines)
-            self.after(0, lambda: self._set_textbox(self.txt_status, text))
+            self._safe_after(0, lambda t=text: self._set_textbox(self.txt_status, t))
 
         threading.Thread(target=work, daemon=True).start()
 
@@ -562,7 +618,7 @@ class OpenN3DisplayApp(ctk.CTk):
         def work() -> None:
             pc_log, ui_out = DeviceController(cfg).read_device_logs()
             combined = f"=== /data/local/tmp/odji/pc-display.log ===\n{pc_log}\n\n=== /data/local/tmp/odji/ui.out ===\n{ui_out}\n"
-            self.after(0, lambda: self._set_textbox(self.txt_dev_logs, combined))
+            self._safe_after(0, lambda c=combined: self._set_textbox(self.txt_dev_logs, c))
 
         threading.Thread(target=work, daemon=True).start()
 
@@ -583,7 +639,8 @@ class OpenN3DisplayApp(ctk.CTk):
                 lines.append("\nWARNINGS:\n  - " + "\n  - ".join(pf.warnings))
             if pf.blockers:
                 lines.append("\nBLOCKERS:\n  - " + "\n  - ".join(pf.blockers))
-            self.after(0, lambda: self._set_textbox(self.txt_mod, "\n".join(lines)))
+            out = "\n".join(lines)
+            self._safe_after(0, lambda o=out: self._set_textbox(self.txt_mod, o))
 
         threading.Thread(target=work, daemon=True).start()
 
@@ -592,9 +649,10 @@ class OpenN3DisplayApp(ctk.CTk):
 
         def work() -> None:
             ok, msg = DeviceController(cfg, on_log=self._log).sync_launcher_script()
-            self.after(0, lambda: self._set_textbox(self.txt_mod, ("OK: " if ok else "FAILED: ") + msg))
+            out = ("OK: " if ok else "FAILED: ") + msg
+            self._safe_after(0, lambda o=out: self._set_textbox(self.txt_mod, o))
 
-        threading.Thread(target=work, daemon=True).start()
+        self._run_serialized_device_op("SYNCING...", work)
 
     def _on_install_mod(self) -> None:
         if not messagebox.askyesno(
@@ -608,10 +666,10 @@ class OpenN3DisplayApp(ctk.CTk):
 
         def work() -> None:
             ok, msg = ModManager(cfg, on_log=self._log).install_experimental_mod()
-            self.after(0, lambda: self._set_textbox(self.txt_mod, ("SUCCESS: " if ok else "FAILED: ") + msg))
-            self.after(0, self._refresh_status_async)
+            out = ("SUCCESS: " if ok else "FAILED: ") + msg
+            self._safe_after(0, lambda o=out: self._set_textbox(self.txt_mod, o))
 
-        threading.Thread(target=work, daemon=True).start()
+        self._run_serialized_device_op("INSTALLING MOD...", work)
 
     def _on_remove_mod(self) -> None:
         if not messagebox.askyesno(
@@ -623,10 +681,10 @@ class OpenN3DisplayApp(ctk.CTk):
 
         def work() -> None:
             ok, msg = ModManager(cfg, on_log=self._log).remove_experimental_mod()
-            self.after(0, lambda: self._set_textbox(self.txt_mod, ("SUCCESS: " if ok else "FAILED: ") + msg))
-            self.after(0, self._refresh_status_async)
+            out = ("SUCCESS: " if ok else "FAILED: ") + msg
+            self._safe_after(0, lambda o=out: self._set_textbox(self.txt_mod, o))
 
-        threading.Thread(target=work, daemon=True).start()
+        self._run_serialized_device_op("REMOVING MOD...", work)
 
     @staticmethod
     def _set_textbox(widget: ctk.CTkTextbox, text: str) -> None:
@@ -634,8 +692,11 @@ class OpenN3DisplayApp(ctk.CTk):
         widget.insert("1.0", text)
 
     def _on_close(self) -> None:
+        self._closing = True
         if self._stream_worker:
             self._stream_worker.stop()
+        if self._stream_thread and self._stream_thread.is_alive():
+            self._stream_thread.join(timeout=4.0)
         self.destroy()
 
 
