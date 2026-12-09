@@ -16,7 +16,6 @@ from typing import Callable
 
 from .config import StreamConfig
 from .elf_validate import ElfValidationError, validate_executable
-from .hud import GogglesTelemetry
 from .paths import bundled_launcher_sh, bundled_video0_rx, find_adb, find_opendji_root
 
 DEVICE_SCRATCH = "/data/local/tmp/odji"
@@ -87,6 +86,13 @@ log "persist_ran_boot_${BOOT}_$(date +%s) ctx=${CTX}"
   fi
 ) >/dev/null 2>&1 </dev/null &
 """
+
+
+@dataclass(frozen=True)
+class GogglesTelemetry:
+    battery_percent: int | None = None
+    battery_mv: int | None = None
+    soc_temp_c: float | None = None
 
 
 @dataclass
@@ -425,10 +431,11 @@ class DeviceController:
             if not self._stop_video0_receiver():
                 self.restore_stock_ui(stability_sec=0.0)
                 return False, "Existing n3_video0_rx process did not terminate after SIGKILL"
+            hud_flag = " --hud" if self.cfg.show_hud else ""
             launch = (
                 f"nohup {DEVICE_VIDEO0_RX} --port {self.cfg.port} "
                 f"--width {self.cfg.width} --height {self.cfg.height} "
-                f"--nframes 8 --max-queued {self.cfg.video0_max_queued} "
+                f"--nframes 8 --max-queued {self.cfg.video0_max_queued}{hud_flag} "
                 f"> {DEVICE_VIDEO0_LOG} 2>&1 </dev/null &"
             )
             self._log(f"Launching VIDEO0 zero-copy receiver (zero /vendor writes): {DEVICE_VIDEO0_RX}")

@@ -94,8 +94,13 @@ typedef struct __attribute__((packed)) {
 #define MAX_HELD_SLOTS     32
 #define MAX_AU_BYTES       STRM_BUF_BYTES
 #define DUSS_FMT_NV12      2
+#define DUSS_FMT_ARGB8888  20015
 #define PLANE_VIDEO0       4
+#define PLANE_GFX1         6
 #define ACQUIRE_MODE_DISP  6
+#define OSD_W              336
+#define OSD_H              38
+#define OSD_BUFS           2
 
 #define PUT_PTR(base, off, val) (*(void **)((uint8_t *)(base) + (off)) = (val))
 #define PUT_U32(base, off, val) (*(uint32_t *)((uint8_t *)(base) + (off)) = (uint32_t)(val))
@@ -148,6 +153,15 @@ typedef struct {
     void *vdec;
 
     int width, height, stride, nframes, max_queued;
+    int enable_hud;
+    void *osd_disp_inst;
+    int8_t osd_plane;
+    int osd_ready;
+    void *osd_mem[OSD_BUFS];
+    void *osd_va[OSD_BUFS];
+    void *osd_desc[OSD_BUFS];
+    pthread_t osd_thr;
+    int osd_running;
     void *strm_mem[N_STRM_BUFS];
     void *strm_va[N_STRM_BUFS];
     void *strm_desc[N_STRM_BUFS];
@@ -580,6 +594,219 @@ static int init_pipeline(rx_ctx_t *c)
     return 0;
 }
 
+/* ------------------------------------------- Native On-Goggles GFX1 OSD */
+
+static void glyph_5x7(char ch, uint8_t rows[7])
+{
+    static const uint8_t sp[7] = {0,0,0,0,0,0,0};
+    memcpy(rows, sp, 7);
+    if (ch >= 'a' && ch <= 'z') ch = (char)(ch - 'a' + 'A');
+    switch (ch) {
+    case '0': { static const uint8_t g[7]={0x0E,0x11,0x13,0x15,0x19,0x11,0x0E}; memcpy(rows,g,7); break; }
+    case '1': { static const uint8_t g[7]={0x04,0x0C,0x04,0x04,0x04,0x04,0x0E}; memcpy(rows,g,7); break; }
+    case '2': { static const uint8_t g[7]={0x0E,0x11,0x01,0x02,0x04,0x08,0x1F}; memcpy(rows,g,7); break; }
+    case '3': { static const uint8_t g[7]={0x1E,0x01,0x01,0x0E,0x01,0x01,0x1E}; memcpy(rows,g,7); break; }
+    case '4': { static const uint8_t g[7]={0x02,0x06,0x0A,0x12,0x1F,0x02,0x02}; memcpy(rows,g,7); break; }
+    case '5': { static const uint8_t g[7]={0x1F,0x10,0x1E,0x01,0x01,0x11,0x0E}; memcpy(rows,g,7); break; }
+    case '6': { static const uint8_t g[7]={0x06,0x08,0x10,0x1E,0x11,0x11,0x0E}; memcpy(rows,g,7); break; }
+    case '7': { static const uint8_t g[7]={0x1F,0x01,0x02,0x04,0x08,0x08,0x08}; memcpy(rows,g,7); break; }
+    case '8': { static const uint8_t g[7]={0x0E,0x11,0x11,0x0E,0x11,0x11,0x0E}; memcpy(rows,g,7); break; }
+    case '9': { static const uint8_t g[7]={0x0E,0x11,0x11,0x0F,0x01,0x02,0x0C}; memcpy(rows,g,7); break; }
+    case 'A': { static const uint8_t g[7]={0x0E,0x11,0x11,0x1F,0x11,0x11,0x11}; memcpy(rows,g,7); break; }
+    case 'B': { static const uint8_t g[7]={0x1E,0x11,0x11,0x1E,0x11,0x11,0x1E}; memcpy(rows,g,7); break; }
+    case 'C': { static const uint8_t g[7]={0x0E,0x11,0x10,0x10,0x10,0x11,0x0E}; memcpy(rows,g,7); break; }
+    case 'N': { static const uint8_t g[7]={0x11,0x19,0x15,0x13,0x11,0x11,0x11}; memcpy(rows,g,7); break; }
+    case 'O': { static const uint8_t g[7]={0x0E,0x11,0x11,0x11,0x11,0x11,0x0E}; memcpy(rows,g,7); break; }
+    case 'S': { static const uint8_t g[7]={0x0F,0x10,0x10,0x0E,0x01,0x01,0x1E}; memcpy(rows,g,7); break; }
+    case 'T': { static const uint8_t g[7]={0x1F,0x04,0x04,0x04,0x04,0x04,0x04}; memcpy(rows,g,7); break; }
+    case 'V': { static const uint8_t g[7]={0x11,0x11,0x11,0x11,0x11,0x0A,0x04}; memcpy(rows,g,7); break; }
+    case '%': { static const uint8_t g[7]={0x18,0x19,0x02,0x04,0x08,0x13,0x03}; memcpy(rows,g,7); break; }
+    case '.': { static const uint8_t g[7]={0x00,0x00,0x00,0x00,0x00,0x0C,0x0C}; memcpy(rows,g,7); break; }
+    case '-': { static const uint8_t g[7]={0x00,0x00,0x00,0x1F,0x00,0x00,0x00}; memcpy(rows,g,7); break; }
+    case ':': { static const uint8_t g[7]={0x00,0x0C,0x0C,0x00,0x0C,0x0C,0x00}; memcpy(rows,g,7); break; }
+    default: break;
+    }
+}
+
+static void osd_draw_pill(uint32_t *px, const char *text, uint32_t fg)
+{
+    const uint32_t bg = 0xD80D1117u;
+    const uint32_t bd = 0xFF30363Du;
+    for (int y = 0; y < OSD_H; y++) {
+        for (int x = 0; x < OSD_W; x++) {
+            int edge = (x == 0 || y == 0 || x == OSD_W - 1 || y == OSD_H - 1);
+            px[y * OSD_W + x] = edge ? bd : bg;
+        }
+    }
+    int cx = 12;
+    const int cy = 12; /* 7*2=14px tall centered in 38px */
+    for (size_t i = 0; text[i] && cx + 10 < OSD_W - 8; i++) {
+        uint8_t rows[7];
+        glyph_5x7(text[i], rows);
+        for (int r = 0; r < 7; r++) {
+            for (int col = 0; col < 5; col++) {
+                if (rows[r] & (1u << (4 - col))) {
+                    int x0 = cx + col * 2;
+                    int y0 = cy + r * 2;
+                    px[(y0 + 0) * OSD_W + (x0 + 0)] = fg;
+                    px[(y0 + 0) * OSD_W + (x0 + 1)] = fg;
+                    px[(y0 + 1) * OSD_W + (x0 + 0)] = fg;
+                    px[(y0 + 1) * OSD_W + (x0 + 1)] = fg;
+                }
+            }
+        }
+        cx += 12;
+    }
+}
+
+static int read_soc_temp_c(void)
+{
+    int max_c = -1;
+    char path[128];
+    for (int i = 0; i < 6; i++) {
+        snprintf(path, sizeof path, "/sys/devices/platform/soc/f8100000.apb/f8046000.omc/temp%d", i);
+        FILE *f = fopen(path, "r");
+        if (!f) continue;
+        long v = 0;
+        if (fscanf(f, "%ld", &v) == 1 && v > 0) {
+            int c = (v > 1000) ? (int)((v + 500) / 1000) : (int)v;
+            if (c > max_c) max_c = c;
+        }
+        fclose(f);
+    }
+    return max_c;
+}
+
+static void read_battery_info(int *out_pct, int *out_mv)
+{
+    FILE *f = fopen("/blackbox/system/system.log", "rb");
+    if (!f) return;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return; }
+    long sz = ftell(f);
+    long want = 4 * 1024 * 1024;
+    long off = (sz > want) ? (sz - want) : 0;
+    if (fseek(f, off, SEEK_SET) != 0) { fclose(f); return; }
+
+    char line[512];
+    int pct = -1, mv = -1;
+    while (fgets(line, sizeof line, f)) {
+        char *p = strstr(line, "cur_vol:");
+        if (!p) continue;
+        int v = atoi(p + 8);
+        if (v > 0) mv = v;
+        char *q = strstr(p, "capacity:");
+        if (q) pct = atoi(q + 9);
+    }
+    fclose(f);
+    if (pct >= 0 && pct <= 100) *out_pct = pct;
+    if (mv > 0) *out_mv = mv;
+}
+
+static void *osd_thread_fn(void *arg)
+{
+    rx_ctx_t *c = (rx_ctx_t *)arg;
+    int slot = 0;
+    int bat_pct = -1, bat_mv = -1;
+    while (!g_stop) {
+        int soc_c = read_soc_temp_c();
+        read_battery_info(&bat_pct, &bat_mv);
+
+        char txt[64];
+        if (bat_pct >= 0 && bat_mv > 0 && soc_c >= 0) {
+            snprintf(txt, sizeof txt, "N3 BAT %d%% %d.%dV  SOC %dC",
+                     bat_pct, bat_mv / 1000, (bat_mv % 1000) / 100, soc_c);
+        } else if (bat_pct >= 0 && soc_c >= 0) {
+            snprintf(txt, sizeof txt, "N3 BAT %d%%  SOC %dC", bat_pct, soc_c);
+        } else if (soc_c >= 0) {
+            snprintf(txt, sizeof txt, "N3 BAT --%%  SOC %dC", soc_c);
+        } else {
+            snprintf(txt, sizeof txt, "N3 BAT --%%  SOC --C");
+        }
+
+        uint32_t fg = 0xFFF0F6FCu;
+        if ((bat_pct >= 0 && bat_pct <= 15) || soc_c >= 85) {
+            fg = 0xFFF85149u; /* red */
+        } else if ((bat_pct >= 0 && bat_pct <= 25) || soc_c >= 75) {
+            fg = 0xFFD29922u; /* amber */
+        }
+
+        osd_draw_pill((uint32_t *)c->osd_va[slot], txt, fg);
+        c->sym.disp_push(c->osd_disp_inst, c->osd_plane, c->osd_desc[slot]);
+        slot ^= 1;
+
+        for (int s = 0; s < 30 && !g_stop; s++) usleep(100000);
+    }
+    return NULL;
+}
+
+static void init_osd(rx_ctx_t *c)
+{
+    if (!c->enable_hud) return;
+    int rc = c->sym.disp_open(c->disp_dev, &c->osd_disp_inst, 0);
+    if (rc != 0 || !c->osd_disp_inst) {
+        fprintf(stderr, "osd: disp_open VOP0 ret=%d — continuing without HUD\n", rc);
+        return;
+    }
+    const int8_t candidates[2] = { PLANE_GFX1, 5 };
+    int acquired = 0;
+    for (int i = 0; i < 2; i++) {
+        c->osd_plane = candidates[i];
+        rc = c->sym.disp_acquire(c->osd_disp_inst, ACQUIRE_MODE_DISP, &c->osd_plane);
+        if (rc == 0 && c->osd_plane == candidates[i]) {
+            acquired = 1;
+            break;
+        }
+        fprintf(stderr, "osd: acquire plane %d ret=%d (got %d)\n", candidates[i], rc, c->osd_plane);
+    }
+    if (!acquired) {
+        fprintf(stderr, "osd: no GFX plane available — continuing without HUD\n");
+        return;
+    }
+
+    duss_disp_blend_t bl;
+    memset(&bl, 0, sizeof bl);
+    bl.enable = 1;
+    bl.glb_alpha_en = 0; /* per-pixel ARGB alpha */
+    bl.pre_blend = 0;
+    bl.glb_alpha_val = 255;
+    bl.alg = 0;
+    bl.order = 2; /* above VIDEO0 (order 0) */
+    bl.pos = 0;
+    bl.hoffset = 1920 - OSD_W - 24;
+    bl.voffset = 1080 - OSD_H - 24;
+    rc = c->sym.disp_blend(c->osd_disp_inst, c->osd_plane, &bl);
+    if (rc != 0) {
+        fprintf(stderr, "osd: blending_set ret=%d — continuing without HUD\n", rc);
+        return;
+    }
+
+    size_t stride = (size_t)OSD_W * 4u;
+    size_t bytes = align_up((uint32_t)(stride * OSD_H + 4096u), 4096u);
+    for (int i = 0; i < OSD_BUFS; i++) {
+        if (c->sym.mem_alloc(c->ion, &c->osd_mem[i], bytes, 0x80, 0, 0) != 0 ||
+            c->sym.mem_map(c->osd_mem[i], &c->osd_va[i]) != 0) {
+            fprintf(stderr, "osd: ION alloc/map failed — continuing without HUD\n");
+            return;
+        }
+        c->osd_desc[i] = calloc(1, FRM_DESC_SZ);
+        if (!c->osd_desc[i]) return;
+        PUT_PTR(c->osd_desc[i], 0x20, c->osd_mem[i]);
+        PUT_U32(c->osd_desc[i], 0x28, DUSS_FMT_ARGB8888);
+        PUT_U32(c->osd_desc[i], 0x38, OSD_W);
+        PUT_U32(c->osd_desc[i], 0x3c, OSD_H);
+        PUT_U32(c->osd_desc[i], 0x40, stride);
+        PUT_U32(c->osd_desc[i], 0x4c, OSD_H);
+        PUT_U32(c->osd_desc[i], 0x50, stride * OSD_H);
+        PUT_U32(c->osd_desc[i], 0xb0, 1);
+    }
+
+    c->osd_ready = 1;
+    c->osd_running = 1;
+    pthread_create(&c->osd_thr, NULL, osd_thread_fn, c);
+    fprintf(stderr, "osd: native on-goggles GFX1 HUD active (%dx%d at +%d+%d)\n",
+            OSD_W, OSD_H, bl.hoffset, bl.voffset);
+}
+
 /* ------------------------------------------------------------- TCP server */
 
 static int wait_fd_or_stop(int fd)
@@ -748,6 +975,7 @@ int main(int argc, char **argv)
     int height = 1080;
     int nframes = 8;
     int max_queued = 3;
+    int enable_hud = 0;
     int smoke_test = 0;
 
     for (int i = 1; i < argc; i++) {
@@ -776,6 +1004,8 @@ int main(int argc, char **argv)
                 fprintf(stderr, "invalid --max-queued (must be 0..%d)\n", MAX_FRM_BUFS);
                 return 2;
             }
+        } else if (strcmp(argv[i], "--hud") == 0) {
+            enable_hud = 1;
         } else if (strcmp(argv[i], "--smoke-test") == 0) {
             smoke_test = 1;
         } else {
@@ -804,6 +1034,7 @@ int main(int argc, char **argv)
     c->height = height;
     c->nframes = nframes;
     c->max_queued = max_queued;
+    c->enable_hud = enable_hud;
     pthread_mutex_init(&c->strm_mtx, NULL);
     pthread_cond_init(&c->strm_cv, NULL);
     pthread_mutex_init(&c->ret_mtx, NULL);
@@ -812,6 +1043,7 @@ int main(int argc, char **argv)
 
     if (load_hal(c) != 0) _exit(2);
     if (init_pipeline(c) != 0) _exit(3);
+    init_osd(c);
 
     if (smoke_test) {
         /* Intentional live hardware HAL/VDEC/VIDEO0 init verification.
