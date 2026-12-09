@@ -217,9 +217,11 @@ class DeviceController:
             return False, f"Failed clearing lock/arm (stock UI restored): {r_rm.stderr or r_rm.stdout}"
         return True, "Stock UI stopped cleanly"
 
-    def enable_adb_session(self, timeout_sec: float = 15.0) -> tuple[bool, str]:
-        """Enable session-only root ADB on freshly booted N3 (01.00.0900) via `/data/dji/boot-adb.sh`.
+    def enable_adb_session(self, timeout_sec: float = 20.0) -> tuple[bool, str]:
+        """Enable session-only root ADB on freshly booted N3 (01.00.0900).
 
+        Uses `/data/dji/boot-adb.sh` if present, otherwise toggles `sys.usb.config`
+        through `none` -> `rndis,mass_storage,bulk,acm,adb` with `service.adb.root=1`.
         Leaves boot partitions untouched; a reboot always returns the goggles to stock.
         """
         try:
@@ -229,10 +231,20 @@ class DeviceController:
         except Exception:
             pass
 
-        self._log(f"ADB not connected — triggering session ADB via {DEVICE_BOOT_ADB}...")
-        rc, err = self.run_in_dji_services(f"sh {DEVICE_BOOT_ADB}", timeout=30.0)
-        if rc != 0:
-            return False, f"Failed to trigger {DEVICE_BOOT_ADB} (rc={rc}): {err}"
+        self._log("ADB not connected — toggling USB gadget for session ADB...")
+        cmd = (
+            f"sh {DEVICE_BOOT_ADB} 2>/dev/null || "
+            "(/system/bin/adb kill-server 2>/dev/null; setprop service.adb.root 1; "
+            "setprop sys.usb.config none; sleep 1; "
+            "setprop sys.usb.config rndis,mass_storage,bulk,acm,adb)"
+        )
+        try:
+            rc, err = self.run_in_dji_services(cmd, timeout=20.0)
+            if rc != 0:
+                self._log(f"USB trigger returned rc={rc} ({err}); polling for ADB re-enumeration...")
+        except Exception as exc:
+            # Expected when `sys.usb.config none` drops USB bulk IN mid-request (Errno 32 Pipe error)
+            self._log(f"USB re-enumerating after ADB toggle ({exc}); waiting for ADB...")
 
         deadline = time.monotonic() + timeout_sec
         while time.monotonic() < deadline:
@@ -245,7 +257,7 @@ class DeviceController:
                 pass
             time.sleep(0.5)
 
-        return False, f"Timed out after {timeout_sec:.0f}s waiting for ADB root session after {DEVICE_BOOT_ADB}"
+        return False, f"Timed out after {timeout_sec:.0f}s waiting for ADB root session"
 
     def start_receiver(self) -> tuple[bool, str]:
         """Prepare device, launch pc-display receiver, arm it, and wait for port 5572 LISTEN."""

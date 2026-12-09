@@ -171,12 +171,18 @@ def test_enable_adb_session_cold_boot_triggers_and_polls(monkeypatch):
             return _cp(1, "", "error: no devices/emulators found")
         return _cp(0, "uid=0(root) gid=0(root)\n")
 
+    def fake_rce(cmd: str, timeout: float = 20.0):
+        rce_cmds.append(cmd)
+        # Simulate expected USB disconnect (Errno 32) when sys.usb.config toggles through `none`
+        raise RuntimeError("bulk IN 0x85: [Errno 32] Pipe error")
+
     monkeypatch.setattr(dev, "shell", fake_shell)
-    monkeypatch.setattr(dev, "run_in_dji_services", lambda cmd, timeout=30.0: (rce_cmds.append(cmd), (0, ""))[1])
+    monkeypatch.setattr(dev, "run_in_dji_services", fake_rce)
     monkeypatch.setattr("time.sleep", lambda _s: None)
 
     ok, msg = dev.enable_adb_session(timeout_sec=5.0)
     assert ok is True
     assert "session-only" in msg
-    assert rce_cmds == ["sh /data/dji/boot-adb.sh"]
+    assert len(rce_cmds) == 1
+    assert "sys.usb.config none" in rce_cmds[0]
 
