@@ -1,14 +1,15 @@
-"""CustomTkinter dark desktop GUI for OpenN3Display."""
+"""Native dark desktop GUI for OpenN3Display (zero-jitter Win32 resize)."""
 
 from __future__ import annotations
 
+import ctypes
 from datetime import datetime
 import queue
+import sys
 import threading
 import time
 import tkinter as tk
-from tkinter import filedialog, messagebox
-import customtkinter as ctk
+from tkinter import filedialog, messagebox, ttk
 
 from . import __app_name__, __version__
 from .config import PRESETS, OmxConfig, StreamConfig, load_settings, save_settings
@@ -18,15 +19,14 @@ from .paths import find_adb, find_ffmpeg
 from .streamer import StreamStats, StreamWorker
 
 
-class OpenN3DisplayApp(ctk.CTk):
+class OpenN3DisplayApp(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
-        ctk.set_appearance_mode("dark")
-        ctk.set_default_color_theme("blue")
-
         self.title(f"{__app_name__} v{__version__} — Low-Latency DJI Goggles N3 Streamer")
         self.geometry("1020x740")
         self.minsize(920, 660)
+        self.configure(bg="#12151a")
+        self._apply_dark_theme()
 
         self.cfg = load_settings()
         self._log_queue: queue.Queue[str] = queue.Queue()
@@ -39,7 +39,9 @@ class OpenN3DisplayApp(ctk.CTk):
         self._closing = False
         self._resizing_until = 0.0
         self._last_win_size = (0, 0)
-        self._device_action_buttons: list[ctk.CTkButton] = []
+        self._resize_hidden = False
+        self._resize_restore_id: str | None = None
+        self._device_action_buttons: list[tk.Button] = []
 
         self._build_ui()
         self._apply_cfg_to_ui(self.cfg)
@@ -48,58 +50,205 @@ class OpenN3DisplayApp(ctk.CTk):
         self.after(100, self._drain_queues)
         self.after(400, self._refresh_status_async)
 
+    def _apply_dark_theme(self) -> None:
+        """Configure dark ttk combobox styling and Windows 10/11 DWM dark titlebar."""
+        style = ttk.Style(self)
+        try:
+            style.theme_use("clam")
+        except tk.TclError:
+            pass
+        style.configure(
+            "Dark.TCombobox",
+            fieldbackground="#15181e",
+            background="#232834",
+            foreground="#f0f4f8",
+            arrowcolor="#dce4ee",
+            bordercolor="#3a4354",
+            lightcolor="#232834",
+            darkcolor="#15181e",
+            padding=(6, 4),
+        )
+        style.map(
+            "Dark.TCombobox",
+            fieldbackground=[("readonly", "#15181e")],
+            foreground=[("readonly", "#f0f4f8")],
+            selectbackground=[("readonly", "#1f6aa5")],
+            selectforeground=[("readonly", "#ffffff")],
+        )
+        self.option_add("*TCombobox*Listbox.background", "#1a1e26")
+        self.option_add("*TCombobox*Listbox.foreground", "#f0f4f8")
+        self.option_add("*TCombobox*Listbox.selectBackground", "#1f6aa5")
+        self.option_add("*TCombobox*Listbox.selectForeground", "#ffffff")
+
+        if sys.platform == "win32":
+            try:
+                self.update_idletasks()
+                hwnd = ctypes.windll.user32.GetParent(self.winfo_id())
+                val = ctypes.c_int(1)
+                # DWMWA_USE_IMMERSIVE_DARK_MODE (20 on Win11/Win10 2004+, 19 on older Win10)
+                for attr in (20, 19):
+                    ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                        hwnd, attr, ctypes.byref(val), ctypes.sizeof(val)
+                    )
+            except Exception:
+                pass
+
+    def _mk_button(
+        self,
+        parent: tk.Misc,
+        *,
+        text: str,
+        command,
+        bg: str = "#1f6aa5",
+        hover: str = "#1a5a8c",
+        fg: str = "#ffffff",
+        bold: bool = False,
+        padx: int = 12,
+        pady: int = 6,
+        state: str = "normal",
+    ) -> tk.Button:
+        btn = tk.Button(
+            parent,
+            text=text,
+            command=command,
+            bg=bg,
+            fg=fg,
+            activebackground=hover,
+            activeforeground=fg,
+            disabledforeground="#7d8590",
+            relief="flat",
+            bd=0,
+            highlightthickness=0,
+            cursor="hand2",
+            padx=padx,
+            pady=pady,
+            state=state,
+            font=("Segoe UI", 9, "bold" if bold else "normal"),
+        )
+        btn._normal_bg = bg  # type: ignore[attr-defined]
+        btn._hover_bg = hover  # type: ignore[attr-defined]
+        btn.bind("<Enter>", lambda _e, b=btn: b.configure(bg=b._hover_bg) if str(b["state"]) == "normal" else None)
+        btn.bind("<Leave>", lambda _e, b=btn: b.configure(bg=b._normal_bg))
+        return btn
+
+    def _mk_check(self, parent: tk.Misc, *, text: str, variable: tk.BooleanVar, bg: str) -> tk.Checkbutton:
+        return tk.Checkbutton(
+            parent,
+            text=text,
+            variable=variable,
+            bg=bg,
+            fg="#dce4ee",
+            activebackground=bg,
+            activeforeground="#ffffff",
+            selectcolor="#15181e",
+            highlightthickness=0,
+            bd=0,
+            font=("Segoe UI", 9),
+        )
+
     # ------------------------------------------------------------------ UI --
 
     def _build_ui(self) -> None:
-        # Top header bar
-        header = ctk.CTkFrame(self, corner_radius=0, fg_color=("#1a1d24", "#15181e"))
+        bg_root = "#12151a"
+        bg_header = "#15181e"
+        bg_tab = "#1b1f27"
+
+        # Top header bar (native tk.Frame + tk.Label for zero-lag native resize)
+        header = tk.Frame(self, bg=bg_header, highlightthickness=0, bd=0)
         header.pack(fill="x", padx=0, pady=0)
 
-        title_lbl = ctk.CTkLabel(
+        tk.Label(
             header,
             text=f"{__app_name__}",
-            font=ctk.CTkFont(size=22, weight="bold"),
-        )
-        title_lbl.pack(side="left", padx=18, pady=12)
+            bg=bg_header,
+            fg="#f0f4f8",
+            font=("Segoe UI", 18, "bold"),
+        ).pack(side="left", padx=18, pady=12)
 
-        sub_lbl = ctk.CTkLabel(
+        tk.Label(
             header,
             text="Windows Desktop -> DJI Goggles N3 (38-52 ms Verified)",
-            font=ctk.CTkFont(size=12),
-            text_color="#9aa4b2",
-        )
-        sub_lbl.pack(side="left", padx=(0, 12), pady=12)
+            bg=bg_header,
+            fg="#9aa4b2",
+            font=("Segoe UI", 10),
+        ).pack(side="left", padx=(0, 12), pady=12)
 
-        self.badge_status = ctk.CTkLabel(
+        self.badge_status = tk.Label(
             header,
             text="IDLE",
-            font=ctk.CTkFont(size=12, weight="bold"),
-            fg_color="#2a3140",
-            corner_radius=6,
+            bg="#2a3140",
+            fg="#f0f4f8",
+            font=("Segoe UI", 10, "bold"),
             padx=12,
             pady=4,
         )
         self.badge_status.pack(side="right", padx=18, pady=12)
 
-        # Tabs (corner_radius=0 avoids costly per-pixel canvas re-rasterization on resize)
-        self.tabs = ctk.CTkTabview(self, anchor="nw", corner_radius=0)
-        self.tabs.pack(fill="both", expand=True, padx=14, pady=(10, 14))
+        # Native tab bar + page stack
+        tab_shell = tk.Frame(self, bg=bg_root, highlightthickness=0, bd=0)
+        tab_shell.pack(fill="both", expand=True, padx=14, pady=(10, 14))
 
-        self.tab_stream = self.tabs.add("Stream Control")
-        self.tab_device = self.tabs.add("Device & Diagnostics")
-        self.tab_mod = self.tabs.add("Mod Manager (/vendor)")
-        self.tab_logs = self.tabs.add("Live Logs")
+        tab_bar = tk.Frame(tab_shell, bg=bg_root, highlightthickness=0, bd=0)
+        tab_bar.pack(fill="x", pady=(0, 6))
+
+        self._tab_container = tk.Frame(tab_shell, bg=bg_tab, highlightthickness=1, highlightbackground="#2a303c", bd=0)
+        self._tab_container.pack(fill="both", expand=True)
+
+        self._resize_placeholder = tk.Frame(tab_shell, bg=bg_tab, highlightthickness=1, highlightbackground="#2a303c", bd=0)
+
+        self._tab_frames: dict[str, tk.Frame] = {}
+        self._tab_buttons: dict[str, tk.Button] = {}
+        self._active_tab = ""
+
+        for name in ("Stream Control", "Device & Diagnostics", "Mod Manager (/vendor)", "Live Logs"):
+            btn = self._mk_button(
+                tab_bar,
+                text=name,
+                bg="#232834",
+                hover="#2f3747",
+                padx=14,
+                pady=6,
+                command=lambda n=name: self._select_tab(n),
+            )
+            btn.pack(side="left", padx=(0, 6))
+            self._tab_buttons[name] = btn
+            self._tab_frames[name] = tk.Frame(self._tab_container, bg=bg_tab, highlightthickness=0, bd=0)
+
+        self.tab_stream = self._tab_frames["Stream Control"]
+        self.tab_device = self._tab_frames["Device & Diagnostics"]
+        self.tab_mod = self._tab_frames["Mod Manager (/vendor)"]
+        self.tab_logs = self._tab_frames["Live Logs"]
 
         self._build_stream_tab()
         self._build_device_tab()
         self._build_mod_tab()
         self._build_logs_tab()
+        self._select_tab("Stream Control")
+
+    def _select_tab(self, name: str) -> None:
+        if self._active_tab == name:
+            return
+        for tname, frame in self._tab_frames.items():
+            btn = self._tab_buttons[tname]
+            if tname == name:
+                frame.pack(fill="both", expand=True)
+                btn._normal_bg = "#1f6aa5"  # type: ignore[attr-defined]
+                btn._hover_bg = "#1a5a8c"  # type: ignore[attr-defined]
+                btn.configure(bg="#1f6aa5", activebackground="#1a5a8c")
+            else:
+                frame.pack_forget()
+                btn._normal_bg = "#232834"  # type: ignore[attr-defined]
+                btn._hover_bg = "#2f3747"  # type: ignore[attr-defined]
+                btn.configure(bg="#232834", activebackground="#2f3747")
+        self._active_tab = name
 
     def _build_stream_tab(self) -> None:
-        tab_bg = "#2b2b2b"
-        # Telemetry cards row (native tk.Frame avoids extra CTkCanvas overhead on resize)
+        tab_bg = "#1b1f27"
+        panel_bg = "#232833"
+
+        # Telemetry cards row
         cards = tk.Frame(self.tab_stream, bg=tab_bg, highlightthickness=0, bd=0)
-        cards.pack(fill="x", padx=8, pady=(6, 10))
+        cards.pack(fill="x", padx=8, pady=(8, 10))
         cards.grid_columnconfigure((0, 1, 2, 3), weight=1)
 
         self.val_fps = self._stat_card(cards, 0, "FPS", "0.0")
@@ -108,57 +257,62 @@ class OpenN3DisplayApp(ctk.CTk):
         self.val_frames = self._stat_card(cards, 3, "Frames / IDRs", "0 / 0")
 
         # Action bar
-        actions = ctk.CTkFrame(self.tab_stream, corner_radius=0)
+        actions = tk.Frame(self.tab_stream, bg=panel_bg, highlightthickness=1, highlightbackground="#2e3544", bd=0)
         actions.pack(fill="x", padx=8, pady=(0, 10))
 
-        ctk.CTkLabel(actions, text="Preset:", font=ctk.CTkFont(weight="bold")).pack(side="left", padx=(12, 6), pady=10)
-        self.cmb_preset = ctk.CTkComboBox(
+        tk.Label(
+            actions, text="Preset:", bg=panel_bg, fg="#e6edf5", font=("Segoe UI", 10, "bold")
+        ).pack(side="left", padx=(12, 6), pady=10)
+        self.cmb_preset = ttk.Combobox(
             actions,
             values=list(PRESETS.keys()),
-            width=310,
-            command=self._on_preset_selected,
+            width=42,
+            state="readonly",
+            style="Dark.TCombobox",
+            font=("Segoe UI", 9),
         )
         self.cmb_preset.set(list(PRESETS.keys())[0])
+        self.cmb_preset.bind("<<ComboboxSelected>>", lambda _e: self._on_preset_selected(self.cmb_preset.get()))
         self.cmb_preset.pack(side="left", padx=4, pady=10)
 
-        self.btn_stop = ctk.CTkButton(
+        self.btn_stop = self._mk_button(
             actions,
             text="Stop & Restore UI",
-            fg_color="#b33939",
-            hover_color="#8f2929",
-            width=155,
-            height=36,
+            bg="#b33939",
+            hover="#8f2929",
+            padx=16,
+            pady=7,
             state="disabled",
             command=self._on_stop_stream,
         )
-        self.btn_stop.pack(side="right", padx=(6, 12), pady=10)
+        self.btn_stop.pack(side="right", padx=(6, 12), pady=8)
 
-        self.btn_start = ctk.CTkButton(
+        self.btn_start = self._mk_button(
             actions,
             text="Start Streaming",
-            fg_color="#1f7a4c",
-            hover_color="#17613b",
-            width=165,
-            height=36,
-            font=ctk.CTkFont(weight="bold"),
+            bg="#1f7a4c",
+            hover="#17613b",
+            bold=True,
+            padx=18,
+            pady=7,
             command=self._on_start_stream,
         )
-        self.btn_start.pack(side="right", padx=6, pady=10)
+        self.btn_start.pack(side="right", padx=6, pady=8)
 
-        # Two-column settings (native tk.Frame wrapper + corner_radius=0 panels for smooth resize)
+        # Two-column settings
         body = tk.Frame(self.tab_stream, bg=tab_bg, highlightthickness=0, bd=0)
-        body.pack(fill="both", expand=True, padx=8, pady=0)
+        body.pack(fill="both", expand=True, padx=8, pady=(0, 8))
         body.grid_columnconfigure((0, 1), weight=1)
         body.grid_rowconfigure(0, weight=1)
 
-        left = ctk.CTkFrame(body, corner_radius=0)
+        left = tk.Frame(body, bg=panel_bg, highlightthickness=1, highlightbackground="#2e3544", bd=0)
         left.grid(row=0, column=0, sticky="nsew", padx=(0, 6), pady=4)
-        right = ctk.CTkFrame(body, corner_radius=0)
+        right = tk.Frame(body, bg=panel_bg, highlightthickness=1, highlightbackground="#2e3544", bd=0)
         right.grid(row=0, column=1, sticky="nsew", padx=(6, 0), pady=4)
 
-        ctk.CTkLabel(left, text="Host Capture & Encoder", font=ctk.CTkFont(size=14, weight="bold")).grid(
-            row=0, column=0, columnspan=2, sticky="w", padx=14, pady=(12, 8)
-        )
+        tk.Label(
+            left, text="Host Capture & Encoder", bg=panel_bg, fg="#f0f4f8", font=("Segoe UI", 11, "bold")
+        ).grid(row=0, column=0, columnspan=2, sticky="w", padx=14, pady=(12, 8))
         left.grid_columnconfigure(1, weight=1)
 
         self.var_host = tk.StringVar()
@@ -173,29 +327,29 @@ class OpenN3DisplayApp(ctk.CTk):
         self.var_auto_dev = tk.BooleanVar()
         self.var_auto_adb = tk.BooleanVar()
 
-        self._row_entry(left, 1, "Goggles RNDIS IP", self.var_host)
-        self._row_entry(left, 2, "TCP Port", self.var_port)
-        self._row_combo(left, 3, "Encoder Pipeline", self.var_mode, ["d3d11-nvenc", "nvenc-cpu", "qsv-zc", "testsrc2"])
-        self._row_combo(left, 4, "Capture FPS", self.var_fps, ["60", "90", "120"])
-        self._row_combo(left, 5, "Bitrate (CBR)", self.var_bitrate, ["6M", "8M", "10M", "12M", "16M", "20M"])
-        self._row_combo(left, 6, "VBV Bufsize", self.var_bufsize, ["300K", "400K", "600K", "800K"])
-        self._row_entry(left, 7, "Keyframe GOP (frames)", self.var_gop)
-        self._row_entry(left, 8, "Duration sec (0=infinite)", self.var_duration)
+        self._row_entry(left, 1, "Goggles RNDIS IP", self.var_host, bg=panel_bg)
+        self._row_entry(left, 2, "TCP Port", self.var_port, bg=panel_bg)
+        self._row_combo(left, 3, "Encoder Pipeline", self.var_mode, ["d3d11-nvenc", "nvenc-cpu", "qsv-zc", "testsrc2"], bg=panel_bg)
+        self._row_combo(left, 4, "Capture FPS", self.var_fps, ["60", "90", "120"], bg=panel_bg)
+        self._row_combo(left, 5, "Bitrate (CBR)", self.var_bitrate, ["6M", "8M", "10M", "12M", "16M", "20M"], bg=panel_bg)
+        self._row_combo(left, 6, "VBV Bufsize", self.var_bufsize, ["300K", "400K", "600K", "800K"], bg=panel_bg)
+        self._row_entry(left, 7, "Keyframe GOP (frames)", self.var_gop, bg=panel_bg)
+        self._row_entry(left, 8, "Duration sec (0=infinite)", self.var_duration, bg=panel_bg)
 
-        ctk.CTkCheckBox(left, text="Duplicate static frames (steady 60fps)", variable=self.var_dup).grid(
+        self._mk_check(left, text="Duplicate static frames (steady 60fps)", variable=self.var_dup, bg=panel_bg).grid(
             row=9, column=0, columnspan=2, sticky="w", padx=14, pady=(8, 4)
         )
-        ctk.CTkCheckBox(left, text="Auto-launch receiver & restore stock UI", variable=self.var_auto_dev).grid(
+        self._mk_check(left, text="Auto-launch receiver & restore stock UI", variable=self.var_auto_dev, bg=panel_bg).grid(
             row=10, column=0, columnspan=2, sticky="w", padx=14, pady=(4, 4)
         )
-        ctk.CTkCheckBox(left, text="Auto-enable ADB session after reboot (N3 0900)", variable=self.var_auto_adb).grid(
+        self._mk_check(left, text="Auto-enable ADB session after reboot (N3 0900)", variable=self.var_auto_adb, bg=panel_bg).grid(
             row=11, column=0, columnspan=2, sticky="w", padx=14, pady=(4, 12)
         )
 
         # Right: Goggles Receiver settings
-        ctk.CTkLabel(right, text="Goggles Receiver Backend & Tuning", font=ctk.CTkFont(size=14, weight="bold")).grid(
-            row=0, column=0, columnspan=2, sticky="w", padx=14, pady=(12, 8)
-        )
+        tk.Label(
+            right, text="Goggles Receiver Backend & Tuning", bg=panel_bg, fg="#f0f4f8", font=("Segoe UI", 11, "bold")
+        ).grid(row=0, column=0, columnspan=2, sticky="w", padx=14, pady=(12, 8))
         right.grid_columnconfigure(1, weight=1)
 
         self.var_backend = tk.StringVar()
@@ -208,80 +362,84 @@ class OpenN3DisplayApp(ctk.CTk):
         self.var_main_buf = tk.StringVar()
         self.var_ts_mode = tk.StringVar()
 
-        self._row_combo(right, 1, "Receiver Backend", self.var_backend, ["video0", "omx"])
-        self._row_combo(right, 2, "VIDEO0 Max FIFO Queue", self.var_v0_maxq, ["0", "2", "3", "4"])
+        self._row_combo(right, 1, "Receiver Backend", self.var_backend, ["video0", "omx"], bg=panel_bg)
+        self._row_combo(right, 2, "VIDEO0 Max FIFO Queue", self.var_v0_maxq, ["0", "2", "3", "4"], bg=panel_bg)
 
-        ctk.CTkCheckBox(right, text="Use experimental mod (/vendor/mod_pc_display_exp.so)", variable=self.var_use_exp).grid(
+        self._mk_check(right, text="Use experimental mod (/vendor/mod_pc_display_exp.so)", variable=self.var_use_exp, bg=panel_bg).grid(
             row=3, column=0, columnspan=2, sticky="w", padx=14, pady=4
         )
-        ctk.CTkCheckBox(right, text="Disable VC8000D frame reorder (0x7f000036)", variable=self.var_reorder).grid(
+        self._mk_check(right, text="Disable VC8000D frame reorder (0x7f000036)", variable=self.var_reorder, bg=panel_bg).grid(
             row=4, column=0, columnspan=2, sticky="w", padx=14, pady=4
         )
-        ctk.CTkCheckBox(right, text="Device socket TCP_NODELAY", variable=self.var_nodelay).grid(
+        self._mk_check(right, text="Device socket TCP_NODELAY", variable=self.var_nodelay, bg=panel_bg).grid(
             row=5, column=0, columnspan=2, sticky="w", padx=14, pady=4
         )
-        ctk.CTkCheckBox(right, text="Skip per-frame sub-layer memset (ODJI_PC_SKIP_SUB)", variable=self.var_skip_sub).grid(
+        self._mk_check(right, text="Skip per-frame sub-layer memset (ODJI_PC_SKIP_SUB)", variable=self.var_skip_sub, bg=panel_bg).grid(
             row=6, column=0, columnspan=2, sticky="w", padx=14, pady=4
         )
-        self._row_combo(right, 7, "Decoder In Buffers (min 3)", self.var_in_buf, ["3", "4", "6", "8", "16"])
-        self._row_combo(right, 8, "Tunnel Main Buffers (min 3)", self.var_main_buf, ["3", "4", "5", "7"])
-        self._row_combo(right, 9, "Timestamp Mode", self.var_ts_mode, ["real", "zero", "synthetic"])
+        self._row_combo(right, 7, "Decoder In Buffers (min 3)", self.var_in_buf, ["3", "4", "6", "8", "16"], bg=panel_bg)
+        self._row_combo(right, 8, "Tunnel Main Buffers (min 3)", self.var_main_buf, ["3", "4", "5", "7"], bg=panel_bg)
+        self._row_combo(right, 9, "Timestamp Mode", self.var_ts_mode, ["real", "zero", "synthetic"], bg=panel_bg)
 
-        btn_save = ctk.CTkButton(right, text="Save Settings", width=130, command=self._on_save_settings)
+        btn_save = self._mk_button(right, text="Save Settings", padx=16, pady=6, command=self._on_save_settings)
         btn_save.grid(row=11, column=0, sticky="w", padx=14, pady=(18, 12))
 
-        self.btn_restore_quick = ctk.CTkButton(
+        self.btn_restore_quick = self._mk_button(
             right,
             text="Force Restore Stock UI",
-            fg_color="#495264",
-            hover_color="#394150",
+            bg="#495264",
+            hover="#394150",
+            padx=14,
+            pady=6,
             command=self._on_force_restore,
         )
         self.btn_restore_quick.grid(row=11, column=1, sticky="e", padx=14, pady=(18, 12))
         self._device_action_buttons.extend([self.btn_start, self.btn_restore_quick])
 
     def _build_device_tab(self) -> None:
-        top = ctk.CTkFrame(self.tab_device)
+        panel_bg = "#232833"
+        top = tk.Frame(self.tab_device, bg=panel_bg, highlightthickness=1, highlightbackground="#2e3544", bd=0)
         top.pack(fill="x", padx=8, pady=8)
 
-        ctk.CTkButton(top, text="Refresh Status", width=130, command=self._refresh_status_async).pack(
+        self._mk_button(top, text="Refresh Status", command=self._refresh_status_async).pack(
             side="left", padx=(10, 6), pady=10
         )
-        self.btn_enable_adb = ctk.CTkButton(
+        self.btn_enable_adb = self._mk_button(
             top,
             text="Enable ADB Session",
-            fg_color="#1f7a4c",
-            hover_color="#17613b",
+            bg="#1f7a4c",
+            hover="#17613b",
             command=self._on_enable_adb,
         )
         self.btn_enable_adb.pack(side="left", padx=6, pady=10)
         self._device_action_buttons.append(self.btn_enable_adb)
-        ctk.CTkButton(
+        self._mk_button(
             top,
             text="Assign RNDIS IP (192.168.60.1)",
-            fg_color="#3a506b",
+            bg="#3a506b",
+            hover="#2e4057",
             command=self._on_assign_rndis,
         ).pack(side="left", padx=6, pady=10)
-        ctk.CTkButton(
+        self._mk_button(
             top,
             text="Pull Device Logs",
-            fg_color="#3a506b",
+            bg="#3a506b",
+            hover="#2e4057",
             command=self._on_pull_device_logs,
         ).pack(side="left", padx=6, pady=10)
-        self.btn_restore_dev = ctk.CTkButton(
+        self.btn_restore_dev = self._mk_button(
             top,
             text="Force Restore Stock UI",
-            fg_color="#b33939",
-            hover_color="#8f2929",
+            bg="#b33939",
+            hover="#8f2929",
             command=self._on_force_restore,
         )
         self.btn_restore_dev.pack(side="right", padx=10, pady=10)
         self._device_action_buttons.append(self.btn_restore_dev)
 
-        self.txt_status = ctk.CTkTextbox(self.tab_device, height=190, font=ctk.CTkFont(family="Consolas", size=12))
-        self.txt_status.pack(fill="x", padx=8, pady=(0, 8))
+        self.txt_status = self._make_textbox(self.tab_device, height_lines=10, font_size=10, expand=False)
 
-        paths_frame = ctk.CTkFrame(self.tab_device)
+        paths_frame = tk.Frame(self.tab_device, bg=panel_bg, highlightthickness=1, highlightbackground="#2e3544", bd=0)
         paths_frame.pack(fill="x", padx=8, pady=(0, 8))
         paths_frame.grid_columnconfigure(1, weight=1)
 
@@ -290,114 +448,174 @@ class OpenN3DisplayApp(ctk.CTk):
         self.var_opendji = tk.StringVar()
         self.var_backup = tk.StringVar()
 
-        self._row_path(paths_frame, 0, "FFmpeg Binary", self.var_ffmpeg, is_dir=False)
-        self._row_path(paths_frame, 1, "ADB Binary", self.var_adb, is_dir=False)
-        self._row_path(paths_frame, 2, "OpenDJI Repo Dir", self.var_opendji, is_dir=True)
-        self._row_path(paths_frame, 3, "Backup Dir (vendor.img)", self.var_backup, is_dir=True)
+        self._row_path(paths_frame, 0, "FFmpeg Binary", self.var_ffmpeg, is_dir=False, bg=panel_bg)
+        self._row_path(paths_frame, 1, "ADB Binary", self.var_adb, is_dir=False, bg=panel_bg)
+        self._row_path(paths_frame, 2, "OpenDJI Repo Dir", self.var_opendji, is_dir=True, bg=panel_bg)
+        self._row_path(paths_frame, 3, "Backup Dir (vendor.img)", self.var_backup, is_dir=True, bg=panel_bg)
 
-        self.txt_dev_logs = ctk.CTkTextbox(self.tab_device, font=ctk.CTkFont(family="Consolas", size=11))
-        self.txt_dev_logs.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+        self.txt_dev_logs = self._make_textbox(self.tab_device, height_lines=12, font_size=9, expand=True)
 
     def _build_mod_tab(self) -> None:
-        warn = ctk.CTkFrame(self.tab_mod, fg_color="#3b2618", border_width=1, border_color="#9e5a23")
+        panel_bg = "#232833"
+        warn_bg = "#3b2618"
+        warn = tk.Frame(self.tab_mod, bg=warn_bg, highlightthickness=1, highlightbackground="#9e5a23", bd=0)
         warn.pack(fill="x", padx=8, pady=8)
-        ctk.CTkLabel(
+        tk.Label(
             warn,
             text=(
                 "SAFETY NOTICE: Installing or removing /vendor/mod_pc_display_exp.so remounts /vendor rw briefly "
                 "using OpenDJI's atomic temp->sync->rename->chmod->md5->ro protocol. Never touch stock files or "
                 "disconnect USB during a write. Always keep verified vendor.img backups."
             ),
-            wraplength=920,
+            bg=warn_bg,
+            fg="#ffdcb8",
+            font=("Segoe UI", 9),
+            wraplength=880,
             justify="left",
-            text_color="#ffdcb8",
-        ).pack(padx=12, pady=10)
+        ).pack(padx=12, pady=10, anchor="w")
 
-        btns = ctk.CTkFrame(self.tab_mod)
+        btns = tk.Frame(self.tab_mod, bg=panel_bg, highlightthickness=1, highlightbackground="#2e3544", bd=0)
         btns.pack(fill="x", padx=8, pady=(0, 8))
 
-        ctk.CTkButton(btns, text="Run Pre-Flight Check", width=155, command=self._on_preflight).pack(
+        self._mk_button(btns, text="Run Pre-Flight Check", command=self._on_preflight).pack(
             side="left", padx=(10, 6), pady=10
         )
-        self.btn_backup_vendor = ctk.CTkButton(
+        self.btn_backup_vendor = self._mk_button(
             btns,
             text="Backup /vendor",
-            fg_color="#2d5f73",
-            width=135,
+            bg="#2d5f73",
+            hover="#234c5c",
             command=self._on_backup_vendor,
         )
         self.btn_backup_vendor.pack(side="left", padx=6, pady=10)
         self._device_action_buttons.append(self.btn_backup_vendor)
-        self.btn_install_mod = ctk.CTkButton(
+        self.btn_install_mod = self._mk_button(
             btns,
             text="Install / Verify Mod",
-            fg_color="#1f7a4c",
-            hover_color="#17613b",
-            width=165,
+            bg="#1f7a4c",
+            hover="#17613b",
             command=self._on_install_mod,
         )
         self.btn_install_mod.pack(side="left", padx=6, pady=10)
-        self.btn_sync_launcher = ctk.CTkButton(
+        self.btn_sync_launcher = self._mk_button(
             btns,
             text="Sync Launcher",
-            fg_color="#3a506b",
-            width=125,
+            bg="#3a506b",
+            hover="#2e4057",
             command=self._on_sync_launcher,
         )
         self.btn_sync_launcher.pack(side="left", padx=6, pady=10)
-        self.btn_remove_mod = ctk.CTkButton(
+        self.btn_remove_mod = self._mk_button(
             btns,
             text="Remove Experimental Mod",
-            fg_color="#b33939",
-            hover_color="#8f2929",
-            width=190,
+            bg="#b33939",
+            hover="#8f2929",
             command=self._on_remove_mod,
         )
         self.btn_remove_mod.pack(side="right", padx=10, pady=10)
         self._device_action_buttons.extend([self.btn_install_mod, self.btn_sync_launcher, self.btn_remove_mod])
 
-        self.txt_mod = ctk.CTkTextbox(self.tab_mod, font=ctk.CTkFont(family="Consolas", size=12))
-        self.txt_mod.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+        self.txt_mod = self._make_textbox(self.tab_mod, height_lines=16, font_size=10, expand=True)
 
     def _build_logs_tab(self) -> None:
-        bar = ctk.CTkFrame(self.tab_logs)
+        panel_bg = "#232833"
+        bar = tk.Frame(self.tab_logs, bg=panel_bg, highlightthickness=1, highlightbackground="#2e3544", bd=0)
         bar.pack(fill="x", padx=8, pady=8)
-        ctk.CTkButton(bar, text="Clear Logs", width=110, command=lambda: self.txt_logs.delete("1.0", "end")).pack(
-            side="right", padx=10, pady=8
-        )
-        self.txt_logs = ctk.CTkTextbox(self.tab_logs, font=ctk.CTkFont(family="Consolas", size=11))
-        self.txt_logs.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+        self._mk_button(
+            bar, text="Clear Logs", command=lambda: self.txt_logs.delete("1.0", "end")
+        ).pack(side="right", padx=10, pady=8)
+        self.txt_logs = self._make_textbox(self.tab_logs, height_lines=20, font_size=9, expand=True)
 
     # ------------------------------------------------------------ Helpers --
 
-    def _stat_card(self, parent, col: int, label: str, initial: str) -> ctk.CTkLabel:
-        card = ctk.CTkFrame(parent)
+    def _make_textbox(self, parent: tk.Misc, *, height_lines: int, font_size: int, expand: bool) -> tk.Text:
+        wrap = tk.Frame(parent, bg="#14171d", highlightthickness=1, highlightbackground="#2e3544", bd=0)
+        wrap.pack(fill="both" if expand else "x", expand=expand, padx=8, pady=(0, 8))
+        txt = tk.Text(
+            wrap,
+            height=height_lines,
+            bg="#14171d",
+            fg="#dce4ee",
+            insertbackground="#dce4ee",
+            selectbackground="#1f6aa5",
+            font=("Consolas", font_size),
+            relief="flat",
+            borderwidth=0,
+            padx=8,
+            pady=6,
+            wrap="word",
+        )
+        sb = tk.Scrollbar(wrap, orient="vertical", command=txt.yview)
+        txt.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        txt.pack(side="left", fill="both", expand=True)
+        return txt
+
+    def _stat_card(self, parent: tk.Misc, col: int, label: str, initial: str) -> tk.Label:
+        card_bg = "#232833"
+        card = tk.Frame(parent, bg=card_bg, highlightthickness=1, highlightbackground="#2e3544", bd=0)
         card.grid(row=0, column=col, sticky="ew", padx=5)
-        ctk.CTkLabel(card, text=label, font=ctk.CTkFont(size=11), text_color="#9aa4b2").pack(
+        tk.Label(card, text=label, bg=card_bg, fg="#9aa4b2", font=("Segoe UI", 9)).pack(
             anchor="w", padx=12, pady=(8, 0)
         )
-        val = ctk.CTkLabel(card, text=initial, font=ctk.CTkFont(size=20, weight="bold"))
+        val = tk.Label(card, text=initial, bg=card_bg, fg="#f0f4f8", font=("Segoe UI", 16, "bold"))
         val.pack(anchor="w", padx=12, pady=(2, 10))
         return val
 
-    def _row_entry(self, parent, row: int, label: str, var: tk.StringVar) -> None:
-        ctk.CTkLabel(parent, text=label).grid(row=row, column=0, sticky="w", padx=14, pady=4)
-        ctk.CTkEntry(parent, textvariable=var).grid(row=row, column=1, sticky="ew", padx=14, pady=4)
+    def _row_entry(self, parent: tk.Misc, row: int, label: str, var: tk.StringVar, *, bg: str) -> None:
+        tk.Label(parent, text=label, bg=bg, fg="#dce4ee", font=("Segoe UI", 10)).grid(
+            row=row, column=0, sticky="w", padx=14, pady=4
+        )
+        tk.Entry(
+            parent,
+            textvariable=var,
+            width=26,
+            bg="#15181e",
+            fg="#f0f4f8",
+            insertbackground="#f0f4f8",
+            relief="flat",
+            highlightthickness=1,
+            highlightbackground="#3a4354",
+            highlightcolor="#1f6aa5",
+            font=("Segoe UI", 10),
+        ).grid(row=row, column=1, sticky="ew", padx=14, pady=4, ipady=3)
 
-    def _row_combo(self, parent, row: int, label: str, var: tk.StringVar, values: list[str]) -> None:
-        ctk.CTkLabel(parent, text=label).grid(row=row, column=0, sticky="w", padx=14, pady=4)
-        ctk.CTkComboBox(parent, variable=var, values=values).grid(row=row, column=1, sticky="ew", padx=14, pady=4)
+    def _row_combo(self, parent: tk.Misc, row: int, label: str, var: tk.StringVar, values: list[str], *, bg: str) -> None:
+        tk.Label(parent, text=label, bg=bg, fg="#dce4ee", font=("Segoe UI", 10)).grid(
+            row=row, column=0, sticky="w", padx=14, pady=4
+        )
+        ttk.Combobox(
+            parent,
+            textvariable=var,
+            values=values,
+            width=22,
+            style="Dark.TCombobox",
+            font=("Segoe UI", 9),
+        ).grid(row=row, column=1, sticky="ew", padx=14, pady=4)
 
-    def _row_path(self, parent, row: int, label: str, var: tk.StringVar, is_dir: bool) -> None:
-        ctk.CTkLabel(parent, text=label).grid(row=row, column=0, sticky="w", padx=10, pady=4)
-        ctk.CTkEntry(parent, textvariable=var).grid(row=row, column=1, sticky="ew", padx=6, pady=4)
+    def _row_path(self, parent: tk.Misc, row: int, label: str, var: tk.StringVar, *, is_dir: bool, bg: str) -> None:
+        tk.Label(parent, text=label, bg=bg, fg="#dce4ee", font=("Segoe UI", 10)).grid(
+            row=row, column=0, sticky="w", padx=10, pady=4
+        )
+        tk.Entry(
+            parent,
+            textvariable=var,
+            bg="#15181e",
+            fg="#f0f4f8",
+            insertbackground="#f0f4f8",
+            relief="flat",
+            highlightthickness=1,
+            highlightbackground="#3a4354",
+            highlightcolor="#1f6aa5",
+            font=("Segoe UI", 9),
+        ).grid(row=row, column=1, sticky="ew", padx=6, pady=4, ipady=3)
 
         def browse() -> None:
             p = filedialog.askdirectory() if is_dir else filedialog.askopenfilename()
             if p:
                 var.set(p)
 
-        ctk.CTkButton(parent, text="Browse", width=75, command=browse).grid(row=row, column=2, padx=10, pady=4)
+        self._mk_button(parent, text="Browse", padx=12, pady=4, command=browse).grid(row=row, column=2, padx=10, pady=4)
 
     def _log(self, msg: str) -> None:
         ts = datetime.now().strftime("%H:%M:%S")
@@ -425,9 +643,30 @@ class OpenN3DisplayApp(ctk.CTk):
     def _on_root_configure(self, event: tk.Event) -> None:
         if event.widget is self:
             sz = (event.width, event.height)
+            if self._last_win_size == (0, 0):
+                self._last_win_size = sz
+                return
             if sz != self._last_win_size:
                 self._last_win_size = sz
-                self._resizing_until = time.monotonic() + 0.15
+                self._resizing_until = time.monotonic() + 0.18
+                if not self._resize_hidden:
+                    self._resize_hidden = True
+                    self._tab_container.pack_forget()
+                    self._resize_placeholder.pack(fill="both", expand=True)
+                if self._resize_restore_id is not None:
+                    try:
+                        self.after_cancel(self._resize_restore_id)
+                    except tk.TclError:
+                        pass
+                self._resize_restore_id = self.after(120, self._finish_resize)
+
+    def _finish_resize(self) -> None:
+        self._resize_restore_id = None
+        if self._closing or not self._resize_hidden:
+            return
+        self._resize_hidden = False
+        self._resize_placeholder.pack_forget()
+        self._tab_container.pack(fill="both", expand=True)
 
     def _drain_queues(self) -> None:
         if self._closing:
@@ -541,7 +780,7 @@ class OpenN3DisplayApp(ctk.CTk):
         self._set_device_ops_enabled(not active)
         self.btn_stop.configure(state="normal" if active else "disabled")
         color = "#1f7a4c" if label == "STREAMING" else ("#b07d2b" if active else "#2a3140")
-        self.badge_status.configure(text=label, fg_color=color)
+        self.badge_status.configure(text=label, bg=color)
 
     def _on_start_stream(self) -> None:
         if not self._op_lock.acquire(blocking=False):
@@ -604,7 +843,7 @@ class OpenN3DisplayApp(ctk.CTk):
             messagebox.showinfo("Operation in Progress", "Wait for the active device operation to finish first.")
             return
         self._set_device_ops_enabled(False)
-        self.badge_status.configure(text=badge, fg_color="#b07d2b")
+        self.badge_status.configure(text=badge, bg="#b07d2b")
 
         def wrapper() -> None:
             try:
@@ -616,7 +855,7 @@ class OpenN3DisplayApp(ctk.CTk):
                 self._op_lock.release()
                 self._safe_after(0, lambda: (
                     self._set_device_ops_enabled(True),
-                    self.badge_status.configure(text="IDLE", fg_color="#2a3140"),
+                    self.badge_status.configure(text="IDLE", bg="#2a3140"),
                 ))
                 self._safe_after(100, self._refresh_status_async)
 
@@ -773,7 +1012,7 @@ class OpenN3DisplayApp(ctk.CTk):
         self._run_serialized_device_op("REMOVING MOD...", work)
 
     @staticmethod
-    def _set_textbox(widget: ctk.CTkTextbox, text: str) -> None:
+    def _set_textbox(widget: tk.Text, text: str) -> None:
         widget.delete("1.0", "end")
         widget.insert("1.0", text)
 
