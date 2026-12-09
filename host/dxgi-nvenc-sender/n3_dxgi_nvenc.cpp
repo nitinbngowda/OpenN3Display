@@ -16,6 +16,7 @@
 #include <d3d11.h>
 #include <dxgi1_5.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <csignal>
@@ -24,6 +25,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <vector>
 
 #include "nvEncodeAPI.h"
 
@@ -98,8 +100,17 @@ struct DxgiNvenc {
 
     ID3D11Texture2D* enc_tex = nullptr;
     ID3D11Texture2D* vp_in_tex = nullptr;
+    ID3D11Texture2D* cur_stage = nullptr; // tiny 128x128 staging for cursor readback in dGPU mode
     DXGI_FORMAT enc_fmt = DXGI_FORMAT_NV12;
     NV_ENC_BUFFER_FORMAT nv_fmt = NV_ENC_BUFFER_FORMAT_NV12;
+
+    // Hardware mouse cursor state from IDXGIOutputDuplication
+    bool ptr_visible = false;
+    int ptr_x = 0;
+    int ptr_y = 0;
+    DXGI_OUTDUPL_POINTER_SHAPE_INFO ptr_info{};
+    std::vector<uint8_t> ptr_shape;
+    std::vector<uint8_t> cur_patch;
 
     HMODULE nv_dll = nullptr;
     NV_ENCODE_API_FUNCTION_LIST nv{};
@@ -131,6 +142,7 @@ struct DxgiNvenc {
         safe_release(vpenum);
         safe_release(vctx);
         safe_release(vdev);
+        safe_release(cur_stage);
         safe_release(vp_in_tex);
         safe_release(enc_tex);
         safe_release(nv_upload);
@@ -459,6 +471,87 @@ struct DxgiNvenc {
         return true;
     }
 
+    void update_pointer(const DXGI_OUTDUPL_FRAME_INFO& fi) {
+        if (fi.LastMouseUpdateTime.QuadPart != 0) {
+            ptr_visible = (fi.PointerPosition.Visible != FALSE);
+            ptr_x = fi.PointerPosition.Position.x;
+            ptr_y = fi.PointerPosition.Position.y;
+        }
+        if (fi.PointerShapeBufferSize > 0) {
+            ptr_shape.resize(fi.PointerShapeBufferSize);
+            UINT req = 0;
+            if (FAILED(dupl->GetFramePointerShape(
+                    fi.PointerShapeBufferSize, ptr_shape.data(), &req, &ptr_info))) {
+                ptr_shape.clear();
+            }
+        }
+    }
+
+    void composite_cursor_patch(uint8_t* dst, int pw, int ph, int ox, int oy) const {
+        const int cw = static_cast<int>(ptr_info.Width);
+        const int ch = (ptr_info.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME)
+                           ? static_cast<int>(ptr_info.Height / 2)
+                           : static_cast<int>(ptr_info.Height);
+        const int pitch = static_cast<int>(ptr_info.Pitch);
+        if (cw <= 0 || ch <= 0 || pitch <= 0) return;
+
+        for (int row = 0; row < ph; ++row) {
+            const int sy = oy + row;
+            if (sy < 0 || sy >= ch) continue;
+            uint8_t* drow = dst + static_cast<size_t>(row) * static_cast<size_t>(pw) * 4u;
+            for (int col = 0; col < pw; ++col) {
+                const int sx = ox + col;
+                if (sx < 0 || sx >= cw) continue;
+                uint8_t* dp = drow + static_cast<size_t>(col) * 4u;
+
+                if (ptr_info.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME) {
+                    const size_t and_off = static_cast<size_t>(sy) * static_cast<size_t>(pitch) + static_cast<size_t>(sx / 8);
+                    const size_t xor_off = static_cast<size_t>(sy + ch) * static_cast<size_t>(pitch) + static_cast<size_t>(sx / 8);
+                    if (xor_off >= ptr_shape.size()) continue;
+                    const uint8_t bit = static_cast<uint8_t>(0x80u >> (sx & 7));
+                    const bool and_b = (ptr_shape[and_off] & bit) != 0;
+                    const bool xor_b = (ptr_shape[xor_off] & bit) != 0;
+                    if (!and_b && !xor_b) {
+                        dp[0] = 0; dp[1] = 0; dp[2] = 0; dp[3] = 255;
+                    } else if (!and_b && xor_b) {
+                        dp[0] = 255; dp[1] = 255; dp[2] = 255; dp[3] = 255;
+                    } else if (and_b && xor_b) {
+                        dp[0] ^= 255; dp[1] ^= 255; dp[2] ^= 255;
+                    }
+                } else if (ptr_info.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR) {
+                    const size_t off = static_cast<size_t>(sy) * static_cast<size_t>(pitch) + static_cast<size_t>(sx) * 4u;
+                    if (off + 3 >= ptr_shape.size()) continue;
+                    const uint32_t a = ptr_shape[off + 3];
+                    if (a == 255) {
+                        dp[0] = ptr_shape[off + 0];
+                        dp[1] = ptr_shape[off + 1];
+                        dp[2] = ptr_shape[off + 2];
+                        dp[3] = 255;
+                    } else if (a > 0) {
+                        const uint32_t inv = 255u - a;
+                        dp[0] = static_cast<uint8_t>((ptr_shape[off + 0] * a + dp[0] * inv) / 255u);
+                        dp[1] = static_cast<uint8_t>((ptr_shape[off + 1] * a + dp[1] * inv) / 255u);
+                        dp[2] = static_cast<uint8_t>((ptr_shape[off + 2] * a + dp[2] * inv) / 255u);
+                        dp[3] = 255;
+                    }
+                } else if (ptr_info.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR) {
+                    const size_t off = static_cast<size_t>(sy) * static_cast<size_t>(pitch) + static_cast<size_t>(sx) * 4u;
+                    if (off + 3 >= ptr_shape.size()) continue;
+                    if (ptr_shape[off + 3] != 0) {
+                        dp[0] ^= ptr_shape[off + 0];
+                        dp[1] ^= ptr_shape[off + 1];
+                        dp[2] ^= ptr_shape[off + 2];
+                    } else {
+                        dp[0] = ptr_shape[off + 0];
+                        dp[1] = ptr_shape[off + 1];
+                        dp[2] = ptr_shape[off + 2];
+                        dp[3] = 255;
+                    }
+                }
+            }
+        }
+    }
+
     bool convert_to_enc_tex(ID3D11Texture2D* desktop_tex) {
         ID3D11Texture2D* nv_src = desktop_tex;
         if (dual_adapter) {
@@ -468,8 +561,98 @@ struct DxgiNvenc {
                 return false;
             }
             ctx->UpdateSubresource(nv_upload, 0, nullptr, mapped.pData, mapped.RowPitch, 0);
+
+            if (ptr_visible && !ptr_shape.empty()) {
+                const int cw = static_cast<int>(ptr_info.Width);
+                const int ch = (ptr_info.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME)
+                                   ? static_cast<int>(ptr_info.Height / 2)
+                                   : static_cast<int>(ptr_info.Height);
+                const int x0 = std::max(0, ptr_x);
+                const int y0 = std::max(0, ptr_y);
+                const int x1 = std::min(static_cast<int>(src_w), ptr_x + cw);
+                const int y1 = std::min(static_cast<int>(src_h), ptr_y + ch);
+                if (x1 > x0 && y1 > y0) {
+                    const int pw = x1 - x0;
+                    const int ph = y1 - y0;
+                    cur_patch.resize(static_cast<size_t>(pw) * static_cast<size_t>(ph) * 4u);
+                    const auto* src_bytes = static_cast<const uint8_t*>(mapped.pData);
+                    for (int r = 0; r < ph; ++r) {
+                        std::memcpy(
+                            cur_patch.data() + static_cast<size_t>(r) * static_cast<size_t>(pw) * 4u,
+                            src_bytes + static_cast<size_t>(y0 + r) * mapped.RowPitch + static_cast<size_t>(x0) * 4u,
+                            static_cast<size_t>(pw) * 4u);
+                    }
+                    composite_cursor_patch(cur_patch.data(), pw, ph, x0 - ptr_x, y0 - ptr_y);
+                    D3D11_BOX box{};
+                    box.left = static_cast<UINT>(x0);
+                    box.top = static_cast<UINT>(y0);
+                    box.right = static_cast<UINT>(x1);
+                    box.bottom = static_cast<UINT>(y1);
+                    box.front = 0;
+                    box.back = 1;
+                    ctx->UpdateSubresource(nv_upload, 0, &box, cur_patch.data(), static_cast<UINT>(pw * 4), 0);
+                }
+            }
             cap_ctx->Unmap(cap_stage, 0);
             nv_src = nv_upload;
+        } else if (ptr_visible && !ptr_shape.empty()) {
+            // Single-adapter dGPU zero-copy path: copy desktop to vp_in_tex + blend tiny cursor sub-rect
+            if (!vp_in_tex) {
+                D3D11_TEXTURE2D_DESC d{};
+                desktop_tex->GetDesc(&d);
+                d.Usage = D3D11_USAGE_DEFAULT;
+                d.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+                d.CPUAccessFlags = 0;
+                d.MiscFlags = 0;
+                if (FAILED(dev->CreateTexture2D(&d, nullptr, &vp_in_tex)) || !vp_in_tex) {
+                    return false;
+                }
+            }
+            ctx->CopyResource(vp_in_tex, desktop_tex);
+            const int cw = static_cast<int>(ptr_info.Width);
+            const int ch = (ptr_info.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME)
+                               ? static_cast<int>(ptr_info.Height / 2)
+                               : static_cast<int>(ptr_info.Height);
+            const int x0 = std::max(0, ptr_x);
+            const int y0 = std::max(0, ptr_y);
+            const int x1 = std::min(static_cast<int>(src_w), ptr_x + cw);
+            const int y1 = std::min(static_cast<int>(src_h), ptr_y + ch);
+            const int pw = x1 - x0;
+            const int ph = y1 - y0;
+            if (pw > 0 && ph > 0 && pw <= 128 && ph <= 128) {
+                if (!cur_stage) {
+                    D3D11_TEXTURE2D_DESC csd{};
+                    csd.Width = 128;
+                    csd.Height = 128;
+                    csd.MipLevels = 1;
+                    csd.ArraySize = 1;
+                    csd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+                    csd.SampleDesc.Count = 1;
+                    csd.Usage = D3D11_USAGE_STAGING;
+                    csd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                    dev->CreateTexture2D(&csd, nullptr, &cur_stage);
+                }
+                if (cur_stage) {
+                    D3D11_BOX sbox{static_cast<UINT>(x0), static_cast<UINT>(y0), 0,
+                                   static_cast<UINT>(x1), static_cast<UINT>(y1), 1};
+                    ctx->CopySubresourceRegion(cur_stage, 0, 0, 0, 0, vp_in_tex, 0, &sbox);
+                    D3D11_MAPPED_SUBRESOURCE cm{};
+                    if (SUCCEEDED(ctx->Map(cur_stage, 0, D3D11_MAP_READ, 0, &cm))) {
+                        cur_patch.resize(static_cast<size_t>(pw) * static_cast<size_t>(ph) * 4u);
+                        const auto* sb = static_cast<const uint8_t*>(cm.pData);
+                        for (int r = 0; r < ph; ++r) {
+                            std::memcpy(
+                                cur_patch.data() + static_cast<size_t>(r) * static_cast<size_t>(pw) * 4u,
+                                sb + static_cast<size_t>(r) * cm.RowPitch,
+                                static_cast<size_t>(pw) * 4u);
+                        }
+                        ctx->Unmap(cur_stage, 0);
+                        composite_cursor_patch(cur_patch.data(), pw, ph, x0 - ptr_x, y0 - ptr_y);
+                        ctx->UpdateSubresource(vp_in_tex, 0, &sbox, cur_patch.data(), static_cast<UINT>(pw * 4), 0);
+                    }
+                }
+            }
+            nv_src = vp_in_tex;
         }
 
         if (vp_out_view && vdev && vctx && vpenum && vproc) {
@@ -710,6 +893,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "AcquireNextFrame failed: 0x%08lx\n", static_cast<unsigned long>(hr));
             break;
         } else {
+            pipe.update_pointer(fi);
             ID3D11Texture2D* desk_tex = nullptr;
             if (SUCCEEDED(desk_res->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&desk_tex))) && desk_tex) {
                 if (pipe.convert_to_enc_tex(desk_tex)) {
