@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# PyInstaller / Packaging
+build/
+dist/
+*.spec
+
+# Runtime logs & captures
+*.csv
+*.log
+*.h264
+fast_err.log
+
+# IDE / OS
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store

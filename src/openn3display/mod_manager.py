@@ -1,0 +1,222 @@
+"""Safe pre-flight, backup verification, atomic install, and removal for `/vendor/mod_pc_display_exp.so`."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import hashlib
+import json
+from pathlib import Path
+import sys
+from typing import Callable
+
+from .config import StreamConfig
+from .device import DeviceController, DeviceStatus
+from .paths import bundled_mod_so
+
+REMOTE_EXP_SO = "/vendor/mod_pc_display_exp.so"
+
+
+@dataclass
+class PreflightResult:
+    ok: bool
+    status: DeviceStatus
+    local_mod_md5: str
+    local_mod_bytes: int
+    backups_ok: bool
+    backup_details: str
+    warnings: list[str]
+    blockers: list[str]
+
+
+def file_md5(path: Path) -> str:
+    h = hashlib.md5()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def verify_vendor_backups(backup_dir: str) -> tuple[bool, str]:
+    """Verify `vendor.img` and `vendor_2.img` against `manifest.json` SHA-256 digests."""
+    bdir = Path(backup_dir)
+    manifest_path = bdir / "manifest.json"
+    if not manifest_path.is_file():
+        return False, f"manifest.json not found in {bdir}"
+
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return False, f"Failed reading manifest.json: {exc}"
+
+    parts = manifest.get("partitions", manifest)
+    checked: list[str] = []
+    for name in ("vendor", "vendor_2"):
+        img = bdir / f"{name}.img"
+        if not img.is_file():
+            return False, f"Missing backup image: {img}"
+        expected = None
+        if isinstance(parts, dict) and name in parts:
+            entry = parts[name]
+            expected = entry.get("sha256") if isinstance(entry, dict) else None
+        elif isinstance(parts, list):
+            for entry in parts:
+                if isinstance(entry, dict) and entry.get("name") == name:
+                    expected = entry.get("sha256")
+                    break
+        if not expected:
+            return False, f"No sha256 for '{name}' in manifest.json"
+        actual = file_sha256(img)
+        if actual.lower() != expected.lower():
+            return False, f"SHA-256 mismatch for {img.name}: expected {expected[:12]} got {actual[:12]}"
+        checked.append(f"{img.name}=OK")
+    return True, ", ".join(checked)
+
+
+class ModManager:
+    """Handles safe installation, verification, and removal of the experimental N3 display mod."""
+
+    def __init__(self, cfg: StreamConfig, on_log: Callable[[str], None] | None = None) -> None:
+        self.cfg = cfg
+        self.dev = DeviceController(cfg, on_log=on_log)
+        self.on_log = on_log
+
+    def _log(self, msg: str) -> None:
+        if self.on_log:
+            self.on_log(msg)
+
+    def preflight(self, require_battery_known: bool = False) -> PreflightResult:
+        st = self.dev.query_status()
+        local_so = bundled_mod_so()
+        warnings: list[str] = []
+        blockers: list[str] = []
+
+        if not local_so.is_file():
+            blockers.append(f"Bundled mod missing: {local_so}")
+            l_md5, l_bytes = "", 0
+        else:
+            l_md5 = file_md5(local_so)
+            l_bytes = local_so.stat().st_size
+
+        if not st.adb_ok:
+            blockers.append(f"ADB not connected: {st.error or 'no device'}")
+        if st.adb_ok and not st.stock_ui_up:
+            blockers.append(
+                f"Stock UI not up (prop={st.glasses_service_prop}, svc={st.init_svc_state}, mb={st.mailbox_0x1c00})"
+            )
+        if st.adb_ok and not st.vendor_is_ro:
+            blockers.append(f"/vendor is not mounted ro: {st.vendor_mount}")
+
+        if st.battery_percent is None:
+            msg = "Battery % not yet logged in system.log — verify >= 40% on the goggles display"
+            (blockers if require_battery_known else warnings).append(msg)
+        elif st.battery_percent < 40:
+            blockers.append(f"Goggles battery too low ({st.battery_percent}% < 40%)")
+
+        backups_ok, backup_details = verify_vendor_backups(self.cfg.backup_dir)
+        if not backups_ok:
+            blockers.append(f"Backup check failed: {backup_details}")
+
+        vp = Path(self.cfg.opendji_root) / "tools" / "root" / "vendor_push.py"
+        if not vp.is_file():
+            blockers.append(f"OpenDJI vendor_push.py not found at {vp}")
+
+        return PreflightResult(
+            ok=len(blockers) == 0,
+            status=st,
+            local_mod_md5=l_md5,
+            local_mod_bytes=l_bytes,
+            backups_ok=backups_ok,
+            backup_details=backup_details,
+            warnings=warnings,
+            blockers=blockers,
+        )
+
+    def install_experimental_mod(self) -> tuple[bool, str]:
+        """Atomically install `mod_pc_display_exp.so` to `/vendor/mod_pc_display_exp.so` and verify."""
+        pf = self.preflight(require_battery_known=False)
+        if not pf.ok:
+            return False, "Pre-flight blocked: " + "; ".join(pf.blockers)
+
+        before_stock = pf.status.stock_mod_md5
+        before_hook = pf.status.hook_mod_md5
+        local_so = bundled_mod_so()
+
+        tools_root = Path(self.cfg.opendji_root) / "tools" / "root"
+        if str(tools_root) not in sys.path:
+            sys.path.insert(0, str(tools_root))
+
+        import libusb_package
+        import usb.core
+        import vendor_push as vp  # type: ignore
+
+        backend = libusb_package.get_libusb1_backend()
+        orig_find = usb.core.find
+        orig_rce = vp.rce_cmd
+        usb.core.find = lambda *a, **kw: orig_find(*a, **{**kw, "backend": kw.get("backend") or backend})
+
+        def _win_rce(cmd: str, serial=None, timeout=60):
+            self.dev.adb("kill-server", timeout=15.0)
+            try:
+                return orig_rce(cmd, serial=serial, timeout=timeout)
+            finally:
+                self.dev.adb("start-server", timeout=20.0)
+
+        vp.rce_cmd = _win_rce
+        self._log(f"Pushing {local_so.name} ({pf.local_mod_bytes} B) -> {REMOTE_EXP_SO} via vendor_push.py...")
+        try:
+            vp.push(str(local_so), REMOTE_EXP_SO)
+        except SystemExit as exc:
+            self.dev.shell("mount -o remount,ro /vendor")
+            return False, f"vendor_push aborted: {exc}"
+        finally:
+            usb.core.find = orig_find
+            vp.rce_cmd = orig_rce
+
+        # Post-push verification
+        after = self.dev.query_status()
+        if not after.vendor_is_ro:
+            self.dev.shell("mount -o remount,ro /vendor")
+            return False, f"Post-push FAIL: /vendor not ro ({after.vendor_mount})"
+        if after.exp_mod_md5 != pf.local_mod_md5:
+            return False, f"Post-push FAIL: MD5 mismatch device={after.exp_mod_md5} host={pf.local_mod_md5}"
+        if before_stock and after.stock_mod_md5 != before_stock:
+            return False, "Post-push FAIL: stock mod_pc_display.so MD5 changed!"
+        if before_hook and after.hook_mod_md5 != before_hook:
+            return False, "Post-push FAIL: stock mod_display_hook.so MD5 changed!"
+
+        ok_sh, msg_sh = self.dev.sync_launcher_script()
+        if not ok_sh:
+            return False, f"Mod installed, but launcher sync failed: {msg_sh}"
+
+        self._log(f"Verified {REMOTE_EXP_SO} (md5={after.exp_mod_md5}), /vendor ro, stock mods intact.")
+        return True, f"Installed & verified {REMOTE_EXP_SO} (md5={after.exp_mod_md5})"
+
+    def remove_experimental_mod(self) -> tuple[bool, str]:
+        """Safely remove only `/vendor/mod_pc_display_exp.so` and remount `/vendor` read-only."""
+        self._log(f"Remounting /vendor rw to remove {REMOTE_EXP_SO}...")
+        r_rw = self.dev.shell("mount -o remount,rw /vendor")
+        if r_rw.returncode != 0:
+            return False, f"Failed remount rw: {r_rw.stderr or r_rw.stdout}"
+
+        try:
+            rc, err = self.dev.run_in_dji_services(f"rm -f {REMOTE_EXP_SO} && sync")
+            if rc != 0:
+                return False, f"Removal failed (rc={rc}): {err}"
+        finally:
+            self.dev.shell("mount -o remount,ro /vendor")
+
+        st = self.dev.query_status()
+        if not st.vendor_is_ro:
+            return False, f"/vendor failed to remount ro: {st.vendor_mount}"
+        if st.exp_mod_md5:
+            return False, f"{REMOTE_EXP_SO} still exists after removal"
+        self._log(f"Removed {REMOTE_EXP_SO}; /vendor verified ro.")
+        return True, f"Removed {REMOTE_EXP_SO} cleanly"

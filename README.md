@@ -1,0 +1,89 @@
+# OpenN3Display
+
+**Low-latency Windows desktop-to-DJI Goggles N3 (`ZV300`) display streamer for FPV simulator practice**, packaged as a standalone Windows desktop GUI (`.exe`) with a clean-room MIT-licensed on-device OpenMAX IL receiver.
+
+Measured end-to-end (**glass-to-glass**, filmed with a high-speed camera against a millisecond clock): **`38–52 ms`** at `1920×1080 @ 60 fps` over direct USB RNDIS (`192.168.60.1 → 192.168.60.2:5572`).
+
+---
+
+## Measured Latency Progression
+
+Every optimization in this project was measured empirically with a phone camera filming a millisecond clock next to the goggles display:
+
+| Stage / Variant | Host Pipeline | Device OMX Receiver | Glass-to-Glass Latency |
+|---|---|---|---|
+| **Baseline (A–B)** | `ddagrab → hwdownload → CPU scale + yuv420p` + CFR | Stock `/vendor/mod_pc_display.so` (`in=16`, `main=7`, `ts+=16666`) | `95–100 ms` |
+| **OMX Toggles Only (C–E)** | Same CPU filter + CFR | `DISABLE_REORDER=1`, `TCP_NODELAY=1`, `IN_BUF=4`, `SKIP_SUB=1` | `95–100 ms` |
+| **Step 1 — GPU Host (E + `d3d11-nvenc`)** | `ddagrab → hwupload_cuda,scale_cuda(nv12) → h264_nvenc ULL` (`-delay 0 -bf 0 -fps_mode vfr`) | Same Variant E | **`50–60 ms`** |
+| **Step 2 — OMX Tunnel & TS (F/G + `d3d11-nvenc`)** | Same GPU NVENC ULL + VFR | **`MAIN_BUF=4`, `IN_BUF=4`, `TS_MODE=real` (or `zero`)** | **`38–52 ms`** |
+| **Ultra-Low Buffer (I + `120 fps`)** | Same GPU NVENC ULL @ `120 fps` | `MAIN_BUF=3`, `IN_BUF=3`, `TS_MODE=real` | `~38–52 ms` (floor) |
+| **Intel QSV Zero-Copy (`qsv-zc`)** | `ddagrab → hwmap=qsv → vpp_qsv → h264_qsv` (`-async_depth 1 -bf 0`) | Variant F | `120+ ms` (internal QSV buffering) |
+
+> Why `38–52 ms` (~14 ms spread)? Two unsynchronized 60 Hz display scanouts (laptop + goggles) naturally beat in and out of phase by up to 1 frame (`16.67 ms`). For comparison, DJI's native O4 radio link is ~24–32 ms.
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    A["Windows Desktop (DXGI ddagrab)"] --> B["RTX GPU (hwupload_cuda + scale_cuda NV12)"]
+    B --> C["h264_nvenc ULL (-delay 0 -bf 0 -fps_mode vfr)"]
+    C --> D["Annex-B AUD Framer ([u32 LE len][AU])"]
+    D -->|"USB RNDIS TCP 192.168.60.2:5572 (0.10 ms write)"| E["mod_pc_display_exp.so (dji_services)"]
+    E --> F["OMX.dji.video_decoder.avc.vc8000d (in=4, reorder=off)"]
+    F -->|"OMX Tunnel (main_buf=4, real/zero TS)"| G["OMX.dji.iv_renderer.yuv.extra_blending"]
+    G --> H["N3 1080p60 Display"]
+```
+
+---
+
+## Features
+
+- **Standalone Windows GUI (`OpenN3Display.exe`)** built with CustomTkinter & PyInstaller:
+  - **Stream Control:** One-click Start / Stop, presets (`FPV Sim Low-Latency 38–52 ms`, `Ultra-Low Buffer`, `High Quality 20 Mbps`, `Stock Control`), encoder/FPS/bitrate/VBV/GOP controls, all OMX receiver toggles, and live FPS / Mbps / TCP send-duration telemetry.
+  - **Safe Auto-Restore:** Stopping the stream, closing the window, or hitting any error automatically restores the stock goggle UI (`setprop dji.glasses_service 1`) and verifies `init.svc.dji_glasses == running` + `@/duss/mb/0x1c00`.
+  - **Device & Diagnostics:** Live ADB, RNDIS ping, stock UI state, battery percentage, `/vendor` read-only mount check, mod MD5 checksums, one-click RNDIS IP assignment, and remote `pc-display.log` / `ui.out` viewer.
+  - **Mod Manager:** Pre-flight checks (battery `>= 40%`, `manifest.json` backup SHA-256 verification, `/vendor` `ro` check), explicit user confirmation, atomic `/vendor/mod_pc_display_exp.so` install, post-push verification, and one-click safe removal.
+- **Headless CLI** (`openn3display stream | status | restore | verify-backups`) for scripting and automation.
+- **Complete On-Device Source (`device/pc-display/`)**: MIT-licensed C source, OMX IL headers, host unit tests, NDK build script, and prebuilt verified `mod_pc_display_exp.so`.
+
+---
+
+## Quick Start
+
+### Option A — Download / Build the Windows `.exe`
+1. Complete the one-time prerequisites in [docs/SETUP.md](docs/SETUP.md) (N3 on firmware `01.00.0900` with OpenDJI ADB/RNDIS, Windows RNDIS IP `192.168.60.1`, FFmpeg installed).
+2. Run `OpenN3Display.exe` (or build it yourself with `.\build_exe.ps1`).
+3. Verify **ADB Connected** and **RNDIS PING OK** in the **Device & Diagnostics** tab.
+4. Click **Start Streaming** on the **Stream Control** tab. Click **Stop & Restore UI** when finished.
+
+### Option B — Run from Source
+```powershell
+git clone https://github.com/<your-username>/OpenN3Display.git
+cd OpenN3Display
+python -m pip install -r requirements.txt
+python -m pip install -e .
+python -m openn3display
+```
+
+### Build the Standalone `.exe`
+```powershell
+.\build_exe.ps1
+# Output: dist\OpenN3Display.exe
+```
+
+---
+
+## Documentation
+
+- [Setup & Installation Guide](docs/SETUP.md) — Step-by-step prerequisites, RNDIS setup, FFmpeg, and running the app.
+- [Research & Benchmark Notes](docs/RESEARCH.md) — Complete empirical findings, A–I test results, OMX `vc8000d`/`extra_blending`/`liveview` behavior, SELinux `dji_services` vs `su` constraints, startup sequencing fix, and Optimus DXGI GPU topology.
+- [Safety & Recovery](docs/SAFETY.md) — Strict safety rules, `/vendor` atomic write protocol, backup verification, and exact removal/recovery commands.
+- [References & Citations](docs/REFERENCES.md) — Full attribution and license matrix (`OpenDJI`, `E420Z` MIT docs, `tinkerglass`, `OpenG3`, `toolya`, `fuck-visor`, Khronos OpenMAX IL).
+
+---
+
+## License
+
+MIT License — see [LICENSE](LICENSE).

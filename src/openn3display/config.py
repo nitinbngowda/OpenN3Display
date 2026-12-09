@@ -1,0 +1,190 @@
+"""Configuration models and empirically tested streaming presets."""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+import json
+from pathlib import Path
+from typing import Literal
+
+EncoderMode = Literal["d3d11-nvenc", "nvenc-cpu", "qsv-zc", "testsrc2"]
+TimestampMode = Literal["real", "zero", "synthetic"]
+
+
+@dataclass
+class OmxConfig:
+    """Device-side OMX decoder/renderer toggles for mod_pc_display_exp.so."""
+
+    disable_reorder: bool = True
+    tcp_nodelay: bool = True
+    in_buf: int = 4
+    main_buf: int = 4
+    skip_sub: bool = True
+    ts_mode: TimestampMode = "real"
+
+    def to_env_args(self) -> list[str]:
+        """Build `KEY=VAL` arguments accepted by `run_pcd_exp.sh`."""
+        args: list[str] = []
+        if self.disable_reorder:
+            args.append("ODJI_PC_DISABLE_REORDER=1")
+        if self.tcp_nodelay:
+            args.append("ODJI_PC_TCP_NODELAY=1")
+        if 1 <= self.in_buf <= 16:
+            args.append(f"ODJI_PC_IN_BUF={self.in_buf}")
+        if 1 <= self.main_buf <= 16:
+            args.append(f"ODJI_PC_MAIN_BUF={self.main_buf}")
+        if self.skip_sub:
+            args.append("ODJI_PC_SKIP_SUB=1")
+        if self.ts_mode in ("real", "zero"):
+            args.append(f"ODJI_PC_TS_MODE={self.ts_mode}")
+        return args
+
+    def validate(self) -> None:
+        if not (3 <= self.in_buf <= 16):
+            raise ValueError("in_buf must be between 3 (VC8000D nBufferCountMin) and 16")
+        if not (3 <= self.main_buf <= 16):
+            raise ValueError("main_buf must be between 3 (sink/decoder min) and 16")
+        if self.ts_mode not in ("real", "zero", "synthetic"):
+            raise ValueError(f"Unsupported ts_mode: {self.ts_mode}")
+
+
+@dataclass
+class StreamConfig:
+    """End-to-end host capture, encoding, transport, and device configuration."""
+
+    host: str = "192.168.60.2"
+    port: int = 5572
+    encoder_mode: EncoderMode = "d3d11-nvenc"
+    fps: int = 60
+    width: int = 1920
+    height: int = 1080
+    bitrate: str = "12M"
+    bufsize: str = "400K"
+    gop: int = 120
+    dup_frames: bool = True
+    duration_sec: float = 0.0  # 0 = stream until stopped
+    listen_timeout_sec: int = 60
+    use_experimental_mod: bool = True
+    auto_start_device: bool = True
+    ffmpeg_path: str = ""
+    adb_path: str = ""
+    opendji_root: str = r"C:\Development\OpenDJI"
+    backup_dir: str = r"C:\n3-backup"
+    csv_log_path: str = ""
+    omx: OmxConfig = field(default_factory=OmxConfig)
+
+    def validate(self) -> None:
+        if not (1 <= self.port <= 65535):
+            raise ValueError(f"Invalid port: {self.port}")
+        if not (15 <= self.fps <= 240):
+            raise ValueError(f"Invalid fps: {self.fps}")
+        if self.width <= 0 or self.height <= 0 or (self.width % 2) or (self.height % 2):
+            raise ValueError("Width and height must be positive even integers")
+        if self.gop < 1:
+            raise ValueError("GOP must be >= 1")
+        if self.duration_sec < 0:
+            raise ValueError("duration_sec must be >= 0")
+        self.omx.validate()
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "StreamConfig":
+        raw = dict(data)
+        omx_raw = raw.pop("omx", {}) or {}
+        omx = OmxConfig(**{k: v for k, v in omx_raw.items() if k in OmxConfig.__dataclass_fields__})
+        valid = {k: v for k, v in raw.items() if k in cls.__dataclass_fields__}
+        return cls(**valid, omx=omx)
+
+
+PRESETS: dict[str, dict] = {
+    "FPV Sim Low-Latency (38-52 ms, Recommended)": {
+        "encoder_mode": "d3d11-nvenc",
+        "fps": 60,
+        "bitrate": "12M",
+        "bufsize": "400K",
+        "gop": 120,
+        "use_experimental_mod": True,
+        "omx": {
+            "disable_reorder": True,
+            "tcp_nodelay": True,
+            "in_buf": 4,
+            "main_buf": 4,
+            "skip_sub": True,
+            "ts_mode": "real",
+        },
+    },
+    "FPV Sim Ultra-Low Buffer (MAIN_BUF=3)": {
+        "encoder_mode": "d3d11-nvenc",
+        "fps": 60,
+        "bitrate": "10M",
+        "bufsize": "300K",
+        "gop": 120,
+        "use_experimental_mod": True,
+        "omx": {
+            "disable_reorder": True,
+            "tcp_nodelay": True,
+            "in_buf": 3,
+            "main_buf": 3,
+            "skip_sub": True,
+            "ts_mode": "real",
+        },
+    },
+    "High Quality Desktop (20 Mbps)": {
+        "encoder_mode": "d3d11-nvenc",
+        "fps": 60,
+        "bitrate": "20M",
+        "bufsize": "700K",
+        "gop": 120,
+        "use_experimental_mod": True,
+        "omx": {
+            "disable_reorder": True,
+            "tcp_nodelay": True,
+            "in_buf": 4,
+            "main_buf": 4,
+            "skip_sub": True,
+            "ts_mode": "real",
+        },
+    },
+    "Stock OpenDJI Mod (Control)": {
+        "encoder_mode": "d3d11-nvenc",
+        "fps": 60,
+        "bitrate": "6M",
+        "bufsize": "300K",
+        "gop": 120,
+        "use_experimental_mod": False,
+        "omx": {
+            "disable_reorder": False,
+            "tcp_nodelay": False,
+            "in_buf": 16,
+            "main_buf": 7,
+            "skip_sub": False,
+            "ts_mode": "synthetic",
+        },
+    },
+}
+
+
+def settings_file_path() -> Path:
+    base = Path.home() / ".openn3display"
+    base.mkdir(parents=True, exist_ok=True)
+    return base / "settings.json"
+
+
+def save_settings(cfg: StreamConfig, path: Path | None = None) -> Path:
+    target = path or settings_file_path()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(cfg.to_dict(), indent=2), encoding="utf-8")
+    return target
+
+
+def load_settings(path: Path | None = None) -> StreamConfig:
+    target = path or settings_file_path()
+    if not target.is_file():
+        return StreamConfig()
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+        return StreamConfig.from_dict(data)
+    except Exception:
+        return StreamConfig()

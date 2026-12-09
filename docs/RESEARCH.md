@@ -1,0 +1,76 @@
+# Research, Architecture & Empirical Benchmark Findings
+
+This document records the complete engineering investigation conducted on **DJI Goggles N3 (`e3t_zv300`, firmware `01.00.0900`)** and a **Windows 11 Optimus laptop (Intel Graphics + NVIDIA GeForce RTX 5050 Laptop GPU, 2560×1440 @ 144 Hz)** that reduced glass-to-glass streaming latency from **`95–100 ms`** down to **`38–52 ms`**.
+
+---
+
+## 1. Measurement Methodology
+
+- **Ground Truth (Glass-to-Glass):** A full-screen high-precision millisecond clock displayed on the PC screen filmed simultaneously with the goggles display at high frame rate (120/240 fps phone camera). Latency is read directly as `T_pc_clock - T_goggles_clock` across multiple frames.
+- **Why host CSV timestamps alone were misleading:** Early `ffmpeg` runs with default CFR pacing duplicated ~80 frames during NVENC initialization and burst-dropped ~15 frames during capture catch-up (`890` output AUs vs `810` `showinfo` captures), creating an artificial ~250 ms index skew in naive CSV pairing even when true camera-measured latency was `95–100 ms`. Host CSVs were therefore used strictly for `send_dur_ms`, AU byte sizes, FPS pacing, and IDR/P ratios, while all latency claims come from camera measurements.
+
+---
+
+## 2. Complete A–I Benchmark Matrix
+
+| Variant | Host Pipeline | Device Receiver Config | Measured Glass-to-Glass | Key Device Log / Observation |
+|---|---|---|---|---|
+| **A (Stock)** | `ddagrab → hwdownload → CPU scale + yuv420p` (CFR, `6M`) | Stock `/vendor/mod_pc_display.so` (`in=16`, `main=7`, `ts+=16666`) | **`95–100 ms`** | `send_dur_ms` med `0.13 ms`; `frames=600 sent=601 empty=600` |
+| **B (Control)** | Same | `mod_pc_display_exp.so`, all toggles OFF | **`95–100 ms`** | `dec in_buf want=16 min=3 actual=16 use=16` (`nBufferCountMin = 3` proven) |
+| **C** | Same | `ODJI_PC_DISABLE_REORDER=1` (`0x7f000036`) | **`95–100 ms`** (negligible diff) | `disable vdec reorder ret=0` (`OMX_ErrorNone`); NVENC ULL Baseline already had 0 B-frames |
+| **D** | Same | `C + TCP_NODELAY=1 + IN_BUF=4` | **`95–100 ms`** | `tcp_nodelay ret=0`, `dec in_buf want=4 min=3 actual=4 use=4` |
+| **E** | Same | `D + SKIP_SUB=1` (skip per-frame sub-layer `memset` + `EmptyThisBuffer`) | **`95–100 ms`** | `ready: in=4 sub=7 skip_sub=1`, `frames=870 sent=871 empty=870` (zero decoder input queue) |
+| **E + `d3d11-nvenc`** | **`ddagrab → hwdownload(bgra) → hwupload_cuda,scale_cuda(nv12) → h264_nvenc ULL`** (`-delay 0 -bf 0 -fps_mode vfr -flush_packets 1`) | Variant E | **`50–60 ms`** (**−40 to −45 ms**) | `806` frames, `60.14 fps`, `send_med=0.10 ms`; eliminated CPU scale/CSC & CFR buffering |
+| **F + `d3d11-nvenc`** | Same GPU NVENC ULL + VFR | **`E + MAIN_BUF=4 + TS_MODE=real`** | **`38–52 ms`** (**−10 to −15 ms**) | `tunnel_buf want=4 dec_min=3 dec_act=4 sink_min=3 sink_act=4` |
+| **G + `d3d11-nvenc`** | Same GPU NVENC ULL + VFR | **`E + MAIN_BUF=4 + TS_MODE=zero`** | **`38–52 ms`** | Equivalent to `F` |
+| **H (`liveview`)** | N/A (device-only load test) | `ODJI_PC_SINK_LIVEVIEW=1` (`OMX.dji.iv_renderer.yuv.liveview`) | **Failed load** | Aborted inside `setDisplayConfig:1059` with `!!! ASSERT:mCompositor` |
+| **I + `120 fps`** | Same GPU NVENC ULL @ `120 fps` | `MAIN_BUF=3`, `IN_BUF=3`, `TS_MODE=real` | **`~38–52 ms`** (plateau) | `dec in_buf use=3`, `sink_act=3`, `dec_act=4`; hit display/pipeline floor |
+| **F + `qsv-zc`** | `ddagrab → hwmap=derive_device=qsv → vpp_qsv → h264_qsv` (`-async_depth 1 -bf 0`) | Variant F | **`120+ ms`** | Zero-copy on Intel iGPU, but Intel QSV MFX buffers ~4–5 frames internally |
+
+---
+
+## 3. Key Technical Discoveries
+
+### 3.1 On-Device OMX Pipeline (`vc8000d → extra_blending`)
+- **Components:** `OMX.dji.video_decoder.avc.vc8000d` (port `0` AVC in, port `1` NV12 out) tunneled via `OMX_SetupTunnel` to `OMX.dji.iv_renderer.yuv.extra_blending` (port `0` main `1920×1080` NV12, port `1` sub `640×360` NV12).
+- **Real buffer minimums (proven from `OMX_GetParameter` logs):**
+  - `vc8000d` input port: `nBufferCountMin = 3`
+  - `vc8000d` output port: `nBufferCountMin = 3` (allocates `dec_act = 4` even when requesting `3`)
+  - `extra_blending` main port: `nBufferCountMin = 3` (accepts `sink_act = 3` or `4`, down from stock `7`)
+- **Disable Reorder (`0x7f000036`):** `OMX_SetParameter(dec, 0x7f000036, &OMX_CONFIG_BOOLEANTYPE{bEnabled=OMX_TRUE})` returns `0` (`OMX_ErrorNone`).
+- **Why `OMX.dji.iv_renderer.yuv.liveview` cannot replace `extra_blending` after `release`:** `liveview` opens cleanly (`sink liveview=0`), then aborts during `sink_set_url()` (`setDisplayConfig:1059`) with `!!! ASSERT:mCompositor` because the parent `dji_glasses` UI compositor was intentionally killed to release the display plane.
+- **Why shrinking `MAIN_BUF` (7 → 4) + real/zero timestamps saved ~10–15 ms:** Stock `pc_omx.c` allocated 7 tunnel buffers and stamped synthetic `o->ts += 16666` µs timestamps regardless of actual frame arrival times. Switching to `MAIN_BUF=4` + real monotonic µs (or `0`) dropped latency from `50–60 ms` to `38–52 ms`.
+
+### 3.2 SELinux, `/vendor`, and `hidepid=2` Constraints on N3
+- **`u:r:dji_services:s0` vs `u:r:su:s0`:**
+  - `dji_glasses` runs in `u:r:dji_services:s0`. Preloading a `.so` from `/data/local/tmp/odji/` (`shell_data_file`) fails with `CANNOT LINK EXECUTABLE "nohup": couldn't map ".../mod_pc_display_exp.so" segment 2: Permission denied` because `dji_services` may only exec-map `vendor_file` (on `/vendor`), not `shell_data_file`.
+  - Conversely, `adb shell` (`u:r:su:s0`) is blocked by SELinux `neverallow` from writing `vendor_file`, while `dji_blackbox` (`u:r:dji_services:s0`) can write flat files into `/vendor` once `su` remounts `/vendor` read-write — hence OpenDJI's two-domain atomic `vendor_push.py` protocol.
+- **`/proc` `hidepid=2`:** `/proc` is mounted with `hidepid=2,gid=3009`, so `ps` and `killall` from `adb shell` (`su`) cannot enumerate `dji_services` processes. Reliable UI liveness checks therefore use `getprop dji.glasses_service`, `getprop init.svc.dji_glasses`, and `/proc/net/unix` (`@/duss/mb/0x1c00`).
+- **Battery visibility:** `/sys/class/power_supply` is empty (`total 0`) and `dumpsys battery` is absent on N3; battery percentage and charge status are reported by `IntegratedBatteryManager` in `/blackbox/system/system.log` (`batteryPercent`, `voltage`, `charge_state`).
+
+### 3.3 Startup Sequencing & `pc-display.lock` Race Fix
+- `pc_display.c`'s `acquire_lock()` uses `open("/data/local/tmp/odji/pc-display.lock", O_CREAT | O_EXCL | O_WRONLY, 0666)` — checking file existence only (no `flock()`, no PID check) and unlinking only in `mod_exit()`.
+- `/system/etc/init/dji_glasses.rc` defines `service dji_glasses` without `oneshot`, so `init` auto-restarts it while `dji.glasses_service == 1`.
+- Replacing the fixed `sleep 1` with:
+  1. `setprop dji.glasses_service 0`
+  2. Poll `getprop init.svc.dji_glasses` until `"stopped"` (15 s timeout)
+  3. `sleep 1`, remove `pc-display.lock` & `pc-display-arm`, then launch
+  4. Restore with `setprop dji.glasses_service 1` + `init.svc.dji_glasses == running` + stability check
+  completely eliminated `another instance owns pc-display.lock` startup races across all subsequent runs.
+
+### 3.4 Windows Optimus GPU Topology & FFmpeg Findings
+- Probing `IDXGIFactory1::EnumAdapters1` on the test laptop revealed:
+  - `Adapter 0: Intel(R) Graphics (0x8086)` — **`outputs=1`** (owns the `2560×1440 @ 144 Hz` panel)
+  - `Adapter 1: NVIDIA GeForce RTX 5050 Laptop GPU (0x10de)` — **`outputs=0`**
+- `scale_d3d11=1920:1080:format=nv12` fails on this D3D11 driver with `Could not create the texture (80070057)`.
+- Passing global `-init_hw_device cuda=cu -filter_hw_device cu` conflicts with `ddagrab`'s internal D3D11 device; omitting those global flags lets `ddagrab → hwdownload,format=bgra` feed `-vf hwupload_cuda,scale_cuda=1920:1080:format=nv12` cleanly.
+- `-fps_mode passthrough` triggered non-monotonic DTS muxer warnings on raw H.264 output; `-fps_mode vfr` eliminates warnings with zero CFR buffering.
+- Although `qsv-zc` (`ddagrab → hwmap=derive_device=qsv → vpp_qsv → h264_qsv`) runs 100% zero-copy on Adapter 0, `h264_qsv` introduced ~70 ms of extra internal latency (`120+ ms` total) compared to NVIDIA `h264_nvenc` ULL (`38–52 ms` total).
+
+---
+
+## 4. Future Direction (Going Below 38 ms)
+
+Two paths remain if someone wants to push toward `~25–30 ms`:
+1. **dGPU-direct / MUX-switched native DXGI→NVENC:** On desktop PCs (or MUX-switched laptops where NVIDIA owns the display output), a native DXGI Desktop Duplication → D3D11 NVENC sender eliminates the `hwdownload`→RAM→`hwupload_cuda` copy and FFmpeg pipe (~3–8 ms gain).
+2. **Direct `/dev/dji_display` HAL (tinkerglass-style):** Bypassing `OMX.dji.iv_renderer.yuv.extra_blending` and submitting non-tunneled `vc8000d` NV12 buffers directly to the VOP display plane could save ~10–15 ms, at significantly higher engineering effort and display-compositor stability risk.

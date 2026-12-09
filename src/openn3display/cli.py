@@ -1,0 +1,107 @@
+"""Headless CLI for OpenN3Display (scripting, automation, and diagnostics)."""
+
+from __future__ import annotations
+
+import argparse
+import sys
+
+from . import __version__
+from .config import PRESETS, StreamConfig, load_settings
+from .device import DeviceController
+from .mod_manager import verify_vendor_backups
+from .streamer import StreamWorker
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="openn3display", description="Low-latency Windows -> DJI Goggles N3 streamer.")
+    ap.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_stream = sub.add_parser("stream", help="Start streaming desktop to DJI Goggles N3")
+    p_stream.add_argument("--host", default="192.168.60.2")
+    p_stream.add_argument("--port", type=int, default=5572)
+    p_stream.add_argument("--mode", choices=("d3d11-nvenc", "nvenc-cpu", "qsv-zc", "testsrc2"), default="d3d11-nvenc")
+    p_stream.add_argument("--fps", type=int, default=60)
+    p_stream.add_argument("--bitrate", default="12M")
+    p_stream.add_argument("--bufsize", default="400K")
+    p_stream.add_argument("--duration", type=float, default=0.0, help="Seconds (0 = until Ctrl+C)")
+    p_stream.add_argument("--no-device-launch", action="store_true", help="Connect to already-listening port 5572")
+    p_stream.add_argument("--dry-run-enc", action="store_true", help="Encode locally without opening TCP socket")
+    p_stream.add_argument("--csv", default="", help="Optional CSV output path")
+
+    sub.add_parser("status", help="Query goggles ADB, RNDIS, battery, /vendor, and UI status")
+    sub.add_parser("restore", help="Restore stock goggle UI (setprop dji.glasses_service 1)")
+
+    p_vb = sub.add_parser("verify-backups", help="Verify vendor.img and vendor_2.img against manifest.json")
+    p_vb.add_argument("--backup-dir", default=r"C:\n3-backup")
+
+    args = ap.parse_args(argv)
+    cfg = load_settings()
+
+    if args.cmd == "status":
+        st = DeviceController(cfg).query_status()
+        print(f"ADB connected     : {st.adb_ok}")
+        print(f"RNDIS pingable    : {st.rndis_ok} ({cfg.host})")
+        print(f"Stock UI up       : {st.stock_ui_up} (prop={st.glasses_service_prop}, svc={st.init_svc_state}, 0x1c00={st.mailbox_0x1c00})")
+        print(f"Port {cfg.port} LISTEN : {st.port_5572_listening}")
+        print(f"Battery           : {f'{st.battery_percent}%' if st.battery_percent is not None else 'unknown (check OSD)'}")
+        print(f"/vendor mount     : {st.vendor_mount or 'unknown'} (ro={st.vendor_is_ro})")
+        print(f"exp mod md5       : {st.exp_mod_md5 or 'not installed'}")
+        print(f"stock mod md5     : {st.stock_mod_md5 or 'missing'}")
+        print(f"hook mod md5      : {st.hook_mod_md5 or 'missing'}")
+        if st.error:
+            print(f"Error             : {st.error}", file=sys.stderr)
+        return 0 if st.adb_ok else 1
+
+    if args.cmd == "restore":
+        ok, msg = DeviceController(cfg, on_log=print).restore_stock_ui()
+        print(msg)
+        return 0 if ok else 1
+
+    if args.cmd == "verify-backups":
+        ok, msg = verify_vendor_backups(args.backup_dir)
+        print(("OK: " if ok else "FAILED: ") + msg)
+        return 0 if ok else 1
+
+    if args.cmd == "stream":
+        cfg.host = args.host
+        cfg.port = args.port
+        cfg.encoder_mode = args.mode
+        cfg.fps = args.fps
+        cfg.bitrate = args.bitrate
+        cfg.bufsize = args.bufsize
+        cfg.duration_sec = args.duration
+        cfg.csv_log_path = args.csv
+        cfg.auto_start_device = not args.no_device_launch
+
+        dev = DeviceController(cfg, on_log=print)
+        started_device = False
+        if cfg.auto_start_device and not args.dry_run_enc:
+            ok, msg = dev.start_receiver()
+            if not ok:
+                print(f"ERROR: {msg}", file=sys.stderr)
+                return 1
+            started_device = True
+
+        worker = StreamWorker(
+            cfg,
+            on_log=print,
+            on_stats=lambda s: print(
+                f"[{s.elapsed_sec:5.1f}s] frames={s.frames} fps={s.fps:5.1f} "
+                f"bitrate={s.bitrate_mbps:4.1f} Mbps send={s.last_send_ms:.2f}ms",
+                flush=True,
+            ),
+            dry_run_enc=args.dry_run_enc,
+        )
+        try:
+            stats = worker.run()
+        except KeyboardInterrupt:
+            worker.stop()
+            stats = None
+        finally:
+            if started_device:
+                dev.restore_stock_ui()
+
+        return 0 if (stats is None or stats.frames > 0) else 1
+
+    return 0
