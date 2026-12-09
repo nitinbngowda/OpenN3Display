@@ -25,6 +25,7 @@ def main(argv: list[str] | None = None) -> int:
     p_stream.add_argument("--mode", choices=VALID_ENCODER_MODES, default=None, help="Encoder pipeline (default: saved setting or auto)")
     p_stream.add_argument("--backend", choices=("video0", "omx"), default=None, help="Goggles receiver backend (video0=zero /vendor writes, omx=/vendor mod; defaults to saved setting)")
     p_stream.add_argument("--fps", type=int, default=60)
+    p_stream.add_argument("--output", type=int, default=None, help="Monitor index to capture (0=primary, 1=secondary, ...)")
     p_stream.add_argument("--bitrate", default="12M")
     p_stream.add_argument("--bufsize", default="400K")
     p_stream.add_argument("--duration", type=float, default=0.0, help="Seconds (0 = until Ctrl+C)")
@@ -101,6 +102,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.backend is not None:
             cfg.receiver_backend = args.backend
         cfg.fps = args.fps
+        if args.output is not None:
+            cfg.output_idx = args.output
         cfg.bitrate = args.bitrate
         cfg.bufsize = args.bufsize
         cfg.duration_sec = args.duration

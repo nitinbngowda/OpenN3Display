@@ -2,7 +2,7 @@
 
 **Low-latency Windows desktop-to-DJI Goggles N3 (`ZV300`) display streamer for FPV simulator practice**, packaged as a self-contained portable Windows GUI (`OpenN3Display-Portable-Windows-x64.zip`) with **zero `/vendor` writes** by default via our clean-room MIT **`VIDEO0 Zero-Copy`** receiver (`n3_video0_rx`), plus an optional MIT OpenMAX IL receiver (`mod_pc_display_exp.so`).
 
-Measured end-to-end (**glass-to-glass**, filmed with a high-speed camera against a millisecond clock): **`38–52 ms`** at `1920×1080 @ 60 fps` over direct USB RNDIS (`192.168.60.1 → 192.168.60.2:5572`).
+Measured end-to-end (**glass-to-glass**, filmed with a high-speed camera against a millisecond clock): **`< 30 ms`** at `1920×1080 @ 60 fps` using our native C++ **DXGI → D3D11 NVENC** sender (`n3_dxgi_nvenc.exe`) + direct **`VIDEO0` zero-copy** receiver (`n3_video0_rx`) over direct USB RNDIS (`192.168.60.1 → 192.168.60.2:5572`), with **zero `/vendor` writes**.
 
 ---
 
@@ -16,7 +16,9 @@ Every optimization in this project was measured empirically with a phone camera 
 | **OMX Toggles Only (C–E)** | Same CPU filter + CFR | `DISABLE_REORDER=1`, `TCP_NODELAY=1`, `IN_BUF=4`, `SKIP_SUB=1` | `95–100 ms` |
 | **Step 1 — GPU Host (E + `d3d11-nvenc`)** | `ddagrab → hwupload_cuda,scale_cuda(nv12) → h264_nvenc ULL` (`-delay 0 -bf 0 -fps_mode vfr`) | Same Variant E | **`50–60 ms`** |
 | **Step 2 — OMX Tunnel & TS (F/G + `d3d11-nvenc`)** | Same GPU NVENC ULL + VFR | **`MAIN_BUF=4`, `IN_BUF=4`, `TS_MODE=real` (or `zero`)** | **`38–52 ms`** |
-| **VIDEO0 Zero-Copy (Default)** | Same GPU NVENC ULL + VFR | **`n3_video0_rx` (`/dev/vdec0 → /dev/dji_display` plane 4, ZERO `/vendor` writes)** | **`40–55 ms`** (`60.26 fps`, `2–5 ms` decode) |
+| **VIDEO0 Zero-Copy + FFmpeg** | Same GPU NVENC ULL + VFR | **`n3_video0_rx` (`/dev/vdec0 → /dev/dji_display` plane 4, ZERO `/vendor` writes)** | **`40–55 ms`** (`60.26 fps`, `2–5 ms` decode) |
+| **Native DXGI→NVENC + VIDEO0 (Default)** | **`n3_dxgi_nvenc.exe` (native C++ DXGI → D3D11 VP → 1.5 ms NVENC → Winsock2 TCP)** | **`n3_video0_rx` (ZERO `/vendor` writes, RNDIS TCP)** | **`< 30 ms`** (buttery smooth, hardware cursor) |
+| **Driverless USB Bulk (`usb-adb`)** | `n3_dxgi_nvenc.exe` or FFmpeg via `adb forward` (`127.0.0.1:5572`) | `n3_video0_rx` (no static IP, no admin) | **`~+10 ms`** vs RNDIS TCP |
 | **Ultra-Low Buffer (I + `120 fps`)** | Same GPU NVENC ULL @ `120 fps` | `MAIN_BUF=3`, `IN_BUF=3`, `TS_MODE=real` | `~38–52 ms` (floor) |
 | **Intel QSV Zero-Copy (`qsv-zc`)** | `ddagrab → hwmap=qsv → vpp_qsv → h264_qsv` (`-async_depth 1 -bf 0`) | Variant F | `120+ ms` (internal QSV buffering) |
 
@@ -41,8 +43,8 @@ flowchart LR
 
 ## Features
 
-- **Standalone Windows GUI (`OpenN3Display.exe`)** built with CustomTkinter & PyInstaller:
-  - **Stream Control:** One-click Start / Stop, presets (`FPV Sim Low-Latency 38–52 ms`, `Ultra-Low Buffer`, `High Quality 20 Mbps`, `Stock Control`), encoder/FPS/bitrate/VBV/GOP controls, all OMX receiver toggles, and live FPS / Mbps / TCP send-duration telemetry.
+- **Standalone Windows GUI (`OpenN3Display.exe`)** built with native dark Win32 Tkinter (83 FPS zero-jitter resize) & PyInstaller:
+  - **Stream Control:** One-click Start / Stop (`Ctrl+Alt+S` global hotkey works from inside fullscreen sims), presets (`< 30 ms` DXGI-NVENC + RNDIS + VIDEO0, Plug-and-Play USB Bulk with no static IP, OMX `/vendor` Mod), auto-detected GPU encoder (`dxgi-nvenc`, `d3d11-nvenc`, `qsv-zc`, `amf-d3d11`), monitor index picker, and live FPS / Mbps / TCP send telemetry.
   - **Auto-Enable ADB on Connect (Session-Only):** On freshly rebooted N3 (`01.00.0900`) goggles, OpenN3Display automatically activates the session root ADB shell (`/data/dji/boot-adb.sh`) over USB before streaming — zero boot-persistence risk, and a reboot always returns the goggles to 100% stock.
   - **Safe Auto-Restore:** Stopping the stream, closing the window, or hitting any error automatically restores the stock goggle UI (`setprop dji.glasses_service 1`) and verifies `init.svc.dji_glasses == running` + `@/duss/mb/0x1c00`.
   - **Device & Diagnostics:** Live ADB, RNDIS ping, stock UI state, battery percentage, `/vendor` read-only mount check, mod MD5 checksums, one-click RNDIS IP assignment, and remote `pc-display.log` / `ui.out` viewer.

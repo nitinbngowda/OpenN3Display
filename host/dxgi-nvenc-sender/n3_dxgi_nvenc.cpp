@@ -304,11 +304,19 @@ struct DxgiNvenc {
             src_h = static_cast<UINT>(cfg.height);
         }
 
-        // Create GPU-only VideoProcessor to convert BGRA desktop -> NV12 target resolution
         hr = dev->QueryInterface(__uuidof(ID3D11VideoDevice), reinterpret_cast<void**>(&vdev));
         if (SUCCEEDED(hr) && vdev) {
             hr = ctx->QueryInterface(__uuidof(ID3D11VideoContext), reinterpret_cast<void**>(&vctx));
         }
+        return init_video_processor(cfg);
+    }
+
+    bool init_video_processor(const Config& cfg) {
+        safe_release(vp_out_view);
+        safe_release(vproc);
+        safe_release(vpenum);
+        safe_release(vp_in_tex);
+        safe_release(enc_tex);
 
         D3D11_TEXTURE2D_DESC td{};
         td.Width = static_cast<UINT>(cfg.width);
@@ -323,7 +331,7 @@ struct DxgiNvenc {
             enc_fmt = DXGI_FORMAT_NV12;
             nv_fmt = NV_ENC_BUFFER_FORMAT_NV12;
             td.Format = enc_fmt;
-            hr = dev->CreateTexture2D(&td, nullptr, &enc_tex);
+            HRESULT hr = dev->CreateTexture2D(&td, nullptr, &enc_tex);
             if (SUCCEEDED(hr) && enc_tex) {
                 D3D11_VIDEO_PROCESSOR_CONTENT_DESC cd{};
                 cd.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
@@ -338,12 +346,26 @@ struct DxgiNvenc {
                     ovd.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
                     if (FAILED(vdev->CreateVideoProcessorOutputView(enc_tex, vpenum, &ovd, &vp_out_view))) {
                         safe_release(vp_out_view);
+                    } else {
+                        // Explicit sRGB (0-255) -> BT.709 Limited YCbCr (16-235) prevents dark-scene black-level shift
+                        D3D11_VIDEO_PROCESSOR_COLOR_SPACE in_cs{};
+                        in_cs.Usage = 0;
+                        in_cs.RGB_Range = 0; // full 0-255
+                        in_cs.YCbCr_Matrix = 1; // BT.709
+                        in_cs.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255;
+                        vctx->VideoProcessorSetStreamColorSpace(vproc, 0, &in_cs);
+
+                        D3D11_VIDEO_PROCESSOR_COLOR_SPACE out_cs{};
+                        out_cs.Usage = 0;
+                        out_cs.RGB_Range = 1; // studio 16-235
+                        out_cs.YCbCr_Matrix = 1; // BT.709
+                        out_cs.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
+                        vctx->VideoProcessorSetOutputColorSpace(vproc, &out_cs);
                     }
                 }
             }
         }
 
-        // Fallback to direct BGRA CopyResource if VideoProcessor unavailable & same size
         if (!vp_out_view) {
             safe_release(vproc);
             safe_release(vpenum);
@@ -356,12 +378,97 @@ struct DxgiNvenc {
             enc_fmt = DXGI_FORMAT_B8G8R8A8_UNORM;
             nv_fmt = NV_ENC_BUFFER_FORMAT_ARGB;
             td.Format = enc_fmt;
-            hr = dev->CreateTexture2D(&td, nullptr, &enc_tex);
+            HRESULT hr = dev->CreateTexture2D(&td, nullptr, &enc_tex);
             if (FAILED(hr) || !enc_tex) {
                 std::fprintf(stderr, "CreateTexture2D(BGRA) failed: 0x%08lx\n", static_cast<unsigned long>(hr));
                 return false;
             }
         }
+        return true;
+    }
+
+    bool reacquire_duplication(const Config& cfg) {
+        safe_release(dupl);
+        IDXGIDevice* dxgidev = nullptr;
+        if (FAILED(cap_dev->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void**>(&dxgidev))) || !dxgidev) {
+            return false;
+        }
+        IDXGIAdapter* ad = nullptr;
+        HRESULT hr = dxgidev->GetAdapter(&ad);
+        dxgidev->Release();
+        if (FAILED(hr) || !ad) return false;
+
+        IDXGIOutput* out = nullptr;
+        hr = ad->EnumOutputs(static_cast<UINT>(cfg.output_idx), &out);
+        ad->Release();
+        if (FAILED(hr) || !out) return false;
+
+        IDXGIOutput1* out1 = nullptr;
+        hr = out->QueryInterface(__uuidof(IDXGIOutput1), reinterpret_cast<void**>(&out1));
+        out->Release();
+        if (FAILED(hr) || !out1) return false;
+
+        hr = out1->DuplicateOutput(cap_dev, &dupl);
+        if (FAILED(hr) || !dupl) {
+            IDXGIOutput5* out5 = nullptr;
+            if (SUCCEEDED(out1->QueryInterface(__uuidof(IDXGIOutput5), reinterpret_cast<void**>(&out5))) && out5) {
+                DXGI_FORMAT fmts[] = { DXGI_FORMAT_B8G8R8A8_UNORM };
+                hr = out5->DuplicateOutput1(cap_dev, 0, 1, fmts, &dupl);
+                out5->Release();
+            }
+        }
+        out1->Release();
+        if (FAILED(hr) || !dupl) return false;
+
+        DXGI_OUTDUPL_DESC dd{};
+        dupl->GetDesc(&dd);
+        if (dd.ModeDesc.Width != src_w || dd.ModeDesc.Height != src_h) {
+            src_w = dd.ModeDesc.Width;
+            src_h = dd.ModeDesc.Height;
+            if (dual_adapter) {
+                safe_release(cap_stage);
+                safe_release(nv_upload);
+                D3D11_TEXTURE2D_DESC sd{};
+                sd.Width = src_w; sd.Height = src_h; sd.MipLevels = 1; sd.ArraySize = 1;
+                sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM; sd.SampleDesc.Count = 1;
+                sd.Usage = D3D11_USAGE_STAGING; sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                if (FAILED(cap_dev->CreateTexture2D(&sd, nullptr, &cap_stage))) return false;
+                D3D11_TEXTURE2D_DESC ud{};
+                ud.Width = src_w; ud.Height = src_h; ud.MipLevels = 1; ud.ArraySize = 1;
+                ud.Format = DXGI_FORMAT_B8G8R8A8_UNORM; ud.SampleDesc.Count = 1;
+                ud.Usage = D3D11_USAGE_DEFAULT;
+                ud.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+                if (FAILED(dev->CreateTexture2D(&ud, nullptr, &nv_upload))) return false;
+            }
+            if (vdev && vctx && enc_tex) {
+                safe_release(vp_out_view);
+                safe_release(vproc);
+                safe_release(vpenum);
+                safe_release(vp_in_tex);
+                D3D11_VIDEO_PROCESSOR_CONTENT_DESC cd{};
+                cd.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
+                cd.InputWidth = src_w; cd.InputHeight = src_h;
+                cd.OutputWidth = static_cast<UINT>(cfg.width);
+                cd.OutputHeight = static_cast<UINT>(cfg.height);
+                cd.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
+                if (SUCCEEDED(vdev->CreateVideoProcessorEnumerator(&cd, &vpenum)) &&
+                    SUCCEEDED(vdev->CreateVideoProcessor(vpenum, 0, &vproc))) {
+                    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ovd{};
+                    ovd.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+                    if (SUCCEEDED(vdev->CreateVideoProcessorOutputView(enc_tex, vpenum, &ovd, &vp_out_view))) {
+                        D3D11_VIDEO_PROCESSOR_COLOR_SPACE in_cs{};
+                        in_cs.RGB_Range = 0; in_cs.YCbCr_Matrix = 1;
+                        in_cs.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255;
+                        vctx->VideoProcessorSetStreamColorSpace(vproc, 0, &in_cs);
+                        D3D11_VIDEO_PROCESSOR_COLOR_SPACE out_cs{};
+                        out_cs.RGB_Range = 1; out_cs.YCbCr_Matrix = 1;
+                        out_cs.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
+                        vctx->VideoProcessorSetOutputColorSpace(vproc, &out_cs);
+                    }
+                }
+            }
+        }
+        ptr_shape.clear();
         return true;
     }
 
@@ -410,20 +517,36 @@ struct DxgiNvenc {
             return false;
         }
 
+        // Bounded-QP VBR + 2-frame VBV + BT.709 VUI eliminates 1-2s dark-screen IDR pumping
+        // while preserving zero-reorder, zero-B-frame ultra-low latency.
         NV_ENC_CONFIG enc_cfg = preset_cfg.presetCfg;
         enc_cfg.version = NV_ENC_CONFIG_VER;
         enc_cfg.gopLength = static_cast<uint32_t>(cfg.gop);
         enc_cfg.frameIntervalP = 1; // IPPP only, zero B-frames
-        enc_cfg.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CBR;
-        enc_cfg.rcParams.averageBitRate = static_cast<uint32_t>(cfg.bitrate);
+        enc_cfg.rcParams.rateControlMode = NV_ENC_PARAMS_RC_VBR;
+        enc_cfg.rcParams.averageBitRate = static_cast<uint32_t>((static_cast<uint64_t>(cfg.bitrate) * 85u) / 100u);
         enc_cfg.rcParams.maxBitRate = static_cast<uint32_t>(cfg.bitrate);
-        enc_cfg.rcParams.vbvBufferSize = static_cast<uint32_t>(cfg.bitrate / cfg.fps);
+        enc_cfg.rcParams.vbvBufferSize = static_cast<uint32_t>((cfg.bitrate / cfg.fps) * 2);
         enc_cfg.rcParams.vbvInitialDelay = enc_cfg.rcParams.vbvBufferSize;
-        enc_cfg.rcParams.lowDelayKeyFrameScale = 1;
+        enc_cfg.rcParams.lowDelayKeyFrameScale = 2;
+        enc_cfg.rcParams.enableMinQP = 1;
+        enc_cfg.rcParams.minQP.qpInterP = 18;
+        enc_cfg.rcParams.minQP.qpIntra = 18;
+        enc_cfg.rcParams.minQP.qpInterB = 18;
+        enc_cfg.rcParams.enableMaxQP = 1;
+        enc_cfg.rcParams.maxQP.qpInterP = 36;
+        enc_cfg.rcParams.maxQP.qpIntra = 34;
+        enc_cfg.rcParams.maxQP.qpInterB = 36;
         enc_cfg.encodeCodecConfig.h264Config.idrPeriod = static_cast<uint32_t>(cfg.gop);
         enc_cfg.encodeCodecConfig.h264Config.outputAUD = 1;
         enc_cfg.encodeCodecConfig.h264Config.repeatSPSPPS = 1;
         enc_cfg.encodeCodecConfig.h264Config.disableSPSPPS = 0;
+        enc_cfg.encodeCodecConfig.h264Config.h264VUIParameters.videoSignalTypePresentFlag = 1;
+        enc_cfg.encodeCodecConfig.h264Config.h264VUIParameters.videoFullRangeFlag = 0;
+        enc_cfg.encodeCodecConfig.h264Config.h264VUIParameters.colourDescriptionPresentFlag = 1;
+        enc_cfg.encodeCodecConfig.h264Config.h264VUIParameters.colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709;
+        enc_cfg.encodeCodecConfig.h264Config.h264VUIParameters.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
+        enc_cfg.encodeCodecConfig.h264Config.h264VUIParameters.colourMatrix = NV_ENC_VUI_MATRIX_COEFFS_BT709;
 
         NV_ENC_INITIALIZE_PARAMS init_p{};
         init_p.version = NV_ENC_INITIALIZE_PARAMS_VER;
@@ -887,8 +1010,21 @@ int main(int argc, char** argv) {
         if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
             if (!have_frame) continue;
         } else if (hr == DXGI_ERROR_ACCESS_LOST) {
-            std::fprintf(stderr, "DXGI_ERROR_ACCESS_LOST (desktop mode changed)\n");
-            break;
+            std::fprintf(stderr, "DXGI_ERROR_ACCESS_LOST (fullscreen/mode change) — re-acquiring...\n");
+            std::fflush(stderr);
+            bool recovered = false;
+            for (int attempt = 0; attempt < 25 && !g_stop.load(std::memory_order_relaxed); ++attempt) {
+                Sleep(100);
+                if (pipe.reacquire_duplication(cfg)) {
+                    recovered = true;
+                    break;
+                }
+            }
+            if (!recovered) {
+                std::fprintf(stderr, "Failed to re-acquire DXGI output duplication\n");
+                break;
+            }
+            continue;
         } else if (FAILED(hr)) {
             std::fprintf(stderr, "AcquireNextFrame failed: 0x%08lx\n", static_cast<unsigned long>(hr));
             break;

@@ -496,12 +496,33 @@ class DeviceController:
         ui_out = self.shell(f"tail -n 30 {DEVICE_UI_OUT} 2>&1").stdout.strip()
         return pc_log, ui_out
 
-    def assign_windows_rndis_ip(self, adapter_name: str = "Ethernet 4", ip: str = "192.168.60.1") -> tuple[bool, str]:
-        """Assign static RNDIS host IP on Windows (requires Administrator privileges)."""
+    def detect_windows_rndis_adapter(self) -> str:
+        """Auto-detect the Windows network interface name for DJI Goggles N3 RNDIS."""
+        if sys.platform != "win32":
+            return ""
+        ps_cmd = (
+            "Get-NetAdapter -ErrorAction SilentlyContinue | "
+            "Where-Object { $_.InterfaceDescription -match 'RNDIS|DJI' -or $_.PnPDeviceID -match 'VID_2CA3' } | "
+            "Select-Object -First 1 -ExpandProperty Name"
+        )
+        try:
+            r = self._run(["powershell", "-NoProfile", "-Command", ps_cmd], timeout=8.0)
+            name = (r.stdout or "").strip()
+            if r.returncode == 0 and name:
+                return name
+        except Exception:
+            pass
+        return ""
+
+    def assign_windows_rndis_ip(self, adapter_name: str = "", ip: str = "192.168.60.1") -> tuple[bool, str]:
+        """Assign static RNDIS host IP on Windows (auto-detects DJI RNDIS adapter if omitted)."""
+        target = adapter_name.strip() or self.detect_windows_rndis_adapter()
+        if not target:
+            return False, "No DJI/RNDIS network adapter found. Connect goggles over USB first."
         r = self._run(
-            ["netsh", "interface", "ip", "set", "address", f"name={adapter_name}", "static", ip, "255.255.255.0"],
+            ["netsh", "interface", "ip", "set", "address", f"name={target}", "static", ip, "255.255.255.0"],
             timeout=10.0,
         )
         if r.returncode != 0:
-            return False, (r.stderr or r.stdout or "Run as Administrator to assign static IP").strip()
-        return True, f"Assigned {ip}/24 to {adapter_name}"
+            return False, (r.stderr or r.stdout or f"Run as Administrator to assign static IP on '{target}'").strip()
+        return True, f"Assigned {ip}/24 to '{target}'"

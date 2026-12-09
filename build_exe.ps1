@@ -25,7 +25,6 @@ try {
         --add-data "device\prebuilt\n3_video0_rx;device\prebuilt" `
         --add-data "device\prebuilt\SHA256SUMS.txt;device\prebuilt" `
         --add-data "device\scripts\run_pcd_exp.sh;device\scripts" `
-        --collect-all "customtkinter" `
         --collect-all "libusb_package" `
         --collect-all "usb" `
         --hidden-import "usb.core" `

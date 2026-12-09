@@ -63,8 +63,9 @@ class StreamConfig:
 
     host: str = "192.168.60.2"
     port: int = 5572
-    transport_mode: TransportMode = "usb-adb"
+    transport_mode: TransportMode = "rndis-tcp"
     encoder_mode: EncoderMode = "auto"
+    output_idx: int = 0
     fps: int = 60
     width: int = 1920
     height: int = 1080
@@ -99,6 +100,8 @@ class StreamConfig:
             raise ValueError(f"Unsupported transport_mode: {self.transport_mode!r}")
         if self.encoder_mode not in VALID_ENCODER_MODES:
             raise ValueError(f"Unsupported encoder_mode: {self.encoder_mode!r}")
+        if not (0 <= self.output_idx <= 7):
+            raise ValueError("output_idx must be between 0 and 7")
         if self.receiver_backend not in VALID_RECEIVER_BACKENDS:
             raise ValueError(f"Unsupported receiver_backend: {self.receiver_backend!r}")
         if not (0 <= self.video0_max_queued <= 8):
@@ -134,8 +137,8 @@ class StreamConfig:
 
 
 PRESETS: dict[str, dict] = {
-    "Plug-and-Play USB Bulk + Auto GPU (VIDEO0, No Static IP)": {
-        "transport_mode": "usb-adb",
+    "FPV Sim Ultra-Low Latency (<30 ms, DXGI-NVENC + RNDIS + VIDEO0)": {
+        "transport_mode": "rndis-tcp",
         "receiver_backend": "video0",
         "video0_max_queued": 3,
         "encoder_mode": "auto",
@@ -153,8 +156,8 @@ PRESETS: dict[str, dict] = {
             "ts_mode": "real",
         },
     },
-    "FPV Sim Low-Latency (VIDEO0 Zero-Copy, RNDIS TCP)": {
-        "transport_mode": "rndis-tcp",
+    "Plug-and-Play USB Bulk (No Static IP, VIDEO0 Zero-Copy)": {
+        "transport_mode": "usb-adb",
         "receiver_backend": "video0",
         "video0_max_queued": 3,
         "encoder_mode": "auto",

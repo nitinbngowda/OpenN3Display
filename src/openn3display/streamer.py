@@ -197,7 +197,7 @@ def build_ffmpeg_cmd(cfg: StreamConfig, ffmpeg_exe: str | None = None) -> list[s
             "-f",
             "lavfi",
             "-i",
-            f"ddagrab=framerate={cfg.fps}:draw_mouse=1:dup_frames={dup},hwdownload,format=bgra",
+            f"ddagrab=output_idx={cfg.output_idx}:framerate={cfg.fps}:draw_mouse=1:dup_frames={dup},hwdownload,format=bgra",
             "-vf",
             f"hwupload_cuda,scale_cuda={cfg.width}:{cfg.height}:format=nv12",
             *nvenc_args,
@@ -209,7 +209,7 @@ def build_ffmpeg_cmd(cfg: StreamConfig, ffmpeg_exe: str | None = None) -> list[s
             "-f",
             "lavfi",
             "-i",
-            f"ddagrab=framerate={cfg.fps}:draw_mouse=1:dup_frames={dup},hwdownload,format=bgra,scale={cfg.width}:{cfg.height}",
+            f"ddagrab=output_idx={cfg.output_idx}:framerate={cfg.fps}:draw_mouse=1:dup_frames={dup},hwdownload,format=bgra,scale={cfg.width}:{cfg.height}",
             "-pix_fmt",
             "yuv420p",
             *nvenc_args,
@@ -222,7 +222,7 @@ def build_ffmpeg_cmd(cfg: StreamConfig, ffmpeg_exe: str | None = None) -> list[s
             "lavfi",
             "-i",
             (
-                f"ddagrab=framerate={cfg.fps}:draw_mouse=1:dup_frames={dup},"
+                f"ddagrab=output_idx={cfg.output_idx}:framerate={cfg.fps}:draw_mouse=1:dup_frames={dup},"
                 f"hwmap=derive_device=qsv:extra_hw_frames=16,"
                 f"vpp_qsv=w={cfg.width}:h={cfg.height}:format=nv12"
             ),
@@ -235,7 +235,7 @@ def build_ffmpeg_cmd(cfg: StreamConfig, ffmpeg_exe: str | None = None) -> list[s
             "-f",
             "lavfi",
             "-i",
-            f"ddagrab=framerate={cfg.fps}:draw_mouse=1:dup_frames={dup},hwdownload,format=bgra,scale={cfg.width}:{cfg.height}",
+            f"ddagrab=output_idx={cfg.output_idx}:framerate={cfg.fps}:draw_mouse=1:dup_frames={dup},hwdownload,format=bgra,scale={cfg.width}:{cfg.height}",
             "-pix_fmt",
             "nv12",
             *amf_args,
@@ -332,6 +332,8 @@ class StreamWorker:
             str(parse_bitrate_bps(resolved_cfg.bitrate)),
             "--gop",
             str(resolved_cfg.gop),
+            "--output",
+            str(resolved_cfg.output_idx),
         ]
         if resolved_cfg.duration_sec > 0:
             cmd.extend(["--duration", f"{resolved_cfg.duration_sec:.3f}"])

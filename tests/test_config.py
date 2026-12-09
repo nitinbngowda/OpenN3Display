@@ -192,3 +192,31 @@ def test_start_receiver_usb_adb_forwards_without_rndis_ping(monkeypatch):
     assert ok is True
     assert "USB bulk" in msg
     assert ("forward", "tcp:5572", "tcp:5572") in adb_calls
+
+
+def test_output_idx_validation_and_rndis_autodetect(monkeypatch):
+    import subprocess
+    from openn3display.device import DeviceController
+    from openn3display.streamer import build_ffmpeg_cmd
+
+    cfg = StreamConfig(output_idx=1, encoder_mode="d3d11-nvenc")
+    cfg.validate()
+    cmd = build_ffmpeg_cmd(cfg, ffmpeg_exe="ffmpeg")
+    assert any("output_idx=1" in a for a in cmd)
+
+    with pytest.raises(ValueError):
+        StreamConfig(output_idx=9).validate()
+
+    dev = DeviceController(StreamConfig())
+    monkeypatch.setattr(dev, "detect_windows_rndis_adapter", lambda: "Ethernet 7")
+    seen: list[list[str]] = []
+
+    def fake_run(cmd_list, timeout=10.0):
+        seen.append(list(cmd_list))
+        return subprocess.CompletedProcess(cmd_list, 0, "", "")
+
+    monkeypatch.setattr(dev, "_run", fake_run)
+    ok, msg = dev.assign_windows_rndis_ip()
+    assert ok is True
+    assert "Ethernet 7" in msg
+    assert any("name=Ethernet 7" in arg for arg in seen[0])

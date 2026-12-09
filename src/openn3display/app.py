@@ -42,10 +42,12 @@ class OpenN3DisplayApp(tk.Tk):
         self._last_win_size = (0, 0)
         self._resize_hidden = False
         self._resize_restore_id: str | None = None
+        self._hotkey_registered = False
         self._device_action_buttons: list[tk.Button] = []
 
         self._build_ui()
         self._apply_cfg_to_ui(self.cfg)
+        self._register_global_hotkey()
         self.bind("<Configure>", self._on_root_configure)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.after(100, self._drain_queues)
@@ -169,7 +171,7 @@ class OpenN3DisplayApp(tk.Tk):
 
         tk.Label(
             header,
-            text="Windows Desktop -> DJI Goggles N3 (38-52 ms Verified)",
+            text="Windows Desktop -> DJI Goggles N3 (<30 ms Verified, Ctrl+Alt+S Toggle)",
             bg=bg_header,
             fg="#9aa4b2",
             font=("Segoe UI", 10),
@@ -321,6 +323,7 @@ class OpenN3DisplayApp(tk.Tk):
         self.var_host = tk.StringVar()
         self.var_port = tk.StringVar()
         self.var_mode = tk.StringVar()
+        self.var_output_idx = tk.StringVar()
         self.var_fps = tk.StringVar()
         self.var_bitrate = tk.StringVar()
         self.var_bufsize = tk.StringVar()
@@ -330,7 +333,7 @@ class OpenN3DisplayApp(tk.Tk):
         self.var_auto_dev = tk.BooleanVar()
         self.var_auto_adb = tk.BooleanVar()
 
-        self._row_combo(left, 1, "Transport Mode", self.var_transport, ["usb-adb", "rndis-tcp"], bg=panel_bg)
+        self._row_combo(left, 1, "Transport Mode", self.var_transport, ["rndis-tcp", "usb-adb"], bg=panel_bg)
         self._row_entry(left, 2, "Goggles RNDIS IP", self.var_host, bg=panel_bg)
         self._row_entry(left, 3, "TCP Port", self.var_port, bg=panel_bg)
         self._row_combo(
@@ -341,20 +344,21 @@ class OpenN3DisplayApp(tk.Tk):
             ["auto", "dxgi-nvenc", "d3d11-nvenc", "qsv-zc", "amf-d3d11", "nvenc-cpu", "testsrc2"],
             bg=panel_bg,
         )
-        self._row_combo(left, 5, "Capture FPS", self.var_fps, ["60", "90", "120"], bg=panel_bg)
-        self._row_combo(left, 6, "Bitrate (CBR)", self.var_bitrate, ["6M", "8M", "10M", "12M", "16M", "20M"], bg=panel_bg)
-        self._row_combo(left, 7, "VBV Bufsize", self.var_bufsize, ["300K", "400K", "600K", "800K"], bg=panel_bg)
-        self._row_entry(left, 8, "Keyframe GOP (frames)", self.var_gop, bg=panel_bg)
-        self._row_entry(left, 9, "Duration sec (0=infinite)", self.var_duration, bg=panel_bg)
+        self._row_combo(left, 5, "Monitor Index", self.var_output_idx, ["0", "1", "2", "3"], bg=panel_bg)
+        self._row_combo(left, 6, "Capture FPS", self.var_fps, ["60", "90", "120"], bg=panel_bg)
+        self._row_combo(left, 7, "Bitrate (CBR/VBR)", self.var_bitrate, ["6M", "8M", "10M", "12M", "16M", "20M"], bg=panel_bg)
+        self._row_combo(left, 8, "VBV Bufsize", self.var_bufsize, ["300K", "400K", "600K", "800K"], bg=panel_bg)
+        self._row_entry(left, 9, "Keyframe GOP (frames)", self.var_gop, bg=panel_bg)
+        self._row_entry(left, 10, "Duration sec (0=infinite)", self.var_duration, bg=panel_bg)
 
         self._mk_check(left, text="Duplicate static frames (steady 60fps)", variable=self.var_dup, bg=panel_bg).grid(
-            row=10, column=0, columnspan=2, sticky="w", padx=14, pady=(8, 4)
+            row=11, column=0, columnspan=2, sticky="w", padx=14, pady=(6, 3)
         )
         self._mk_check(left, text="Auto-launch receiver & restore stock UI", variable=self.var_auto_dev, bg=panel_bg).grid(
-            row=11, column=0, columnspan=2, sticky="w", padx=14, pady=(4, 4)
+            row=12, column=0, columnspan=2, sticky="w", padx=14, pady=(3, 3)
         )
         self._mk_check(left, text="Auto-enable ADB session after reboot (N3 0900)", variable=self.var_auto_adb, bg=panel_bg).grid(
-            row=12, column=0, columnspan=2, sticky="w", padx=14, pady=(4, 12)
+            row=13, column=0, columnspan=2, sticky="w", padx=14, pady=(3, 10)
         )
 
         # Right: Goggles Receiver settings
@@ -686,9 +690,40 @@ class OpenN3DisplayApp(tk.Tk):
         self._resize_placeholder.pack_forget()
         self._tab_container.pack(fill="both", expand=True)
 
+    def _register_global_hotkey(self) -> None:
+        """Register Windows global hotkey Ctrl+Alt+S to toggle Start/Stop from fullscreen sims."""
+        if sys.platform != "win32":
+            return
+        try:
+            # MOD_ALT=0x1, MOD_CONTROL=0x2, MOD_NOREPEAT=0x4000, VK_S=0x53
+            if ctypes.windll.user32.RegisterHotKey(None, 0x4E33, 0x4003, 0x53):
+                self._hotkey_registered = True
+        except Exception:
+            pass
+
+    def _poll_global_hotkey(self) -> None:
+        if not self._hotkey_registered or sys.platform != "win32":
+            return
+        try:
+            from ctypes import wintypes
+
+            msg = wintypes.MSG()
+            # WM_HOTKEY = 0x0312, PM_REMOVE = 0x0001
+            while ctypes.windll.user32.PeekMessageW(ctypes.byref(msg), None, 0x0312, 0x0312, 0x0001):
+                if msg.wParam == 0x4E33:
+                    if self._streaming:
+                        self._log("Global hotkey Ctrl+Alt+S -> stopping stream...")
+                        self._on_stop_stream()
+                    else:
+                        self._log("Global hotkey Ctrl+Alt+S -> starting stream...")
+                        self._on_start_stream()
+        except Exception:
+            pass
+
     def _drain_queues(self) -> None:
         if self._closing:
             return
+        self._poll_global_hotkey()
         if time.monotonic() < self._resizing_until:
             self._safe_after(150, self._drain_queues)
             return
@@ -711,6 +746,7 @@ class OpenN3DisplayApp(tk.Tk):
         self.var_host.set(cfg.host)
         self.var_port.set(str(cfg.port))
         self.var_mode.set(cfg.encoder_mode)
+        self.var_output_idx.set(str(cfg.output_idx))
         self.var_fps.set(str(cfg.fps))
         self.var_bitrate.set(cfg.bitrate)
         self.var_bufsize.set(cfg.bufsize)
@@ -741,6 +777,7 @@ class OpenN3DisplayApp(tk.Tk):
             host=self.var_host.get().strip(),
             port=int(self.var_port.get().strip()),
             encoder_mode=self.var_mode.get().strip(),  # type: ignore[arg-type]
+            output_idx=int(self.var_output_idx.get().strip() or "0"),
             fps=int(self.var_fps.get().strip()),
             bitrate=self.var_bitrate.get().strip(),
             bufsize=self.var_bufsize.get().strip(),
@@ -1049,6 +1086,12 @@ class OpenN3DisplayApp(tk.Tk):
 
     def _on_close(self) -> None:
         self._closing = True
+        if self._hotkey_registered and sys.platform == "win32":
+            try:
+                ctypes.windll.user32.UnregisterHotKey(None, 0x4E33)
+            except Exception:
+                pass
+            self._hotkey_registered = False
         if self._stream_worker:
             self._stream_worker.stop()
         if self._stream_thread and self._stream_thread.is_alive():
