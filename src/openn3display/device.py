@@ -125,7 +125,7 @@ class DeviceController:
             return st
 
         if r.returncode != 0:
-            st.error((r.stderr or r.stdout).strip())
+            st.error = (r.stderr or r.stdout).strip()
             return st
 
         st.adb_ok = True
@@ -329,6 +329,21 @@ class DeviceController:
             return False, f"VIDEO0 binary SHA-256 mismatch: host={want} device={got}"
         return True, f"Synced {DEVICE_VIDEO0_RX} ({want[:12]})"
 
+    def setup_usb_forward(self, local_port: int, remote_port: int) -> tuple[bool, str]:
+        """Forward localhost TCP port over driverless USB ADB bulk transport (no static IP)."""
+        r = self.adb("forward", f"tcp:{local_port}", f"tcp:{remote_port}", timeout=10.0)
+        if r.returncode != 0:
+            return False, f"adb forward tcp:{local_port} tcp:{remote_port} failed: {(r.stderr or r.stdout).strip()}"
+        self._log(f"USB ADB forward active: 127.0.0.1:{local_port} -> goggles:{remote_port} (no RNDIS IP required)")
+        return True, f"Forwarded tcp:{local_port} -> tcp:{remote_port}"
+
+    def remove_usb_forward(self, local_port: int) -> None:
+        """Best-effort cleanup of an ADB TCP forward rule."""
+        try:
+            self.adb("forward", "--remove", f"tcp:{local_port}", timeout=5.0)
+        except Exception:
+            pass
+
     def start_receiver(self) -> tuple[bool, str]:
         """Prepare device, launch receiver (`video0` or `omx`), and wait for port 5572 LISTEN."""
         if self.cfg.auto_enable_adb:
@@ -397,6 +412,13 @@ class DeviceController:
         while time.monotonic() < deadline:
             hit = self.shell(f"grep -i ':{port_hex} .* 0A ' /proc/net/tcp /proc/net/tcp6 2>/dev/null")
             if hit.returncode == 0 and hit.stdout.strip():
+                if self.cfg.transport_mode == "usb-adb":
+                    ok_fwd, msg_fwd = self.setup_usb_forward(self.cfg.port, self.cfg.port)
+                    if ok_fwd:
+                        self._log(f"Receiver listening via driverless USB bulk (127.0.0.1:{self.cfg.port})")
+                        return True, "Receiver ready (USB bulk)"
+                    self.restore_stock_ui(stability_sec=0.0)
+                    return False, msg_fwd
                 if self.ping_host():
                     self._log(f"Receiver listening on {self.cfg.host}:{self.cfg.port}")
                     return True, "Receiver ready"
@@ -433,6 +455,8 @@ class DeviceController:
         """Restore stock goggle UI and verify `dji.glasses_service==1`, `running`, and `0x1c00`."""
         self._log("Restoring stock goggle UI...")
         self._stop_video0_receiver()
+        if self.cfg.transport_mode == "usb-adb":
+            self.remove_usb_forward(self.cfg.port)
         r_set = self.shell("setprop dji.glasses_service 1")
         if r_set.returncode != 0:
             return False, f"setprop dji.glasses_service 1 failed (rc={r_set.returncode}): {(r_set.stderr or r_set.stdout).strip()}"

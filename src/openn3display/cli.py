@@ -6,8 +6,9 @@ import argparse
 import sys
 
 from . import __version__
-from .config import PRESETS, StreamConfig, load_settings
+from .config import PRESETS, VALID_ENCODER_MODES, VALID_TRANSPORT_MODES, StreamConfig, load_settings
 from .device import DeviceController
+from .gpu_probe import detect_best_encoder
 from .mod_manager import ModManager, verify_vendor_backups
 from .streamer import StreamWorker
 
@@ -18,9 +19,10 @@ def main(argv: list[str] | None = None) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p_stream = sub.add_parser("stream", help="Start streaming desktop to DJI Goggles N3")
-    p_stream.add_argument("--host", default="192.168.60.2")
-    p_stream.add_argument("--port", type=int, default=5572)
-    p_stream.add_argument("--mode", choices=("d3d11-nvenc", "nvenc-cpu", "qsv-zc", "testsrc2"), default="d3d11-nvenc")
+    p_stream.add_argument("--host", default=None)
+    p_stream.add_argument("--port", type=int, default=None)
+    p_stream.add_argument("--transport", choices=VALID_TRANSPORT_MODES, default=None, help="Transport: usb-adb (driverless USB bulk, no static IP) or rndis-tcp")
+    p_stream.add_argument("--mode", choices=VALID_ENCODER_MODES, default=None, help="Encoder pipeline (default: saved setting or auto)")
     p_stream.add_argument("--backend", choices=("video0", "omx"), default=None, help="Goggles receiver backend (video0=zero /vendor writes, omx=/vendor mod; defaults to saved setting)")
     p_stream.add_argument("--fps", type=int, default=60)
     p_stream.add_argument("--bitrate", default="12M")
@@ -32,6 +34,7 @@ def main(argv: list[str] | None = None) -> int:
     p_stream.add_argument("--csv", default="", help="Optional CSV output path")
 
     sub.add_parser("status", help="Query goggles ADB, RNDIS, battery, /vendor, and UI status")
+    sub.add_parser("probe-gpu", help="Auto-detect available hardware H.264 encoders (DXGI-NVENC, NVENC, QSV, AMF)")
     sub.add_parser("enable-adb", help="Enable session-only root ADB on freshly booted N3 (01.00.0900)")
     sub.add_parser("restore", help="Restore stock goggle UI (setprop dji.glasses_service 1)")
 
@@ -59,6 +62,13 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Error             : {st.error}", file=sys.stderr)
         return 0 if st.adb_ok else 1
 
+    if args.cmd == "probe-gpu":
+        res = detect_best_encoder(cfg.ffmpeg_path)
+        print(res.summary())
+        for k, v in res.details.items():
+            print(f"  {k:12s}: {v}")
+        return 0
+
     if args.cmd == "enable-adb":
         ok, msg = DeviceController(cfg, on_log=print).enable_adb_session()
         print(("OK: " if ok else "FAILED: ") + msg)
@@ -80,9 +90,14 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if ok else 1
 
     if args.cmd == "stream":
-        cfg.host = args.host
-        cfg.port = args.port
-        cfg.encoder_mode = args.mode
+        if args.host is not None:
+            cfg.host = args.host
+        if args.port is not None:
+            cfg.port = args.port
+        if args.transport is not None:
+            cfg.transport_mode = args.transport
+        if args.mode is not None:
+            cfg.encoder_mode = args.mode
         if args.backend is not None:
             cfg.receiver_backend = args.backend
         cfg.fps = args.fps

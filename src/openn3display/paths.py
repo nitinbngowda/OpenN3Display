@@ -102,6 +102,19 @@ def find_adb(preferred: str = "") -> str:
     return "adb"
 
 
+def find_dxgi_nvenc(preferred: str = "") -> str:
+    """Locate native `n3_dxgi_nvenc.exe` from override, bundled portable bin/, or host/prebuilt."""
+    if preferred and Path(preferred).is_file():
+        return str(Path(preferred))
+    for cand in _portable_bin_candidates("n3_dxgi_nvenc.exe"):
+        if cand.is_file():
+            return str(cand)
+    repo_cand = resource_root() / "host" / "dxgi-nvenc-sender" / "n3_dxgi_nvenc.exe"
+    if repo_cand.is_file():
+        return str(repo_cand)
+    return ""
+
+
 def find_opendji_root(preferred: str = "") -> str:
     """Locate OpenDJI root containing `tools/root/vendor_push.py` (bundled portable folder first)."""
     if preferred and (Path(preferred) / "tools" / "root" / "vendor_push.py").is_file():

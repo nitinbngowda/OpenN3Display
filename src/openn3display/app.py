@@ -14,6 +14,7 @@ from tkinter import filedialog, messagebox, ttk
 from . import __app_name__, __version__
 from .config import PRESETS, OmxConfig, StreamConfig, load_settings, save_settings
 from .device import DeviceController, DeviceStatus
+from .gpu_probe import detect_best_encoder
 from .mod_manager import ModManager
 from .paths import find_adb, find_ffmpeg
 from .streamer import StreamStats, StreamWorker
@@ -49,6 +50,7 @@ class OpenN3DisplayApp(tk.Tk):
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.after(100, self._drain_queues)
         self.after(400, self._refresh_status_async)
+        self.after(700, self._probe_gpu_async)
 
     def _apply_dark_theme(self) -> None:
         """Configure dark ttk combobox styling and Windows 10/11 DWM dark titlebar."""
@@ -315,6 +317,7 @@ class OpenN3DisplayApp(tk.Tk):
         ).grid(row=0, column=0, columnspan=2, sticky="w", padx=14, pady=(12, 8))
         left.grid_columnconfigure(1, weight=1)
 
+        self.var_transport = tk.StringVar()
         self.var_host = tk.StringVar()
         self.var_port = tk.StringVar()
         self.var_mode = tk.StringVar()
@@ -327,23 +330,31 @@ class OpenN3DisplayApp(tk.Tk):
         self.var_auto_dev = tk.BooleanVar()
         self.var_auto_adb = tk.BooleanVar()
 
-        self._row_entry(left, 1, "Goggles RNDIS IP", self.var_host, bg=panel_bg)
-        self._row_entry(left, 2, "TCP Port", self.var_port, bg=panel_bg)
-        self._row_combo(left, 3, "Encoder Pipeline", self.var_mode, ["d3d11-nvenc", "nvenc-cpu", "qsv-zc", "testsrc2"], bg=panel_bg)
-        self._row_combo(left, 4, "Capture FPS", self.var_fps, ["60", "90", "120"], bg=panel_bg)
-        self._row_combo(left, 5, "Bitrate (CBR)", self.var_bitrate, ["6M", "8M", "10M", "12M", "16M", "20M"], bg=panel_bg)
-        self._row_combo(left, 6, "VBV Bufsize", self.var_bufsize, ["300K", "400K", "600K", "800K"], bg=panel_bg)
-        self._row_entry(left, 7, "Keyframe GOP (frames)", self.var_gop, bg=panel_bg)
-        self._row_entry(left, 8, "Duration sec (0=infinite)", self.var_duration, bg=panel_bg)
+        self._row_combo(left, 1, "Transport Mode", self.var_transport, ["usb-adb", "rndis-tcp"], bg=panel_bg)
+        self._row_entry(left, 2, "Goggles RNDIS IP", self.var_host, bg=panel_bg)
+        self._row_entry(left, 3, "TCP Port", self.var_port, bg=panel_bg)
+        self._row_combo(
+            left,
+            4,
+            "Encoder Pipeline",
+            self.var_mode,
+            ["auto", "dxgi-nvenc", "d3d11-nvenc", "qsv-zc", "amf-d3d11", "nvenc-cpu", "testsrc2"],
+            bg=panel_bg,
+        )
+        self._row_combo(left, 5, "Capture FPS", self.var_fps, ["60", "90", "120"], bg=panel_bg)
+        self._row_combo(left, 6, "Bitrate (CBR)", self.var_bitrate, ["6M", "8M", "10M", "12M", "16M", "20M"], bg=panel_bg)
+        self._row_combo(left, 7, "VBV Bufsize", self.var_bufsize, ["300K", "400K", "600K", "800K"], bg=panel_bg)
+        self._row_entry(left, 8, "Keyframe GOP (frames)", self.var_gop, bg=panel_bg)
+        self._row_entry(left, 9, "Duration sec (0=infinite)", self.var_duration, bg=panel_bg)
 
         self._mk_check(left, text="Duplicate static frames (steady 60fps)", variable=self.var_dup, bg=panel_bg).grid(
-            row=9, column=0, columnspan=2, sticky="w", padx=14, pady=(8, 4)
+            row=10, column=0, columnspan=2, sticky="w", padx=14, pady=(8, 4)
         )
         self._mk_check(left, text="Auto-launch receiver & restore stock UI", variable=self.var_auto_dev, bg=panel_bg).grid(
-            row=10, column=0, columnspan=2, sticky="w", padx=14, pady=(4, 4)
+            row=11, column=0, columnspan=2, sticky="w", padx=14, pady=(4, 4)
         )
         self._mk_check(left, text="Auto-enable ADB session after reboot (N3 0900)", variable=self.var_auto_adb, bg=panel_bg).grid(
-            row=11, column=0, columnspan=2, sticky="w", padx=14, pady=(4, 12)
+            row=12, column=0, columnspan=2, sticky="w", padx=14, pady=(4, 12)
         )
 
         # Right: Goggles Receiver settings
@@ -426,6 +437,13 @@ class OpenN3DisplayApp(tk.Tk):
             bg="#3a506b",
             hover="#2e4057",
             command=self._on_pull_device_logs,
+        ).pack(side="left", padx=6, pady=10)
+        self._mk_button(
+            top,
+            text="Auto-Detect GPU",
+            bg="#3a506b",
+            hover="#2e4057",
+            command=self._probe_gpu_async,
         ).pack(side="left", padx=6, pady=10)
         self.btn_restore_dev = self._mk_button(
             top,
@@ -689,6 +707,7 @@ class OpenN3DisplayApp(tk.Tk):
         self._safe_after(100, self._drain_queues)
 
     def _apply_cfg_to_ui(self, cfg: StreamConfig) -> None:
+        self.var_transport.set(cfg.transport_mode)
         self.var_host.set(cfg.host)
         self.var_port.set(str(cfg.port))
         self.var_mode.set(cfg.encoder_mode)
@@ -718,6 +737,7 @@ class OpenN3DisplayApp(tk.Tk):
 
     def _collect_cfg_from_ui(self) -> StreamConfig:
         cfg = StreamConfig(
+            transport_mode=self.var_transport.get().strip() or "usb-adb",  # type: ignore[arg-type]
             host=self.var_host.get().strip(),
             port=int(self.var_port.get().strip()),
             encoder_mode=self.var_mode.get().strip(),  # type: ignore[arg-type]
@@ -884,6 +904,17 @@ class OpenN3DisplayApp(tk.Tk):
             "RESTORING UI...",
             lambda: DeviceController(cfg, on_log=self._log).restore_stock_ui(stability_sec=2.0),
         )
+
+    def _probe_gpu_async(self) -> None:
+        ff = self.var_ffmpeg.get().strip()
+
+        def work() -> None:
+            res = detect_best_encoder(ff)
+            self._log(f"GPU Encoder Probe: {res.summary()}")
+            for k, v in res.details.items():
+                self._log(f"  encoder {k}: {v}")
+
+        threading.Thread(target=work, daemon=True).start()
 
     def _refresh_status_async(self) -> None:
         try:

@@ -122,3 +122,73 @@ def test_bundled_device_assets_present_and_lf():
     assert hashlib.sha256(so.read_bytes()).hexdigest() == by_name[so.name]
     assert hashlib.sha256(v0.read_bytes()).hexdigest() == by_name[v0.name]
     assert hashlib.sha256(sh.read_bytes()).hexdigest() == by_name[sh.name]
+
+
+def test_transport_mode_effective_host_and_validation():
+    c_usb = StreamConfig(transport_mode="usb-adb", host="192.168.60.2")
+    c_usb.validate()
+    assert c_usb.effective_host() == "127.0.0.1"
+
+    c_rndis = StreamConfig(transport_mode="rndis-tcp", host="192.168.60.2")
+    c_rndis.validate()
+    assert c_rndis.effective_host() == "192.168.60.2"
+
+    with pytest.raises(ValueError):
+        StreamConfig(transport_mode="wifi").validate()  # type: ignore[arg-type]
+
+
+def test_gpu_probe_priority_order(monkeypatch):
+    from openn3display import gpu_probe
+
+    monkeypatch.setattr(gpu_probe, "find_ffmpeg", lambda _p="": "ffmpeg")
+    monkeypatch.setattr(gpu_probe, "probe_dxgi_nvenc", lambda _p="": (True, "OK"))
+    monkeypatch.setattr(gpu_probe, "probe_ffmpeg_encoder", lambda _ff, codec, _args: (codec in ("h264_nvenc", "h264_amf"), "OK" if codec in ("h264_nvenc", "h264_amf") else "no"))
+    res = gpu_probe.detect_best_encoder()
+    assert res.selected_mode == "dxgi-nvenc"
+    assert res.available_modes == ("dxgi-nvenc", "d3d11-nvenc", "amf-d3d11")
+
+    monkeypatch.setattr(gpu_probe, "probe_dxgi_nvenc", lambda _p="": (False, "no nvidia"))
+    monkeypatch.setattr(gpu_probe, "probe_ffmpeg_encoder", lambda _ff, codec, _args: (codec == "h264_amf", "OK" if codec == "h264_amf" else "no"))
+    res2 = gpu_probe.detect_best_encoder()
+    assert res2.selected_mode == "amf-d3d11"
+    assert res2.available_modes == ("amf-d3d11",)
+
+
+def test_amf_ffmpeg_cmd_and_bitrate_parser():
+    from openn3display.streamer import build_ffmpeg_cmd, parse_bitrate_bps
+
+    cmd = build_ffmpeg_cmd(StreamConfig(encoder_mode="amf-d3d11", bitrate="10M", bufsize="400K"), ffmpeg_exe="ffmpeg")
+    assert "h264_amf" in cmd
+    assert "-usage" in cmd and "ultralowlatency" in cmd
+    assert parse_bitrate_bps("12M") == 12_000_000
+    assert parse_bitrate_bps("400K") == 400_000
+
+
+def test_start_receiver_usb_adb_forwards_without_rndis_ping(monkeypatch):
+    import subprocess
+    from openn3display.device import DeviceController
+
+    cfg = StreamConfig(transport_mode="usb-adb", receiver_backend="video0", auto_enable_adb=False)
+    dev = DeviceController(cfg)
+    monkeypatch.setattr(dev, "sync_video0_binary", lambda: (True, "ok"))
+    monkeypatch.setattr(dev, "stop_stock_ui", lambda: (True, "stopped"))
+    monkeypatch.setattr(dev, "_stop_video0_receiver", lambda: True)
+    monkeypatch.setattr(dev, "ping_host", lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("should not ping RNDIS in usb-adb mode")))
+
+    adb_calls: list[tuple[str, ...]] = []
+
+    def fake_adb(*args: str, timeout: float = 15.0):
+        adb_calls.append(args)
+        return subprocess.CompletedProcess(["adb", *args], 0, "5572\n", "")
+
+    def fake_shell(cmd: str, timeout: float = 15.0):
+        if "/proc/net/tcp" in cmd:
+            return subprocess.CompletedProcess(["adb"], 0, "0: 00000000:15C4 00000000:0000 0A\n", "")
+        return subprocess.CompletedProcess(["adb"], 0, "", "")
+
+    monkeypatch.setattr(dev, "adb", fake_adb)
+    monkeypatch.setattr(dev, "shell", fake_shell)
+    ok, msg = dev.start_receiver()
+    assert ok is True
+    assert "USB bulk" in msg
+    assert ("forward", "tcp:5572", "tcp:5572") in adb_calls

@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from collections import deque
 import csv
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import os
+import re
 import socket
 import struct
 import subprocess
@@ -15,7 +16,8 @@ import time
 from typing import Callable
 
 from .config import StreamConfig
-from .paths import find_ffmpeg
+from .gpu_probe import detect_best_encoder
+from .paths import find_dxgi_nvenc, find_ffmpeg
 
 AUD = b"\x00\x00\x00\x01\x09"
 MAX_PENDING_BUF_BYTES = 4 * 1024 * 1024
@@ -158,6 +160,26 @@ def build_ffmpeg_cmd(cfg: StreamConfig, ffmpeg_exe: str | None = None) -> list[s
         "-aud",
         "1",
     ]
+    amf_args = [
+        "-c:v",
+        "h264_amf",
+        "-usage",
+        "ultralowlatency",
+        "-quality",
+        "speed",
+        "-rc",
+        "cbr",
+        "-b:v",
+        cfg.bitrate,
+        "-maxrate",
+        cfg.bitrate,
+        "-bufsize",
+        cfg.bufsize,
+        "-g",
+        str(cfg.gop),
+        "-aud",
+        "1",
+    ]
     common_out = [
         "-an",
         "-fps_mode",
@@ -207,6 +229,18 @@ def build_ffmpeg_cmd(cfg: StreamConfig, ffmpeg_exe: str | None = None) -> list[s
             *qsv_args,
             *common_out,
         ]
+    if cfg.encoder_mode == "amf-d3d11":
+        return [
+            *common_in,
+            "-f",
+            "lavfi",
+            "-i",
+            f"ddagrab=framerate={cfg.fps}:draw_mouse=1:dup_frames={dup},hwdownload,format=bgra,scale={cfg.width}:{cfg.height}",
+            "-pix_fmt",
+            "nv12",
+            *amf_args,
+            *common_out,
+        ]
     if cfg.encoder_mode == "testsrc2":
         return [
             *common_in,
@@ -218,6 +252,21 @@ def build_ffmpeg_cmd(cfg: StreamConfig, ffmpeg_exe: str | None = None) -> list[s
             *common_out,
         ]
     raise ValueError(f"Unsupported encoder_mode: {cfg.encoder_mode}")
+
+
+def parse_bitrate_bps(rate: str) -> int:
+    """Parse bitrate string like '12M' or '8000K' into bits per second."""
+    s = rate.strip().upper()
+    if s.endswith("M"):
+        return int(s[:-1]) * 1_000_000
+    if s.endswith("K"):
+        return int(s[:-1]) * 1_000
+    return int(s)
+
+
+_NATIVE_STATS_RE = re.compile(
+    r"STATS\s+frames=(\d+)\s+idr=(\d+)\s+fps=([0-9.]+)\s+mbps=([0-9.]+)\s+send_ms=([0-9.]+)(?:\s+au=(\d+))?"
+)
 
 
 class StreamWorker:
@@ -261,12 +310,128 @@ class StreamWorker:
             except OSError:
                 pass
 
-    def run(self) -> StreamStats:
-        cmd = build_ffmpeg_cmd(self.cfg)
+    def _run_native_dxgi_nvenc(self, resolved_cfg: StreamConfig) -> StreamStats:
+        """Run native C++ DXGI Desktop Duplication -> D3D11 NVENC -> TCP sender (zero-copy GPU)."""
+        exe = find_dxgi_nvenc()
+        if not exe:
+            raise RuntimeError("Native n3_dxgi_nvenc.exe not found; switch encoder mode to auto or d3d11-nvenc")
+        target_host = resolved_cfg.effective_host()
+        cmd = [
+            exe,
+            "--host",
+            target_host,
+            "--port",
+            str(resolved_cfg.port),
+            "--fps",
+            str(resolved_cfg.fps),
+            "--width",
+            str(resolved_cfg.width),
+            "--height",
+            str(resolved_cfg.height),
+            "--bitrate",
+            str(parse_bitrate_bps(resolved_cfg.bitrate)),
+            "--gop",
+            str(resolved_cfg.gop),
+        ]
+        if resolved_cfg.duration_sec > 0:
+            cmd.extend(["--duration", f"{resolved_cfg.duration_sec:.3f}"])
+        if self.dry_run_enc:
+            cmd.append("--dry-run")
+
         self._log(
-            f"Starting stream mode={self.cfg.encoder_mode} "
-            f"{self.cfg.width}x{self.cfg.height}@{self.cfg.fps}fps "
-            f"bitrate={self.cfg.bitrate} bufsize={self.cfg.bufsize}"
+            f"Starting native DXGI->D3D11 NVENC sender -> {target_host}:{resolved_cfg.port} "
+            f"({resolved_cfg.width}x{resolved_cfg.height}@{resolved_cfg.fps}fps {resolved_cfg.bitrate})"
+        )
+        stats = StreamStats()
+        t0_ns = time.perf_counter_ns()
+        stderr_lines: deque[str] = deque(maxlen=32)
+        creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+        proc: subprocess.Popen | None = None
+        stderr_thread: threading.Thread | None = None
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                creationflags=creationflags,
+            )
+            self._proc = proc
+            if proc.stderr is not None:
+                def _drain(stream=proc.stderr) -> None:
+                    try:
+                        for line in stream:
+                            s = line.strip()
+                            if s:
+                                stderr_lines.append(s)
+                    except OSError:
+                        pass
+
+                stderr_thread = threading.Thread(target=_drain, daemon=True)
+                stderr_thread.start()
+
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                if self._stop.is_set():
+                    break
+                m = _NATIVE_STATS_RE.search(line)
+                if m:
+                    stats.frames = int(m.group(1))
+                    stats.idr_frames = int(m.group(2))
+                    stats.fps = float(m.group(3))
+                    stats.bitrate_mbps = float(m.group(4))
+                    stats.last_send_ms = float(m.group(5))
+                    if m.group(6):
+                        stats.last_au_bytes = int(m.group(6))
+                    stats.elapsed_sec = (time.perf_counter_ns() - t0_ns) / 1e9
+                    if self.on_stats:
+                        self.on_stats(StreamStats(**stats.__dict__))
+        finally:
+            if proc is not None:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=2)
+                for pipe in (proc.stdout, proc.stderr):
+                    if pipe is not None:
+                        try:
+                            pipe.close()
+                        except OSError:
+                            pass
+            if stderr_thread is not None:
+                stderr_thread.join(timeout=1.0)
+            self._proc = None
+
+        stats.elapsed_sec = (time.perf_counter_ns() - t0_ns) / 1e9
+        if not self._stop.is_set() and proc is not None and proc.returncode not in (0, None):
+            tail = " | ".join(stderr_lines)
+            raise RuntimeError(f"n3_dxgi_nvenc exited with code {proc.returncode}: {tail or 'no stderr'}")
+        return stats
+
+    def run(self) -> StreamStats:
+        self.cfg.validate()
+        active_cfg = self.cfg
+        if active_cfg.encoder_mode == "auto":
+            probe = detect_best_encoder(active_cfg.ffmpeg_path)
+            self._log(f"Auto-detected GPU encoder: {probe.summary()}")
+            active_cfg = replace(active_cfg, encoder_mode=probe.selected_mode)  # type: ignore[arg-type]
+
+        if active_cfg.encoder_mode == "dxgi-nvenc":
+            return self._run_native_dxgi_nvenc(active_cfg)
+
+        cmd = build_ffmpeg_cmd(active_cfg)
+        target_host = active_cfg.effective_host()
+        self._log(
+            f"Starting stream mode={active_cfg.encoder_mode} transport={active_cfg.transport_mode} "
+            f"-> {target_host}:{active_cfg.port} "
+            f"{active_cfg.width}x{active_cfg.height}@{active_cfg.fps}fps "
+            f"bitrate={active_cfg.bitrate} bufsize={active_cfg.bufsize}"
         )
 
         sock: socket.socket | None = None
@@ -290,7 +455,7 @@ class StreamWorker:
                 writer = None
 
             if not self.dry_run_enc:
-                sock = socket.create_connection((self.cfg.host, self.cfg.port), timeout=6)
+                sock = socket.create_connection((target_host, active_cfg.port), timeout=6)
                 sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 self._sock = sock
 

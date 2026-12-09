@@ -9,11 +9,13 @@ from pathlib import Path
 import re
 from typing import Literal
 
-EncoderMode = Literal["d3d11-nvenc", "nvenc-cpu", "qsv-zc", "testsrc2"]
+EncoderMode = Literal["auto", "dxgi-nvenc", "d3d11-nvenc", "nvenc-cpu", "qsv-zc", "amf-d3d11", "testsrc2"]
 TimestampMode = Literal["real", "zero", "synthetic"]
 ReceiverBackend = Literal["video0", "omx"]
-VALID_ENCODER_MODES = ("d3d11-nvenc", "nvenc-cpu", "qsv-zc", "testsrc2")
+TransportMode = Literal["usb-adb", "rndis-tcp"]
+VALID_ENCODER_MODES = ("auto", "dxgi-nvenc", "d3d11-nvenc", "nvenc-cpu", "qsv-zc", "amf-d3d11", "testsrc2")
 VALID_RECEIVER_BACKENDS = ("video0", "omx")
+VALID_TRANSPORT_MODES = ("usb-adb", "rndis-tcp")
 _HOST_RE = re.compile(r"^[A-Za-z0-9._:-]{1,253}$")
 _RATE_RE = re.compile(r"^[1-9]\d*[kKmM]?$")
 
@@ -61,7 +63,8 @@ class StreamConfig:
 
     host: str = "192.168.60.2"
     port: int = 5572
-    encoder_mode: EncoderMode = "d3d11-nvenc"
+    transport_mode: TransportMode = "usb-adb"
+    encoder_mode: EncoderMode = "auto"
     fps: int = 60
     width: int = 1920
     height: int = 1080
@@ -83,11 +86,17 @@ class StreamConfig:
     csv_log_path: str = ""
     omx: OmxConfig = field(default_factory=OmxConfig)
 
+    def effective_host(self) -> str:
+        """Return target TCP host (`127.0.0.1` for driverless USB ADB forward, else RNDIS host)."""
+        return "127.0.0.1" if self.transport_mode == "usb-adb" else self.host
+
     def validate(self) -> None:
         if not _HOST_RE.match(self.host):
             raise ValueError(f"Invalid host: {self.host!r}")
         if not (1 <= self.port <= 65535):
             raise ValueError(f"Invalid port: {self.port}")
+        if self.transport_mode not in VALID_TRANSPORT_MODES:
+            raise ValueError(f"Unsupported transport_mode: {self.transport_mode!r}")
         if self.encoder_mode not in VALID_ENCODER_MODES:
             raise ValueError(f"Unsupported encoder_mode: {self.encoder_mode!r}")
         if self.receiver_backend not in VALID_RECEIVER_BACKENDS:
@@ -125,10 +134,30 @@ class StreamConfig:
 
 
 PRESETS: dict[str, dict] = {
-    "FPV Sim Low-Latency (VIDEO0 Zero-Copy, No /vendor Writes)": {
+    "Plug-and-Play USB Bulk + Auto GPU (VIDEO0, No Static IP)": {
+        "transport_mode": "usb-adb",
         "receiver_backend": "video0",
         "video0_max_queued": 3,
-        "encoder_mode": "d3d11-nvenc",
+        "encoder_mode": "auto",
+        "fps": 60,
+        "bitrate": "12M",
+        "bufsize": "400K",
+        "gop": 120,
+        "use_experimental_mod": True,
+        "omx": {
+            "disable_reorder": True,
+            "tcp_nodelay": True,
+            "in_buf": 4,
+            "main_buf": 4,
+            "skip_sub": True,
+            "ts_mode": "real",
+        },
+    },
+    "FPV Sim Low-Latency (VIDEO0 Zero-Copy, RNDIS TCP)": {
+        "transport_mode": "rndis-tcp",
+        "receiver_backend": "video0",
+        "video0_max_queued": 3,
+        "encoder_mode": "auto",
         "fps": 60,
         "bitrate": "12M",
         "bufsize": "400K",

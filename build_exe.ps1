@@ -23,6 +23,7 @@ try {
         --paths "src" `
         --add-data "device\prebuilt\mod_pc_display_exp.so;device\prebuilt" `
         --add-data "device\prebuilt\n3_video0_rx;device\prebuilt" `
+        --add-data "device\prebuilt\SHA256SUMS.txt;device\prebuilt" `
         --add-data "device\scripts\run_pcd_exp.sh;device\scripts" `
         --collect-all "customtkinter" `
         --collect-all "libusb_package" `
@@ -55,6 +56,12 @@ try {
 
         Write-Host "Bundling FFmpeg from $ffPath..."
         Copy-Item $ffPath (Join-Path $BinDir "ffmpeg.exe") -Force
+
+        $DxgiSrc = Join-Path $Root "host\dxgi-nvenc-sender\n3_dxgi_nvenc.exe"
+        if (Test-Path $DxgiSrc) {
+            Write-Host "Bundling native zero-copy DXGI->NVENC sender from $DxgiSrc..."
+            Copy-Item $DxgiSrc (Join-Path $BinDir "n3_dxgi_nvenc.exe") -Force
+        }
 
         $AdbDir = Split-Path -Parent $adbPath
         Write-Host "Bundling ADB + DLLs from $AdbDir..."
