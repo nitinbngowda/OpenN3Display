@@ -326,29 +326,42 @@ class StreamWorker:
                 except OSError:
                     break
                 if not chunk:
-                    # Flush final trailing AU at EOF
-                    for au in split_aus(buf, flush=True):
-                        t_enc = time.perf_counter_ns()
-                        if sock is not None:
-                            sock.sendall(struct.pack("<I", len(au)) + au)
-                        t_done = time.perf_counter_ns()
-                        nal_type, is_idr = analyze_au(au)
-                        send_ms = (t_done - t_enc) / 1e6
-                        if writer:
-                            writer.writerow(
-                                [stats.frames, f"{(t_enc - t0_ns) / 1e6:.3f}", f"{send_ms:.3f}", len(au), nal_type, is_idr]
-                            )
-                        stats.frames += 1
-                        stats.idr_frames += is_idr
-                        stats.last_au_bytes = len(au)
-                        stats.last_send_ms = send_ms
-                        stats.elapsed_sec = (t_done - t0_ns) / 1e9
+                    # Flush final trailing AU at natural EOF (skip if user clicked Stop)
+                    if not self._stop.is_set():
+                        for au in split_aus(buf, flush=True):
+                            t_enc = time.perf_counter_ns()
+                            if sock is not None:
+                                try:
+                                    sock.sendall(struct.pack("<I", len(au)) + au)
+                                except OSError:
+                                    if self._stop.is_set():
+                                        break
+                                    raise
+                            t_done = time.perf_counter_ns()
+                            nal_type, is_idr = analyze_au(au)
+                            send_ms = (t_done - t_enc) / 1e6
+                            if writer:
+                                writer.writerow(
+                                    [stats.frames, f"{(t_enc - t0_ns) / 1e6:.3f}", f"{send_ms:.3f}", len(au), nal_type, is_idr]
+                                )
+                            stats.frames += 1
+                            stats.idr_frames += is_idr
+                            stats.last_au_bytes = len(au)
+                            stats.last_send_ms = send_ms
+                            stats.elapsed_sec = (t_done - t0_ns) / 1e9
                     break
                 buf.extend(chunk)
                 for au in split_aus(buf):
+                    if self._stop.is_set():
+                        break
                     t_enc = time.perf_counter_ns()
                     if sock is not None:
-                        sock.sendall(struct.pack("<I", len(au)) + au)
+                        try:
+                            sock.sendall(struct.pack("<I", len(au)) + au)
+                        except OSError:
+                            if self._stop.is_set():
+                                break
+                            raise
                     t_done = time.perf_counter_ns()
                     nal_type, is_idr = analyze_au(au)
                     send_ms = (t_done - t_enc) / 1e6
