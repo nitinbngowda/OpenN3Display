@@ -14,7 +14,7 @@ import time
 from typing import Callable
 
 from .config import StreamConfig
-from .paths import bundled_launcher_sh, find_adb
+from .paths import bundled_launcher_sh, find_adb, find_opendji_root
 
 DEVICE_SCRATCH = "/data/local/tmp/odji"
 DEVICE_LAUNCHER = f"{DEVICE_SCRATCH}/run_pcd_exp.sh"
@@ -150,9 +150,10 @@ class DeviceController:
 
     def run_in_dji_services(self, command: str, timeout: float = 45.0) -> tuple[int, str]:
         """Execute a device shell command inside the `dji_services` domain via OpenDJI's USB helper."""
-        tools_root = Path(self.cfg.opendji_root) / "tools" / "root"
+        opendji_root = find_opendji_root(self.cfg.opendji_root)
+        tools_root = Path(opendji_root) / "tools" / "root"
         if not (tools_root / "vendor_push.py").is_file():
-            return 1, f"OpenDJI tools/root/vendor_push.py not found under {self.cfg.opendji_root}"
+            return 1, f"OpenDJI tools/root/vendor_push.py not found under {opendji_root}"
 
         if str(tools_root) not in sys.path:
             sys.path.insert(0, str(tools_root))

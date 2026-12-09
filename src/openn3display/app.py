@@ -306,23 +306,32 @@ class OpenN3DisplayApp(ctk.CTk):
         btns = ctk.CTkFrame(self.tab_mod)
         btns.pack(fill="x", padx=8, pady=(0, 8))
 
-        ctk.CTkButton(btns, text="Run Pre-Flight Check", width=170, command=self._on_preflight).pack(
-            side="left", padx=10, pady=10
+        ctk.CTkButton(btns, text="Run Pre-Flight Check", width=155, command=self._on_preflight).pack(
+            side="left", padx=(10, 6), pady=10
         )
+        self.btn_backup_vendor = ctk.CTkButton(
+            btns,
+            text="Backup /vendor",
+            fg_color="#2d5f73",
+            width=135,
+            command=self._on_backup_vendor,
+        )
+        self.btn_backup_vendor.pack(side="left", padx=6, pady=10)
+        self._device_action_buttons.append(self.btn_backup_vendor)
         self.btn_install_mod = ctk.CTkButton(
             btns,
-            text="Install / Update Experimental Mod",
+            text="Install / Verify Mod",
             fg_color="#1f7a4c",
             hover_color="#17613b",
-            width=230,
+            width=165,
             command=self._on_install_mod,
         )
         self.btn_install_mod.pack(side="left", padx=6, pady=10)
         self.btn_sync_launcher = ctk.CTkButton(
             btns,
-            text="Sync run_pcd_exp.sh Only",
+            text="Sync Launcher",
             fg_color="#3a506b",
-            width=180,
+            width=125,
             command=self._on_sync_launcher,
         )
         self.btn_sync_launcher.pack(side="left", padx=6, pady=10)
@@ -672,6 +681,17 @@ class OpenN3DisplayApp(ctk.CTk):
             self._safe_after(0, lambda o=out: self._set_textbox(self.txt_mod, o))
 
         threading.Thread(target=work, daemon=True).start()
+
+    def _on_backup_vendor(self) -> None:
+        cfg = self._collect_cfg_from_ui()
+
+        def work() -> None:
+            ok, msg = ModManager(cfg, on_log=self._log).backup_vendor_partitions()
+            out = ("OK: " if ok else "FAILED: ") + msg
+            self._safe_after(0, lambda o=out: self._set_textbox(self.txt_mod, o))
+            self._safe_after(0, self._refresh_status_async)
+
+        self._run_serialized_device_op("BACKING UP /vendor...", work)
 
     def _on_sync_launcher(self) -> None:
         cfg = self._collect_cfg_from_ui()

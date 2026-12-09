@@ -30,10 +30,25 @@ def bundled_launcher_sh() -> Path:
     return resource_root() / "device" / "scripts" / "run_pcd_exp.sh"
 
 
+def _portable_bin_candidates(exe_name: str) -> list[Path]:
+    """Return candidate paths for bundled binaries next to the exe or inside `_MEIPASS`."""
+    candidates: list[Path] = []
+    if getattr(sys, "frozen", False):
+        exe_dir = Path(sys.executable).resolve().parent
+        candidates.append(exe_dir / "bin" / exe_name)
+        candidates.append(exe_dir / exe_name)
+    root = resource_root()
+    candidates.append(root / "bin" / exe_name)
+    return candidates
+
+
 def find_ffmpeg(preferred: str = "") -> str:
-    """Locate ffmpeg.exe from preferred override, PATH, or WinGet Gyan.FFmpeg install."""
+    """Locate ffmpeg.exe from preferred override, bundled portable bin/, PATH, or WinGet."""
     if preferred and Path(preferred).is_file():
         return str(Path(preferred))
+    for cand in _portable_bin_candidates("ffmpeg.exe"):
+        if cand.is_file():
+            return str(cand)
     found = shutil.which("ffmpeg")
     if found:
         return found
@@ -66,9 +81,12 @@ def find_ffmpeg(preferred: str = "") -> str:
 
 
 def find_adb(preferred: str = "") -> str:
-    """Locate adb.exe from preferred override, PATH, or Android SDK platform-tools."""
+    """Locate adb.exe from preferred override, bundled portable bin/, PATH, or Android SDK."""
     if preferred and Path(preferred).is_file():
         return str(Path(preferred))
+    for cand in _portable_bin_candidates("adb.exe"):
+        if cand.is_file():
+            return str(cand)
     found = shutil.which("adb")
     if found:
         return found
@@ -78,3 +96,18 @@ def find_adb(preferred: str = "") -> str:
         if sdk_adb.is_file():
             return str(sdk_adb)
     return "adb"
+
+
+def find_opendji_root(preferred: str = "") -> str:
+    """Locate OpenDJI root containing `tools/root/vendor_push.py` (bundled portable folder first)."""
+    if preferred and (Path(preferred) / "tools" / "root" / "vendor_push.py").is_file():
+        return str(Path(preferred))
+    candidates: list[Path] = []
+    if getattr(sys, "frozen", False):
+        exe_dir = Path(sys.executable).resolve().parent
+        candidates.append(exe_dir / "opendji")
+    candidates.append(resource_root() / "opendji")
+    for cand in candidates:
+        if (cand / "tools" / "root" / "vendor_push.py").is_file():
+            return str(cand)
+    return preferred or r"C:\Development\OpenDJI"

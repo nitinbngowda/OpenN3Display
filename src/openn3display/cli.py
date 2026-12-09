@@ -8,7 +8,7 @@ import sys
 from . import __version__
 from .config import PRESETS, StreamConfig, load_settings
 from .device import DeviceController
-from .mod_manager import verify_vendor_backups
+from .mod_manager import ModManager, verify_vendor_backups
 from .streamer import StreamWorker
 
 
@@ -36,6 +36,9 @@ def main(argv: list[str] | None = None) -> int:
 
     p_vb = sub.add_parser("verify-backups", help="Verify vendor.img and vendor_2.img against manifest.json")
     p_vb.add_argument("--backup-dir", default=r"C:\n3-backup")
+
+    p_bv = sub.add_parser("backup-vendor", help="Read-only backup of /dev/block/by-name/vendor and vendor_2 with SHA-256 manifest")
+    p_bv.add_argument("--backup-dir", default=r"C:\n3-backup")
 
     args = ap.parse_args(argv)
     cfg = load_settings()
@@ -67,6 +70,11 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "verify-backups":
         ok, msg = verify_vendor_backups(args.backup_dir)
+        print(("OK: " if ok else "FAILED: ") + msg)
+        return 0 if ok else 1
+
+    if args.cmd == "backup-vendor":
+        ok, msg = ModManager(cfg, on_log=print).backup_vendor_partitions(args.backup_dir)
         print(("OK: " if ok else "FAILED: ") + msg)
         return 0 if ok else 1
 

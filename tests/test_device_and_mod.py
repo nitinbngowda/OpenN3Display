@@ -289,3 +289,43 @@ def test_mod_manager_remove_refuses_when_mapped(monkeypatch):
     assert shell_calls == []
 
 
+def test_mod_manager_skips_push_when_already_installed_same_md5(monkeypatch):
+    mgr = ModManager(StreamConfig())
+    fake_pf = PreflightResult(
+        ok=True,
+        status=DeviceStatus(adb_ok=True, vendor_is_ro=True, exp_mod_md5="abc123"),
+        local_mod_md5="abc123",
+        local_mod_bytes=29304,
+        backups_ok=True,
+        backup_details="vendor.img=OK",
+        warnings=[],
+        blockers=[],
+    )
+    monkeypatch.setattr(mgr, "preflight", lambda require_battery_known=False: fake_pf)
+    monkeypatch.setattr(mgr.dev, "sync_launcher_script", lambda: (True, "Synced"))
+
+    ok, msg = mgr.install_experimental_mod()
+    assert ok is True
+    assert "skipped /vendor write" in msg
+
+
+def test_mod_manager_refuses_overwrite_when_different_md5_without_force(monkeypatch):
+    mgr = ModManager(StreamConfig())
+    fake_pf = PreflightResult(
+        ok=True,
+        status=DeviceStatus(adb_ok=True, vendor_is_ro=True, exp_mod_md5="oldmd5"),
+        local_mod_md5="newmd5",
+        local_mod_bytes=29304,
+        backups_ok=True,
+        backup_details="vendor.img=OK",
+        warnings=[],
+        blockers=[],
+    )
+    monkeypatch.setattr(mgr, "preflight", lambda require_battery_known=False: fake_pf)
+
+    ok, msg = mgr.install_experimental_mod(force=False)
+    assert ok is False
+    assert "already exists with a different MD5" in msg
+
+
+

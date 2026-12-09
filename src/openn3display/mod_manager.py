@@ -12,7 +12,7 @@ from typing import Callable
 from .config import StreamConfig
 from .device import DeviceController, DeviceStatus
 from .elf_validate import ElfValidationError, validate_library
-from .paths import bundled_mod_so
+from .paths import bundled_mod_so, find_opendji_root
 
 REMOTE_EXP_SO = "/vendor/mod_pc_display_exp.so"
 
@@ -136,7 +136,8 @@ class ModManager:
         if not backups_ok:
             blockers.append(f"Backup check failed: {backup_details}")
 
-        vp = Path(self.cfg.opendji_root) / "tools" / "root" / "vendor_push.py"
+        opendji_root = find_opendji_root(self.cfg.opendji_root)
+        vp = Path(opendji_root) / "tools" / "root" / "vendor_push.py"
         if not vp.is_file():
             blockers.append(f"OpenDJI vendor_push.py not found at {vp}")
 
@@ -151,17 +152,100 @@ class ModManager:
             blockers=blockers,
         )
 
-    def install_experimental_mod(self) -> tuple[bool, str]:
+    def backup_vendor_partitions(self, backup_dir: str | None = None) -> tuple[bool, str]:
+        """Read-only dump of `/dev/block/by-name/vendor` and `vendor_2` with SHA-256 manifest."""
+        bdir = Path(backup_dir or self.cfg.backup_dir)
+        bdir.mkdir(parents=True, exist_ok=True)
+        manifest_path = bdir / "manifest.json"
+        if manifest_path.is_file():
+            try:
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            except Exception:
+                manifest = {"created_by": "OpenN3Display", "device_class": "e3t", "partitions": {}}
+        else:
+            manifest = {"created_by": "OpenN3Display", "device_class": "e3t", "partitions": {}}
+
+        parts = manifest.setdefault("partitions", {})
+        backed_up: list[str] = []
+
+        for name in ("vendor", "vendor_2"):
+            dev_node = f"/dev/block/by-name/{name}"
+            self._log(f"Computing device SHA-256 for {dev_node} (read-only)...")
+            r_sha = self.dev.shell(f"sha256sum {dev_node}", timeout=60.0)
+            if r_sha.returncode != 0 or not r_sha.stdout.strip():
+                return False, f"Failed reading {dev_node} SHA-256: {r_sha.stderr or r_sha.stdout}"
+            dev_sha = r_sha.stdout.strip().split()[0].lower()
+
+            out_img = bdir / f"{name}.img"
+            self._log(f"Streaming {dev_node} -> {out_img} (zero writes to goggles)...")
+            flags = 0x08000000 if sys.platform == "win32" else 0  # CREATE_NO_WINDOW
+            import subprocess
+
+            proc = subprocess.Popen(
+                [self.dev.adb_exe, "exec-out", f"dd if={dev_node} bs=1048576 2>/dev/null"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                creationflags=flags,
+            )
+            h = hashlib.sha256()
+            total = 0
+            try:
+                assert proc.stdout is not None
+                with out_img.open("wb") as f:
+                    while True:
+                        chunk = proc.stdout.read(262144)
+                        if not chunk:
+                            break
+                        f.write(chunk)
+                        h.update(chunk)
+                        total += len(chunk)
+                _, err_b = proc.communicate(timeout=30.0)
+            except Exception as exc:
+                proc.kill()
+                return False, f"Backup stream interrupted for {name}: {exc}"
+
+            if proc.returncode != 0 or total == 0:
+                return False, f"Backup dump failed for {name} (rc={proc.returncode}, bytes={total}): {err_b.decode('utf-8', 'replace')}"
+            host_sha = h.hexdigest().lower()
+            if host_sha != dev_sha:
+                return False, f"Backup SHA-256 mismatch for {name}: device={dev_sha[:12]} host={host_sha[:12]}"
+
+            parts[name] = {"size": total, "sha256": host_sha}
+            backed_up.append(f"{name}.img ({total // (1024 * 1024)} MiB, sha256={host_sha[:12]})")
+
+        manifest_path.write_text(json.dumps(manifest, indent=1) + "\n", encoding="utf-8")
+        self._log(f"Saved verified vendor backup manifest: {manifest_path}")
+        return True, "Backed up & verified: " + ", ".join(backed_up)
+
+    def install_experimental_mod(self, force: bool = False) -> tuple[bool, str]:
         """Atomically install `mod_pc_display_exp.so` to `/vendor/mod_pc_display_exp.so` and verify."""
         pf = self.preflight(require_battery_known=False)
         if not pf.ok:
             return False, "Pre-flight blocked: " + "; ".join(pf.blockers)
 
+        # Skip /vendor write completely if the exact same binary is already installed
+        if pf.status.exp_mod_md5:
+            if pf.status.exp_mod_md5.lower() == pf.local_mod_md5.lower():
+                ok_sh, msg_sh = self.dev.sync_launcher_script()
+                if not ok_sh:
+                    return False, f"Mod already installed (md5={pf.local_mod_md5}), but launcher sync failed: {msg_sh}"
+                self._log(
+                    f"{REMOTE_EXP_SO} already exists with matching MD5 ({pf.local_mod_md5}); skipped /vendor write."
+                )
+                return True, f"Already installed & verified ({REMOTE_EXP_SO}, md5={pf.local_mod_md5}); skipped /vendor write"
+            if not force:
+                return (
+                    False,
+                    f"{REMOTE_EXP_SO} already exists with a different MD5 "
+                    f"(device={pf.status.exp_mod_md5} vs bundled={pf.local_mod_md5}). "
+                    "Remove the existing mod first or confirm overwrite.",
+                )
+
         before_stock = pf.status.stock_mod_md5
         before_hook = pf.status.hook_mod_md5
         local_so = bundled_mod_so()
 
-        tools_root = Path(self.cfg.opendji_root) / "tools" / "root"
+        tools_root = Path(find_opendji_root(self.cfg.opendji_root)) / "tools" / "root"
         if str(tools_root) not in sys.path:
             sys.path.insert(0, str(tools_root))
 

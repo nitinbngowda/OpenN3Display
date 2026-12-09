@@ -1,12 +1,15 @@
 param(
     [switch]$OneDir,
-    [switch]$Console
+    [switch]$Portable,
+    [switch]$Console,
+    [string]$OpenDjiRoot = "C:\Development\OpenDJI"
 )
 
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 Push-Location $Root
 try {
+    if ($Portable) { $OneDir = $true }
     $ModeFlag = if ($OneDir) { "--onedir" } else { "--onefile" }
     $WinFlag  = if ($Console) { "--console" } else { "--windowed" }
 
@@ -36,6 +39,55 @@ try {
     if (-not (Test-Path $OutPath)) {
         throw "Expected executable not found: $OutPath"
     }
+
+    if ($Portable) {
+        $DistDir = Join-Path $Root "dist\OpenN3Display"
+        $BinDir  = Join-Path $DistDir "bin"
+        New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
+
+        # Locate and bundle ffmpeg.exe + adb.exe (+ ADB DLLs)
+        $ffPath = & python -c "import sys; sys.path.insert(0, 'src'); from openn3display.paths import find_ffmpeg; print(find_ffmpeg())"
+        $adbPath = & python -c "import sys; sys.path.insert(0, 'src'); from openn3display.paths import find_adb; print(find_adb())"
+
+        if (-not (Test-Path $ffPath)) { throw "ffmpeg.exe not found at: $ffPath" }
+        if (-not (Test-Path $adbPath)) { throw "adb.exe not found at: $adbPath" }
+
+        Write-Host "Bundling FFmpeg from $ffPath..."
+        Copy-Item $ffPath (Join-Path $BinDir "ffmpeg.exe") -Force
+
+        $AdbDir = Split-Path -Parent $adbPath
+        Write-Host "Bundling ADB + DLLs from $AdbDir..."
+        foreach ($f in @("adb.exe", "AdbWinApi.dll", "AdbWinUsbApi.dll", "libwinpthread-1.dll")) {
+            $srcFile = Join-Path $AdbDir $f
+            if (Test-Path $srcFile) {
+                Copy-Item $srcFile (Join-Path $BinDir $f) -Force
+            }
+        }
+
+        # Bundle MIT OpenDJI vendor_push.py + duml package so zero external repo is needed
+        $OdjiRootSrc = Join-Path $OpenDjiRoot "tools\root\vendor_push.py"
+        $OdjiDumlSrc = Join-Path $OpenDjiRoot "tools\duml\duml"
+        if (-not (Test-Path $OdjiRootSrc)) { throw "OpenDJI vendor_push.py not found at: $OdjiRootSrc" }
+        if (-not (Test-Path $OdjiDumlSrc)) { throw "OpenDJI duml package not found at: $OdjiDumlSrc" }
+
+        $OdjiRootDst = Join-Path $DistDir "opendji\tools\root"
+        $OdjiDumlDst = Join-Path $DistDir "opendji\tools\duml\duml"
+        New-Item -ItemType Directory -Force -Path $OdjiRootDst, $OdjiDumlDst | Out-Null
+        Copy-Item $OdjiRootSrc (Join-Path $OdjiRootDst "vendor_push.py") -Force
+        Copy-Item (Join-Path $OdjiDumlSrc "*.py") $OdjiDumlDst -Force
+
+        # Copy README & LICENSE into portable folder
+        Copy-Item (Join-Path $Root "README.md") (Join-Path $DistDir "README.md") -Force
+        Copy-Item (Join-Path $Root "LICENSE") (Join-Path $DistDir "LICENSE") -Force
+
+        $ZipPath = Join-Path $Root "dist\OpenN3Display-Portable-Windows-x64.zip"
+        if (Test-Path $ZipPath) { Remove-Item $ZipPath -Force }
+        Write-Host "Creating portable archive: $ZipPath..."
+        Compress-Archive -Path $DistDir -DestinationPath $ZipPath -CompressionLevel Optimal
+        $ZipItem = Get-Item $ZipPath
+        Write-Host ("Portable package ready: {0} ({1:N0} bytes)" -f $ZipItem.FullName, $ZipItem.Length)
+    }
+
     $Item = Get-Item $OutPath
     Write-Host ("Build succeeded: {0} ({1:N0} bytes)" -f $Item.FullName, $Item.Length)
 }
