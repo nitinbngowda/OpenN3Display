@@ -67,10 +67,16 @@ stop_daemons() {
 
 wait_glasses_stopped() {
     setprop dji.glasses_service 0
+    # If custom LD_PRELOAD dji_glasses is running in u:r:dji_services:s0, signal helper to stop it cleanly
+    if [ -f "$RUN_DIR/menu_helper.pid" ]; then
+        echo 1 > "$RUN_DIR/glasses_stop"
+    fi
+    pkill -x dji_glasses 2>/dev/null || true
     i=0
     while [ "$i" -lt 30 ]; do
         st="$(getprop init.svc.dji_glasses 2>/dev/null)"
-        if [ "$st" = "stopped" ]; then
+        mb="$(grep -c 0x1c00 /proc/net/unix 2>/dev/null)"
+        if [ "$st" = "stopped" ] && [ "$mb" = "0" ]; then
             return 0
         fi
         sleep 0.2
@@ -87,10 +93,18 @@ ensure_sparrow2_hook() {
     /system/bin/sh "$ANALOG_HOME/s2_rf_switch.sh" setup
 }
 
+restore_glasses_ui() {
+    if [ -f "$RUN_DIR/menu_helper.pid" ] && [ -f /vendor/mod_n3_menu.so ] && [ ! -f "$RUN_DIR/no_menu" ]; then
+        echo 1 > "$RUN_DIR/glasses_start"
+    else
+        setprop dji.glasses_service 1
+    fi
+}
+
 do_stop() {
     stop_daemons
     "$USB3_CTL" restore >/dev/null 2>&1
-    setprop dji.glasses_service 1
+    restore_glasses_ui
     echo "ANALOG_STOPPED"
 }
 
@@ -181,10 +195,10 @@ case "$cmd" in
         DUR="${1:-6}"
         sync_runtime
         stop_daemons
-        trap 'setprop dji.glasses_service 1' EXIT INT TERM
+        trap 'restore_glasses_ui' EXIT INT TERM
         wait_glasses_stopped || { echo "ERROR: dji_glasses did not stop in time"; exit 1; }
         "$ANALOG_HOME/n3_analog_disp" --synth-test --duration "$DUR" 2>&1
-        setprop dji.glasses_service 1
+        restore_glasses_ui
         echo "SYNTH_DONE"
         ;;
     synth-menu)

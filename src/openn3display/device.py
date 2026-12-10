@@ -284,9 +284,12 @@ class DeviceController:
         return True, f"Synced {DEVICE_LAUNCHER} ({want[:12]})"
 
     def stop_stock_ui(self, timeout_sec: float = 15.0) -> tuple[bool, str]:
-        """Sequencing fix: setprop 0 -> poll init.svc.dji_glasses==stopped -> sleep 1s -> clear lock/arm."""
+        """Sequencing fix: setprop 0 (+ signal menu helper if active) -> poll stopped & 0x1c00==0 -> sleep 1s -> clear lock/arm."""
         self._log("Stopping stock goggle UI (setprop dji.glasses_service 0)...")
-        r = self.shell("setprop dji.glasses_service 0")
+        r = self.shell(
+            "setprop dji.glasses_service 0; "
+            "[ -f /data/local/tmp/odji/menu_helper.pid ] && echo 1 > /data/local/tmp/odji/glasses_stop; true"
+        )
         if r.returncode != 0:
             return False, f"setprop 0 failed: {r.stderr or r.stdout}"
 
@@ -294,7 +297,8 @@ class DeviceController:
         stopped = False
         while time.monotonic() - t0 < timeout_sec:
             st = self.shell("getprop init.svc.dji_glasses").stdout.strip()
-            if st == "stopped":
+            mb = self.shell("grep -c 0x1c00 /proc/net/unix 2>/dev/null").stdout.strip()
+            if st == "stopped" and (mb == "0" or mb == ""):
                 stopped = True
                 self._log(f"init.svc.dji_glasses=stopped in {time.monotonic() - t0:.2f}s")
                 break
