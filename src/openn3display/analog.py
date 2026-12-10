@@ -211,6 +211,13 @@ class AnalogController:
                 f"mv -f /vendor/.mod_n3_menu.so.tmp {DEVICE_MENU_SO} && "
                 f"chmod 755 {DEVICE_MENU_SO} && sync"
             )
+            # Also stage the 4 tiny analog helper binaries into /vendor/odji (~395 KB, vendor_file label)
+            # so cold-boot u:r:start_dji_system:s0 can execute them standalone without a PC!
+            self.dev.run_in_dji_services(
+                "mkdir -p /vendor/odji && "
+                "for b in die_probe s2_usb3_ctl s2_sdr_daemon n3_analog_disp; do "
+                f"cp {DEVICE_ANALOG_HOME}/$b /vendor/odji/$b && chmod 755 /vendor/odji/$b; done && sync"
+            )
         finally:
             self.dev.shell("mount -o remount,ro /vendor")
             self.dev.shell("rm -f /data/dji/.n3_menu_stage")
@@ -250,7 +257,7 @@ class AnalogController:
         self._stop_glasses_clean()
         try:
             self.dev.shell("mount -o remount,rw /vendor")
-            self.dev.run_in_dji_services(f"rm -f {DEVICE_MENU_SO} && sync")
+            self.dev.run_in_dji_services(f"rm -rf {DEVICE_MENU_SO} /vendor/odji && sync")
         finally:
             self.dev.shell("mount -o remount,ro /vendor")
         if not self._vendor_is_ro():

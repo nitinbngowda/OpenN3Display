@@ -18,17 +18,17 @@
 ODJI_DIR="/data/local/tmp/odji"
 ANALOG_HOME="/data/dji/analog"
 VENDOR_ODJI="/vendor/odji"
-if [ -x "$ANALOG_HOME/die_probe" ]; then
-    DIE_PROBE="$ANALOG_HOME/die_probe"
-elif [ -x "$VENDOR_ODJI/die_probe" ]; then
+if [ -x "$VENDOR_ODJI/die_probe" ]; then
     DIE_PROBE="$VENDOR_ODJI/die_probe"
+elif [ -x "$ANALOG_HOME/die_probe" ]; then
+    DIE_PROBE="$ANALOG_HOME/die_probe"
 else
     DIE_PROBE="/data/local/tmp/die_probe"
 fi
-if [ -x "$ANALOG_HOME/s2_usb3_ctl" ]; then
-    USB3_CTL="$ANALOG_HOME/s2_usb3_ctl"
-elif [ -x "$VENDOR_ODJI/s2_usb3_ctl" ]; then
+if [ -x "$VENDOR_ODJI/s2_usb3_ctl" ]; then
     USB3_CTL="$VENDOR_ODJI/s2_usb3_ctl"
+elif [ -x "$ANALOG_HOME/s2_usb3_ctl" ]; then
+    USB3_CTL="$ANALOG_HOME/s2_usb3_ctl"
 else
     USB3_CTL="/data/local/tmp/s2_usb3_ctl"
 fi
