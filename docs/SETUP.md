@@ -1,12 +1,12 @@
 # Setup & Installation Guide
 
-This guide walks through everything required to stream your Windows desktop to **DJI Goggles N3 (`e3t_zv300`)** at **~38–55 ms** glass-to-glass latency — with **zero `/vendor` writes** using the default `VIDEO0 Zero-Copy` backend.
+This guide walks through everything required to stream your Windows desktop to **DJI Goggles N3 (`e3t_zv300`)** at **`25–30 ms`** glass-to-glass latency — with **zero `/vendor` writes** using our native C++ **DXGI → D3D11 NVENC** sender (`n3_dxgi_nvenc.exe`) + direct **`VIDEO0 Zero-Copy`** receiver (`n3_video0_rx`) with native on-goggles **`gfx0` hardware OSD**.
 
 ---
 
 ## 1. Option A — Self-Contained Portable Package (Recommended)
 
-Download or build `OpenN3Display-Portable-Windows-x64.zip` and unzip it anywhere on your Windows 10/11 PC. **Everything is bundled inside** (`OpenN3Display.exe`, `bin/ffmpeg.exe`, `bin/adb.exe` + DLLs, `device/prebuilt/n3_video0_rx`, `device/prebuilt/mod_pc_display_exp.so`, and MIT `opendji/` DUML helpers):
+Download or build `OpenN3Display-Portable-Windows-x64.zip` and unzip it anywhere on your Windows 10/11 PC. **Everything is bundled inside** (`OpenN3Display.exe`, `bin/n3_dxgi_nvenc.exe`, `bin/ffmpeg.exe`, `bin/adb.exe` + DLLs, `bin/zadig-2.9.exe`, `device/prebuilt/n3_video0_rx`, `device/prebuilt/mod_pc_display_exp.so`, and MIT `opendji/` DUML helpers):
 
 - **No Python install needed**
 - **No FFmpeg install needed**
@@ -15,33 +15,31 @@ Download or build `OpenN3Display-Portable-Windows-x64.zip` and unzip it anywhere
 
 ### Only Remaining Prerequisites on a Fresh Windows PC
 1. **DJI Goggles N3 (`e3t_zv300`) on firmware `01.00.0900`** *(do NOT update to `01.00.1000+`, which patches the session-ADB trigger)*.
-2. **Windows USB Drivers for DJI `2ca3:0020`:** Windows auto-installs the RNDIS network adapter; ADB/WinUSB drivers are required for the ADB & DUML bulk interfaces (e.g., via DJI Assistant 2 / Google USB Driver / Zadig).
-3. **NVIDIA GPU driver** (for `d3d11-nvenc`, recommended; Intel QSV `qsv-zc` fallback is also available).
+2. **USB Driver (`MI_04` WinUSB):**
+   - If you already installed **Persistent Root** (1-click in the **Device** tab), **no Zadig or extra driver is needed on any new PC** — Windows loads inbox ADB + RNDIS automatically.
+   - On a fresh PC with 100% stock goggles, click **`USB Driver (MI_04)`** in the **Device** tab to verify `MI_04` or launch the bundled **Zadig 2.9** (select **only `Interface 4` / `MI_04`** → **`WinUSB`**; never touch `MI_00` RNDIS or `MI_08` ADB).
+3. **NVIDIA GPU (recommended for `25–30 ms` `dxgi-nvenc`, works on both Optimus laptops and desktops);** Intel QSV (`qsv-zc`) and AMD AMF (`amf-d3d11`) are auto-detected automatically.
 
 ---
 
 ## 2. First-Time Connection Steps
 
-1. Launch `OpenN3Display.exe` and plug in your powered-on Goggles N3 over USB-C.
-2. Open the **Device & Diagnostics** tab:
-   - Click **Enable ADB Session** (one-click, session-only — resets to stock on reboot).
-   - Click **Assign RNDIS IP (192.168.60.1)** (one-time; elevates via UAC to assign `192.168.60.1/24` to the goggles RNDIS adapter).
-   - Click **Refresh Status** and confirm **ADB Connected: YES** and **RNDIS (192.168.60.2): PING OK**.
-3. Open the **Stream Control** tab:
-   - Default preset **`FPV Sim Low-Latency (VIDEO0 Zero-Copy, No /vendor Writes)`** is pre-selected (`backend=video0`, `d3d11-nvenc`, `60 fps`, `12M` CBR, `400K` VBV, `VIDEO0 Max FIFO Queue = 3`).
-   - Click **Start Streaming**. OpenN3Display pushes `n3_video0_rx` to `/data/local/tmp/odji/` (SHA-256 verified), cleanly stops the stock UI, launches `n3_video0_rx`, and starts streaming.
-4. Click **Stop & Restore UI** when finished. OpenN3Display stops the stream cleanly, verifies `n3_video0_rx` exited, and restores stock goggle UI (`dji.glasses_service=1`, `init.svc.dji_glasses=running`).
+1. Boot your Goggles N3 first (ensure **Settings → About → OTG Wired Connection** is **OFF**), then plug in the USB cable and launch `OpenN3Display.exe`.
+2. Open the **Device** tab:
+   - Click **`USB Driver (MI_04)`** once on a fresh PC if `USB Bulk (MI_04)` does not show `WinUSB ready`.
+   - Click **`Enable ADB`** (session-only) — or click **`Install`** under **Persistent Root** (zero `/vendor` writes, self-rearming `/cache/upgrade_test/persist.sh`, 1-click uninstall) so ADB stays active across reboots with no Zadig needed on any other PC.
+   - Click **`Auto-Setup RNDIS`** (one-time; auto-detects the DJI RNDIS interface and assigns `192.168.60.1/24`), or choose **`USB Plug-and-Play (No IP Setup)`** in the **Stream** tab if you want zero network setup.
+   - Click **`Refresh`** and confirm **ADB Connected: YES** and **RNDIS: PING OK**.
+3. Open the **Stream** tab:
+   - Defaults are ready to fly: **`RNDIS USB (Fastest, 25-30 ms)`**, **`12M`**, **`Monitor 0`**, **`Encoder: auto`** (auto-selects `dxgi-nvenc`), and **native on-goggles Battery % & SoC Temp OSD** enabled (invisible on your PC monitor, works in exclusive fullscreen).
+   - Click **`▶ Start Streaming`** (or press **`Ctrl+Alt+S`** from inside any fullscreen FPV sim).
+4. Click **`■ Stop & Restore`** (or press **`Ctrl+Alt+S`**) when finished. OpenN3Display stops the stream cleanly, verifies `n3_video0_rx` exited, and restores stock goggle UI (`dji.glasses_service=1`, `init.svc.dji_glasses=running`).
 
 ---
 
-## 3. Optional: Legacy OMX `/vendor` Backend
+## 3. Optional: Legacy OMX `/vendor` Backend (CLI Only)
 
-If you want to use the optional `omx` backend (`/vendor/mod_pc_display_exp.so`) instead of `video0`:
-1. Read [docs/SAFETY.md](SAFETY.md) first and verify goggle battery is `>= 40%`.
-2. Open the **Mod Manager (/vendor)** tab.
-3. Click **Backup `/vendor`** (streams `/dev/block/by-name/vendor` and `vendor_2` read-only via `adb exec-out` with SHA-256 verification and writes `manifest.json`).
-4. Click **Run Pre-Flight Check**, then **Install / Verify Mod** (automatically skips writing `/vendor` if the exact same MD5 is already installed).
-5. Switch **Receiver Backend** to `omx` on the **Stream Control** tab.
+Because `VIDEO0 Zero-Copy` (`n3_video0_rx`) beats the `/vendor` OMX mod on both latency (`25–30 ms`) and safety (zero `/vendor` writes), the GUI intentionally exposes only `VIDEO0`. Researchers or advanced users who still want to test `/vendor/mod_pc_display_exp.so` can use the CLI (`openn3display stream --backend omx`, `openn3display backup-vendor`, `openn3display verify-backups`) after reading [docs/SAFETY.md](SAFETY.md).
 
 ---
 
@@ -51,11 +49,22 @@ If you want to use the optional `omx` backend (`/vendor/mod_pc_display_exp.so`) 
 # Enable session-only root ADB on freshly booted N3 (01.00.0900)
 openn3display enable-adb
 
+# Optional: install / check / uninstall untethered /cache/upgrade_test persistent root (zero /vendor writes)
+openn3display install-persist
+openn3display persist-status
+openn3display uninstall-persist
+
+# Auto-detect available hardware GPU encoders (DXGI-NVENC, NVENC, QSV, AMF)
+openn3display probe-gpu
+
 # Check goggles ADB, RNDIS, UI, battery, and /vendor MD5s
 openn3display status
 
-# Start streaming with default VIDEO0 zero-copy backend (zero /vendor writes)
+# Start streaming with default VIDEO0 zero-copy + auto GPU (25-30 ms over RNDIS, zero /vendor writes)
 openn3display stream --bitrate 12M --fps 60
+
+# Or driverless USB Plug-and-Play (no static IP required)
+openn3display stream --transport usb-adb --bitrate 12M --fps 60
 
 # Or explicitly select legacy OMX backend
 openn3display stream --backend omx --bitrate 12M --fps 60
