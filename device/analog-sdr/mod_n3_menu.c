@@ -225,7 +225,14 @@ static void *make_ds(uint64_t *dst_vmt, void *fn_size, void *fn_name)
     dst_vmt[2] = (uint64_t)(uintptr_t)g_vmt_selds;
     dst_vmt[VMT_SLOT_DS_SIZE] = (uint64_t)(uintptr_t)fn_size;
     dst_vmt[VMT_SLOT_DS_NAME] = (uint64_t)(uintptr_t)fn_name;
-    return g_ew_new_obj(dst_vmt, NULL);
+    void *obj = g_ew_new_obj(dst_vmt, NULL);
+    /* MxBindableMenuItemSelectorDataSource__Init overwrites [obj+0x00] and [obj+0x18] with the base VMT;
+     * restore our subclass VMT so Size() and DisplayNameForIndex() dispatch to our callbacks! */
+    if (obj) {
+        *(void **)((uint8_t *)obj + 0x00) = dst_vmt;
+        *(void **)((uint8_t *)obj + 0x18) = dst_vmt;
+    }
+    return obj;
 }
 
 /* ---- Hooked Embedded Wizard VMT functions ---- */
