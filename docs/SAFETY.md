@@ -44,6 +44,12 @@ Optional **Persistent Root** writes only to `/cache/upgrade_test/` (self-rearmin
 openn3display uninstall-persist
 ```
 
+### Optional Native DJI `Settings → Analog` Menu (`/vendor/mod_n3_menu.so`) Safety & Removal
+The 5.8 GHz Analog SDR pipeline itself (`die_probe`, `s2_usb3_ctl`, `s2_ap_hook.bin`, `s2_sdr_daemon`, `n3_analog_disp`) runs 100% from `/data/dji/analog/` with **zero `/vendor` writes**. Only the optional native DJI **`Settings → Analog`** menu places a single 16 KB file at `/vendor/mod_n3_menu.so` (never touching any stock `.so`):
+- **Pre-write checks:** Offline ELF64/AArch64 validation (`elf_validate.py`), battery `>= 40%`, graceful `setprop dji.glasses_service 0` → `SIGTERM` stop before install, atomic `cp → sync → mv → chmod 755 → sync`, guaranteed `finally: mount -o remount,ro /vendor` + `_vendor_is_ro()` verification, and MD5 + `0x1c00` bind verification (auto-restores stock UI on any failure).
+- **Runtime failsafes:** Instant kill switch (`touch /data/local/tmp/odji/no_menu` disables all hooks on next launch) + 3-restart crash guard (if `dji_glasses` restarts 3 times within 30s, hooks automatically stand down to 100% stock UI).
+- **1-click removal:** Click **Remove Native Menu** in the **Analog** tab, or run `openn3display analog-remove-menu`.
+
 ### Completely Remove `/vendor/mod_pc_display_exp.so` (Legacy OMX Users Only)
 The current GUI never writes to `/vendor`. If you previously installed the optional OMX mod via CLI, remove it via `ModManager` or manually:
 ```powershell

@@ -184,9 +184,18 @@ case "$cmd" in
         stop_daemons
         trap 'setprop dji.glasses_service 1' EXIT INT TERM
         wait_glasses_stopped || { echo "ERROR: dji_glasses did not stop in time"; exit 1; }
-        "$RUN_DIR/n3_analog_disp" --synth-test --duration "$DUR" 2>&1
+        "$ANALOG_HOME/n3_analog_disp" --synth-test --duration "$DUR" 2>&1
         setprop dji.glasses_service 1
         echo "SYNTH_DONE"
+        ;;
+    synth-menu)
+        # Foreground synthetic color bars called by n3_menu_supervisor.sh (supervisor owns UI restore)
+        DUR="${1:-6}"
+        sync_runtime
+        stop_daemons
+        wait_glasses_stopped || { echo "ERROR: dji_glasses did not stop in time"; exit 1; }
+        "$ANALOG_HOME/n3_analog_disp" --synth-test --duration "$DUR" 2>&1
+        echo "SYNTH_MENU_DONE"
         ;;
     scan)
         sync_runtime

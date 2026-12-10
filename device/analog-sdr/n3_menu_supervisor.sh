@@ -121,25 +121,36 @@ while true; do
         rm -f "$TRIGGER"
         set -- $line
         act="$1"; band="${2:-R}"; ch="${3:-5}"; freq="${4:-5806}"
-        if [ "$act" = "start" ]; then
-            log "Menu triggered Analog: $band$ch ($freq MHz)"
-            # Ask dji_services helper to stop dji_glasses cleanly (and also setprop 0 directly)
+        if [ "$act" = "start" ] || [ "$act" = "synth" ]; then
+            if [ "$act" = "start" ]; then
+                log "Menu triggered Analog: $band$ch ($freq MHz)"
+            else
+                log "Menu triggered Test Color Bars (${band:-6}s)"
+            fi
+            # Ask dji_services helper to stop dji_glasses cleanly (or stop directly if running in start_dji_system)
             setprop dji.glasses_service 0
-            echo 1 > "$CMD_STOP"
+            if [ -f "$RUN_DIR/menu_helper.pid" ]; then
+                echo 1 > "$CMD_STOP"
+            else
+                stop_glasses_clean
+            fi
             i=0
             while [ "$i" -lt 25 ]; do
                 [ "$(grep -c 0x1c00 /proc/net/unix 2>/dev/null)" = "0" ] && break
                 sleep 0.2
                 i=$((i + 1))
             done
-            # Run start-menu synchronously in su context (full access to die_probe/s2_usb3_ctl/n3_analog_disp)
-            /system/bin/sh "$ANALOG_HOME/n3_analog_launcher.sh" start-menu "$band" "$ch" "$freq" >> "$LOG" 2>&1
+            if [ "$act" = "start" ]; then
+                /system/bin/sh "$ANALOG_HOME/n3_analog_launcher.sh" start-menu "$band" "$ch" "$freq" >> "$LOG" 2>&1
+            else
+                /system/bin/sh "$ANALOG_HOME/n3_analog_launcher.sh" synth-menu "${band:-6}" >> "$LOG" 2>&1
+            fi
             log "Analog session ended — restoring UI with Settings > Analog menu"
             sleep 0.6
             if [ -f "$RUN_DIR/menu_helper.pid" ]; then
                 echo 1 > "$CMD_START"
             else
-                setprop dji.glasses_service 1
+                launch_glasses_with_menu
             fi
         fi
     fi

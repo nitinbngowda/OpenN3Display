@@ -151,11 +151,13 @@ static int make_page_rw(void *addr)
 
 /* ---- DataSource callbacks ---- */
 
-static int ds_mode_size(void *self) { (void)self; return 2; }
+static int ds_mode_size(void *self) { (void)self; return 3; }
 static void *ds_mode_name(void *self, int idx)
 {
     (void)self;
-    return g_ew_str(idx == 1 ? "Launch Analog" : "Off (Digital O4)");
+    if (idx == 1) return g_ew_str("Launch Analog");
+    if (idx == 2) return g_ew_str("Test Color Bars (6s)");
+    return g_ew_str("Off (Digital O4)");
 }
 
 static int ds_band_size(void *self) { (void)self; return 5; }
@@ -182,18 +184,24 @@ static int get_mode(void *obj) { (void)obj; return g_sel_mode; }
 static void set_mode(void *obj, int val)
 {
     (void)obj;
-    g_sel_mode = (val != 0) ? 1 : 0;
-    if (g_sel_mode == 1) {
+    if (val == 1 || val == 2) {
         char cmd[96];
-        snprintf(cmd, sizeof cmd, "start %c %d %u\n",
-                 k_bands[g_sel_band], g_sel_ch + 1, k_freqs[g_sel_band][g_sel_ch]);
+        if (val == 1) {
+            snprintf(cmd, sizeof cmd, "start %c %d %u\n",
+                     k_bands[g_sel_band], g_sel_ch + 1, k_freqs[g_sel_band][g_sel_ch]);
+            mlog("Settings > Analog > Launch Analog triggered!");
+        } else {
+            snprintf(cmd, sizeof cmd, "synth 6\n");
+            mlog("Settings > Analog > Test Color Bars (6s) triggered!");
+        }
         int fd = open(PATH_MENU_TRIGGER ".tmp", O_WRONLY | O_CREAT | O_TRUNC, 0666);
         if (fd >= 0) {
             (void)write(fd, cmd, strlen(cmd));
             close(fd);
             rename(PATH_MENU_TRIGGER ".tmp", PATH_MENU_TRIGGER);
         }
-        mlog("Settings > Analog > Launch Analog triggered!");
+        g_sel_mode = 0;
+    } else {
         g_sel_mode = 0;
     }
 }

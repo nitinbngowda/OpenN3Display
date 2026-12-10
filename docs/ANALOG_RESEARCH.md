@@ -121,7 +121,21 @@ All critical milestones for native 5.8 GHz Analog FPV on DJI Goggles N3 (`e3t_zv
    - Uses a 7.5 KiB L1-cached row buffer during 3× upscale (`640×360 → 1920×1080`) to eliminate uncached ION readbacks (**`13.0 FPS` → `59.0 FPS`** synthetic, **`44.6 FPS`** live 5.8 GHz Sparrow2 SDR at `42°C`).
    - Polls `/dev/input/event0..3` directly (`OPEN_OK` under N3 Enforcing SELinux) for native **5D Joystick & Back Button** channel/band/search/O4-restore control.
 4. **Integrated into OpenN3Display (`Analog` Tab + CLI + `device/prebuilt/analog/`):**
-   - Bundled SHA-256-verified prebuilt binaries (`die_probe`, `s2_usb3_ctl`, `s2_ap_hook.bin`, `s2_sdr_daemon`, `n3_analog_disp`, `s2_rf_switch.sh`, `n3_analog_launcher.sh`) with 1-click install to `/data/dji/analog/`, live Raceband R1–R8 scanner, band/channel tuner, and 1080p60 synthetic color-bars test.
+   - Bundled SHA-256-verified prebuilt binaries (`die_probe`, `s2_usb3_ctl`, `s2_ap_hook.bin`, `s2_sdr_daemon`, `n3_analog_disp`, `mod_n3_menu.so`, `s2_rf_switch.sh`, `n3_analog_launcher.sh`, `n3_menu_supervisor.sh`) with 1-click install to `/data/dji/analog/`, live Raceband R1–R8 scanner, band/channel tuner, and 1080p60 synthetic color-bars test.
+5. **Clean-Room MIT Native DJI `Settings → Analog` Menu (`device/analog-sdr/mod_n3_menu.c`):**
+   - Reverse-engineered directly from N3 `01.00.0900`'s `/system/lib64/libew_gls.so` (Embedded Wizard C runtime) — zero AGPL code copied.
+   - **Verified N3 `libew_gls.so` ABI:**
+     - `UavMenuTree::DefineMenu` = **VMT slot 11 (`+0x58`)** across all 7 N3 subclasses (`UavInvalid`, `UavWa020/520/521/530`, `UavZa530/5305`).
+     - `DuMenuItemsItemCollection::MenuItemDataByEnum` = **VMT slot 11 (`+0x58`)**.
+     - `MxMenuDefinitionMenuTree`: root menus array at `tree + 0x20` (count at `+0x48`), wrapper `menu = *(void **)(w + 0x20)`, items array at `menu + 0x38` (count at `+0x60`), `item->enum_id` at `+0x40` (`2 == Settings`), `item->sub_menu` at `+0x30`.
+     - `DuThemedControlsMenuItemProvider_NewItem` widget types: `2` = Switch, `3` = `SubMenuSelectorMenuItem` (`Selector5`), `4` = `SubMenuMenuItem` (`SubMenu3`), `7` = `RadioGroupMenuItem` (`RadioGroup5`).
+     - **Two critical Embedded Wizard VMT discoveries on N3:**
+       1. A `Selector5(..., type=3)` row only renders the label, current value, and `>` arrow; its child submenu (`AddSubMenu(..., __vmt_DuThemedControlsLevel3Menu, ...)`) **must** contain a `RadioGroup5(..., title=NULL, type=7, ds, &ref)` child item to render the selectable options list.
+       2. Cloned `MxBindableMenuItemSelectorDataSource` VMTs must set `dst_vmt[2] = g_vmt_selds` (so `EwCastObject` succeeds), **and** restore `*(void **)(obj + 0x00) = dst_vmt` and `*(void **)(obj + 0x18) = dst_vmt` *after* `EwNewObjectIndirect(dst_vmt, NULL)` because `MxBindableMenuItemSelectorDataSource__Init` overwrites both VMT pointers back to the base class!
+   - **Two-Context SELinux-Clean Supervisor (`device/analog-sdr/n3_menu_supervisor.sh`):**
+     - `dji_glasses` must run in `u:r:dji_services:s0` (to receive 5D joystick events and bind `@/duss/mb/0x1c00`), and `u:r:dji_services:s0` can only `LD_PRELOAD` a `.so` from `/vendor/` (`u:object_r:vendor_file:s0`) and cannot execute `system_data_file` binaries in `/data/dji/analog/`.
+     - Therefore, `n3_menu_supervisor.sh helper` runs in `u:r:dji_services:s0` (owning ONLY graceful `setprop dji.glasses_service 0` → `SIGTERM` stop and `LD_PRELOAD=/vendor/mod_n3_menu.so /system/bin/dji_glasses -g -f` launch), while `n3_menu_supervisor.sh` runs in `u:r:su:s0` (owning `menu_trigger` → `n3_analog_launcher.sh start-menu` / `synth-menu` → restore handoff).
+     - Live-verified on N3 `01.00.0900`: **`Settings → Analog`** appears natively below `About` with **`Analog Mode`** (`Off (Digital O4)` / `Launch Analog` / `Test Color Bars (6s)`), **`Band`** (`R/F/E/B/A`), and **`Channel`** (`Ch 1–8` with live MHz), launching live 44–46 FPS Analog FPV and returning cleanly to DJI UI on **Hold Back (~1.2s)**.
 
 ---
 

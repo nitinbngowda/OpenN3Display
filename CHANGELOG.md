@@ -2,6 +2,19 @@
 
 All notable changes to **OpenN3Display** are documented in this file.
 
+## [0.2.0] — Native 5.8 GHz Sparrow2 Analog FPV & DJI `Settings → Analog` Menu
+
+### Added
+- **Native 5.8 GHz Sparrow2 Analog FPV (`44–46 FPS`, Zero `/vendor` Writes):**
+  - Discovered and live-verified **N3 `01.00.0900` 2-word L1C2 Mute-Lock** (`0x73029d94` / `0x73029db0`), achieving 10/10 dual-antenna captures with 0% mute windows and instant clean restore to Digital O4.
+  - Direct 1080p `/dev/dji_display` renderer (`device/analog-sdr/n3_analog_disp.c`) with 7.5 KiB L1-cached row-buffer 3× upscale (`59.0 FPS` synthetic, `44.6 FPS` live SDR) and native **5D Joystick & Back Button** controls (`Left/Right` channel, `Up/Down` band, `Center` scan, `Hold Back 1.2s` restore O4).
+  - Full **Analog** tab in the GUI + `analog-*` CLI subcommands (`analog-install`, `analog-start`, `analog-stop`, `analog-tune`, `analog-scan`, `analog-synth`, `analog-install-menu`, `analog-remove-menu`).
+- **Clean-Room MIT Native DJI `Settings → Analog` Menu (`device/analog-sdr/mod_n3_menu.c`):**
+  - Injects a native DJI-styled **`Analog`** submenu below `About` in DJI Settings with **`Analog Mode`** (`Off (Digital O4)` / `Launch Analog` / `Test Color Bars (6s)`), **`Band`** (`R/F/E/B/A`), and **`Channel`** (`Ch 1–8` with live MHz).
+  - Two-context SELinux-clean supervisor (`n3_menu_supervisor.sh`: `dji_services` helper + `su` launcher) with graceful `setprop 0 → SIGTERM` lifecycle, `no_menu` kill switch, 3-restart crash guard, and 1-click install/remove.
+
+---
+
 ## [0.1.0] — Initial Public Release
 
 ### Highlights
