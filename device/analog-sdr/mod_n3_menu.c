@@ -219,6 +219,8 @@ static void set_ch(void *obj, int val)
 static void *make_ds(uint64_t *dst_vmt, void *fn_size, void *fn_name)
 {
     memcpy(dst_vmt, g_vmt_selds, sizeof(uint64_t) * VMT_DS_QWORDS);
+    /* Make dst_vmt a true Embedded Wizard subclass so EwCastObject(..., SelectorDataSource) succeeds! */
+    dst_vmt[2] = (uint64_t)(uintptr_t)g_vmt_selds;
     dst_vmt[VMT_SLOT_DS_SIZE] = (uint64_t)(uintptr_t)fn_size;
     dst_vmt[VMT_SLOT_DS_NAME] = (uint64_t)(uintptr_t)fn_name;
     return g_ew_new_obj(dst_vmt, NULL);
