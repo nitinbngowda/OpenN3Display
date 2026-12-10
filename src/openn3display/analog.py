@@ -308,7 +308,8 @@ class AnalogController:
         r = self.dev.shell(
             f"[ -x {DEVICE_LAUNCHER} ] && echo BUNDLE=1 || echo BUNDLE=0; "
             f"[ -f {DEVICE_MENU_SO} ] && echo MENU=1 || echo MENU=0; "
-            "[ -f /cache/upgrade_test/persist.sh ] && echo PERSIST=1 || echo PERSIST=0; "
+            "([ -f /cache/upgrade_test/persist.sh ] || grep -q ARMED /data/local/tmp/odji/pchk 2>/dev/null || [ -s /data/local/tmp/odji/persist.log ]) "
+            "&& echo PERSIST=1 || echo PERSIST=0; "
             "pgrep -x n3_analog_disp >/dev/null 2>&1 && echo DISP=1 || echo DISP=0; "
             f"({DEVICE_ANALOG_HOME}/s2_usb3_ctl ping >/dev/null 2>&1 || /data/local/tmp/s2_usb3_ctl ping >/dev/null 2>&1) "
             "&& echo HOOK=1 || echo HOOK=0; "

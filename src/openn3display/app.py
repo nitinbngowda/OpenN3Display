@@ -487,9 +487,11 @@ class OpenN3DisplayApp(tk.Tk):
         acards.grid_columnconfigure((0, 1, 2, 3), weight=1, uniform="akpi")
 
         self.val_analog_state = self._stat_card(acards, 0, "ANALOG STATUS", "IDLE (O4)")
-        self.val_analog_chan = self._stat_card(acards, 1, "CHANNEL", "R5 · 5806 MHz")
+        self.val_analog_chan = self._stat_card(acards, 1, "CHANNEL", "R5 · 5806")
         self.val_analog_rf = self._stat_card(acards, 2, "SPARROW2 RF", "Stock O4")
         self.val_analog_menu = self._stat_card(acards, 3, "NATIVE MENU", "Checking...")
+        for lbl in (self.val_analog_state, self.val_analog_chan, self.val_analog_rf, self.val_analog_menu):
+            lbl.configure(font=("Segoe UI", 15, "bold"))
 
         # Hero Analog Start / Stop / Synth card
         hero = tk.Frame(self.tab_analog, bg=BG_CARD, highlightthickness=1, highlightbackground=BORDER, bd=0)
@@ -533,7 +535,7 @@ class OpenN3DisplayApp(tk.Tk):
             meta, text="44-46 FPS · N3 L1C2 Mute-Lock", bg=BG_CARD, fg=FG_PRIMARY, font=("Segoe UI", 9, "bold"), anchor="e"
         ).pack(anchor="e")
         tk.Label(
-            meta, text="5D Center = On-Screen Menu · Hold Back = O4", bg=BG_CARD, fg=FG_MUTED, font=("Segoe UI", 8), anchor="e"
+            meta, text="5D OK = Menu · Hold Back = O4", bg=BG_CARD, fg=FG_MUTED, font=("Segoe UI", 8), anchor="e"
         ).pack(anchor="e")
 
         # Guided Analog Setup Checklist (matching Stream tab's First-Time Setup Checklist)
@@ -625,7 +627,7 @@ class OpenN3DisplayApp(tk.Tk):
         bundle.pack(fill="x", pady=(0, 10))
         tk.Label(
             bundle,
-            text="ON-GOGGLES INSTALL (Analog Bundle + Native DJI Settings > Analog Menu)",
+            text="ON-GOGGLES INSTALL",
             bg=BG_CARD,
             fg=FG_SECONDARY,
             font=("Segoe UI", 8, "bold"),
@@ -642,7 +644,7 @@ class OpenN3DisplayApp(tk.Tk):
         self.btn_menu_remove.pack(side="right", padx=4, pady=8)
 
         self.btn_menu_install = self._mk_button(
-            bundle, text="Install Settings Menu", bg=ACCENT_BLUE, hover=ACCENT_BLUE_H, padx=12, pady=5, command=self._on_analog_install_menu
+            bundle, text="Install Menu", bg=ACCENT_BLUE, hover=ACCENT_BLUE_H, padx=12, pady=5, command=self._on_analog_install_menu
         )
         self.btn_menu_install.pack(side="right", padx=4, pady=8)
 
@@ -1566,12 +1568,12 @@ class OpenN3DisplayApp(tk.Tk):
             else:
                 self.val_analog_state.configure(text="IDLE (O4)", fg=FG_PRIMARY)
             if freq:
-                rtxt = f"{freq} MHz" + (f" · {rssi} dB" if rssi is not None else "")
+                rtxt = f"{freq} MHz" + (f" ({rssi}dB)" if rssi is not None else "")
                 self.val_analog_chan.configure(text=rtxt)
             else:
                 b = self.var_analog_band.get() or "R"
                 c = int(self.var_analog_ch.get() or "5")
-                self.val_analog_chan.configure(text=f"{b}{c} · {channel_freq_mhz(b, c)} MHz")
+                self.val_analog_chan.configure(text=f"{b}{c} · {channel_freq_mhz(b, c)}")
             self.val_analog_rf.configure(
                 text="Hooked (5.8G)" if hooked else "Stock O4",
                 fg=ACCENT_BLUE if hooked else FG_PRIMARY,
