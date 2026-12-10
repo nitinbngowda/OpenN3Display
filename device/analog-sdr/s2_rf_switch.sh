@@ -16,13 +16,18 @@
 # the goggles completely clears the analog image and restores stock DJI O4 RF.
 
 ODJI_DIR="/data/local/tmp/odji"
+ANALOG_HOME="/data/dji/analog"
 VENDOR_ODJI="/vendor/odji"
-if [ -x "$VENDOR_ODJI/die_probe" ]; then
+if [ -x "$ANALOG_HOME/die_probe" ]; then
+    DIE_PROBE="$ANALOG_HOME/die_probe"
+elif [ -x "$VENDOR_ODJI/die_probe" ]; then
     DIE_PROBE="$VENDOR_ODJI/die_probe"
 else
     DIE_PROBE="/data/local/tmp/die_probe"
 fi
-if [ -x "$VENDOR_ODJI/s2_usb3_ctl" ]; then
+if [ -x "$ANALOG_HOME/s2_usb3_ctl" ]; then
+    USB3_CTL="$ANALOG_HOME/s2_usb3_ctl"
+elif [ -x "$VENDOR_ODJI/s2_usb3_ctl" ]; then
     USB3_CTL="$VENDOR_ODJI/s2_usb3_ctl"
 else
     USB3_CTL="/data/local/tmp/s2_usb3_ctl"
@@ -259,7 +264,8 @@ cmd_setup() {
             PROFILE_NAME="Goggles 3"
             ;;
         e3t_zv300)
-            HOOK_BIN="$VENDOR_ODJI/s2_ap_hook.bin"
+            HOOK_BIN="$ANALOG_HOME/s2_ap_hook.bin"
+            [ -f "$HOOK_BIN" ] || HOOK_BIN="$VENDOR_ODJI/s2_ap_hook.bin"
             [ -f "$HOOK_BIN" ] || HOOK_BIN="$ODJI_DIR/s2_ap_hook.bin"
             [ -f "$HOOK_BIN" ] || HOOK_BIN="/data/local/tmp/s2_ap_hook.bin"
             OMC_CHECK_ADDR="0x88c"

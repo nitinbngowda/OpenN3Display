@@ -16,6 +16,12 @@ ANALOG_HOME="/data/dji/analog"
 RUN_DIR="/data/local/tmp/odji"
 mkdir -p "$RUN_DIR" 2>/dev/null
 
+if [ -x "$ANALOG_HOME/s2_usb3_ctl" ]; then
+    USB3_CTL="$ANALOG_HOME/s2_usb3_ctl"
+else
+    USB3_CTL="/data/local/tmp/s2_usb3_ctl"
+fi
+
 # Always keep runtime copies in sync with /data/dji/analog (overwrites stale upgrades)
 sync_runtime() {
     if [ -d "$ANALOG_HOME" ]; then
@@ -74,16 +80,16 @@ wait_glasses_stopped() {
 }
 
 ensure_sparrow2_hook() {
-    if /data/local/tmp/s2_usb3_ctl ping >/dev/null 2>&1; then
+    if "$USB3_CTL" ping >/dev/null 2>&1; then
         return 0
     fi
     rm -rf "$RUN_DIR/rf-switch.lock" 2>/dev/null
-    /system/bin/sh "$RUN_DIR/s2_rf_switch.sh" setup
+    /system/bin/sh "$ANALOG_HOME/s2_rf_switch.sh" setup
 }
 
 do_stop() {
     stop_daemons
-    /data/local/tmp/s2_usb3_ctl restore >/dev/null 2>&1
+    "$USB3_CTL" restore >/dev/null 2>&1
     setprop dji.glasses_service 1
     echo "ANALOG_STOPPED"
 }
@@ -150,12 +156,12 @@ case "$cmd" in
         ensure_sparrow2_hook || { echo "ERROR: Sparrow2 volatile bring-up failed"; exit 1; }
         wait_glasses_stopped || { echo "ERROR: dji_glasses did not stop in time"; exit 1; }
         rm -f "$RUN_DIR/sdr-shm.bin" "$RUN_DIR/analog.cmd" "$RUN_DIR/analog.status"
-        "$RUN_DIR/s2_sdr_daemon" >"$RUN_DIR/sdr_daemon.log" 2>&1 &
+        "$ANALOG_HOME/s2_sdr_daemon" >"$RUN_DIR/sdr_daemon.log" 2>&1 &
         sleep 0.8
         echo "set-mode analog band $BAND ch $CH freq $FREQ" >> "$RUN_DIR/analog.cmd"
-        "$RUN_DIR/n3_analog_disp" --shm "$RUN_DIR/sdr-shm.bin" --band "$BAND" --ch "$CH" >"$RUN_DIR/analog_disp.log" 2>&1
+        "$ANALOG_HOME/n3_analog_disp" --shm "$RUN_DIR/sdr-shm.bin" --band "$BAND" --ch "$CH" >"$RUN_DIR/analog_disp.log" 2>&1
         stop_daemons
-        /data/local/tmp/s2_usb3_ctl restore >/dev/null 2>&1
+        "$USB3_CTL" restore >/dev/null 2>&1
         echo "ANALOG_MENU_SESSION_ENDED"
         ;;
     stop)
