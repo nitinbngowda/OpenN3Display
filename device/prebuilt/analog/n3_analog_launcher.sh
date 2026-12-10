@@ -108,18 +108,17 @@ case "$cmd" in
         ensure_sparrow2_hook || { echo "ERROR: Sparrow2 volatile bring-up failed"; exit 1; }
         wait_glasses_stopped || { echo "ERROR: dji_glasses did not stop in time"; setprop dji.glasses_service 1; exit 1; }
         rm -f "$RUN_DIR/sdr-shm.bin" "$RUN_DIR/analog.cmd" "$RUN_DIR/analog.status"
-        "$RUN_DIR/s2_sdr_daemon" >"$RUN_DIR/sdr_daemon.log" 2>&1 &
+        nohup "$ANALOG_HOME/s2_sdr_daemon" </dev/null >"$RUN_DIR/sdr_daemon.log" 2>&1 &
         sleep 0.8
         echo "set-mode analog band $BAND ch $CH freq $FREQ" >> "$RUN_DIR/analog.cmd"
         if [ "$DUR" -gt 0 ] 2>/dev/null; then
-            "$RUN_DIR/n3_analog_disp" --shm "$RUN_DIR/sdr-shm.bin" --band "$BAND" --ch "$CH" --duration "$DUR" >"$RUN_DIR/analog_disp.log" 2>&1
+            "$ANALOG_HOME/n3_analog_disp" --shm "$RUN_DIR/sdr-shm.bin" --band "$BAND" --ch "$CH" --duration "$DUR" >"$RUN_DIR/analog_disp.log" 2>&1
             do_stop
         else
-            # Supervised background session: if user exits via Back button on goggles, auto-restore Digital O4 + stock UI!
-            (
-                "$RUN_DIR/n3_analog_disp" --shm "$RUN_DIR/sdr-shm.bin" --band "$BAND" --ch "$CH" >"$RUN_DIR/analog_disp.log" 2>&1
-                do_stop >/dev/null 2>&1
-            ) </dev/null >/dev/null 2>&1 &
+            # Supervised background session with all stdio detached so `adb shell` returns immediately!
+            nohup /system/bin/sh -c '"$1" --shm "$2" --band "$3" --ch "$4" >"$5" 2>&1; /system/bin/sh "$6" stop >/dev/null 2>&1' _ \
+                "$ANALOG_HOME/n3_analog_disp" "$RUN_DIR/sdr-shm.bin" "$BAND" "$CH" "$RUN_DIR/analog_disp.log" "$ANALOG_HOME/n3_analog_launcher.sh" \
+                </dev/null >/dev/null 2>&1 &
             # Verify both display process and SHM came online before reporting success
             ok=0
             i=0
