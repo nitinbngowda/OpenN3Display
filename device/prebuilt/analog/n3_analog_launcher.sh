@@ -64,9 +64,10 @@ case "$cmd" in
         FREQ="${3:-5806}"
         DUR="${4:-0}"
         sync_runtime
-        ensure_sparrow2_hook || { echo "ERROR: Sparrow2 volatile bring-up failed"; exit 1; }
         pkill -x n3_analog_disp 2>/dev/null
         pkill -x s2_sdr_daemon 2>/dev/null
+        sleep 0.3
+        ensure_sparrow2_hook || { echo "ERROR: Sparrow2 volatile bring-up failed"; exit 1; }
         setprop dji.glasses_service 0
         sleep 1.5
         rm -f "$RUN_DIR/sdr-shm.bin" "$RUN_DIR/analog.cmd" "$RUN_DIR/analog.status"
@@ -103,6 +104,9 @@ case "$cmd" in
         ;;
     scan)
         sync_runtime
+        pkill -x n3_analog_disp 2>/dev/null
+        pkill -x s2_sdr_daemon 2>/dev/null
+        sleep 0.3
         ensure_sparrow2_hook || { echo "ERROR: Sparrow2 volatile bring-up failed"; exit 1; }
         /data/local/tmp/s2_usb3_ctl bw 4 >/dev/null 2>&1
         # Scan standard Raceband R1..R8 (5658..5917 MHz)
