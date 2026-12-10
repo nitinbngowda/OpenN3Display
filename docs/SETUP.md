@@ -25,15 +25,16 @@ Download or build `OpenN3Display-Portable-Windows-x64.zip` and unzip it anywhere
 ## 2. First-Time Connection Steps
 
 1. Boot your Goggles N3 first (ensure **Settings → About → OTG Wired Connection** is **OFF**), then plug in the USB cable and launch `OpenN3Display.exe`.
-2. Open the **Device** tab:
-   - Click **`USB Driver (MI_04)`** once on a fresh PC if `USB Bulk (MI_04)` does not show `WinUSB ready`.
-   - Click **`Enable ADB`** (session-only) — or click **`Install`** under **Persistent Root** (zero `/vendor` writes, self-rearming `/cache/upgrade_test/persist.sh`, 1-click uninstall) so ADB stays active across reboots with no Zadig needed on any other PC.
-   - Click **`Auto-Setup RNDIS`** (one-time; auto-detects the DJI RNDIS interface and assigns `192.168.60.1/24`), or choose **`USB Plug-and-Play (No IP Setup)`** in the **Stream** tab if you want zero network setup.
-   - Click **`Refresh`** and confirm **ADB Connected: YES** and **RNDIS: PING OK**.
-3. Open the **Stream** tab:
-   - Defaults are ready to fly: **`RNDIS USB (Fastest, 25-30 ms)`**, **`12M`**, **`Monitor 0`**, **`Encoder: auto`** (auto-selects `dxgi-nvenc`), and **native on-goggles Battery % & SoC Temp OSD** enabled (invisible on your PC monitor, works in exclusive fullscreen).
+2. Follow the live **First-Time Setup Checklist** right on the **Stream** tab (an animated blue top bar + spinner shows while background checks or commands run):
+   - **Step 1 — Connect Goggles & USB Driver (`MI_04`):** On a fresh PC with stock goggles, click **`Install Driver`** to launch the bundled Zadig 2.9 and bind `WinUSB` to `Interface 4` (`MI_04`) only.
+   - **Step 2 — Unlock ADB Session:** Click **`Enable ADB`** (session-only) — or just click **`▶ Start Streaming`** with *Auto-enable ADB* checked.
+   - **Step 3 — Network Link:** Click **`Setup RNDIS`** (one-time; auto-detects the DJI RNDIS adapter and assigns `192.168.60.1/24` for fastest **25–30 ms**), or switch **Connection** to **`USB Plug-and-Play (No IP Setup)`** for zero network setup.
+   - **Step 4 (Optional) — Persistent Root:** Click **`Install`** to install self-rearming `/cache/upgrade_test/persist.sh` (zero `/vendor` writes, 1-click uninstall in **Device** tab) so ADB stays active after every reboot and no Zadig is ever needed on other PCs.
+3. Once all 3 required steps are green, the checklist auto-collapses to **`✓ All set`** and you're ready to fly:
+   - Defaults are ready: **`RNDIS USB (Fastest, 25-30 ms)`**, **`12M`**, **`Monitor 0`**, **`Encoder: auto`** (auto-selects `dxgi-nvenc`), and **native on-goggles Battery % & SoC Temp OSD** enabled (invisible on your PC monitor, works in exclusive fullscreen).
    - Click **`▶ Start Streaming`** (or press **`Ctrl+Alt+S`** from inside any fullscreen FPV sim).
 4. Click **`■ Stop & Restore`** (or press **`Ctrl+Alt+S`**) when finished. OpenN3Display stops the stream cleanly, verifies `n3_video0_rx` exited, and restores stock goggle UI (`dji.glasses_service=1`, `init.svc.dji_glasses=running`).
+   *(Full diagnostics, device logs, and Persistent Root uninstall are available anytime in the **Device** and **Logs** tabs.)*
 
 ---
 
@@ -91,7 +92,7 @@ pytest -v
 # Standalone single-file exe (requires FFmpeg/ADB on target PC):
 .\build_exe.ps1
 
-# Fully self-contained portable folder + ZIP (bundles FFmpeg, ADB, OpenDJI helpers, n3_video0_rx, mod_pc_display_exp.so):
+# Fully self-contained portable folder + ZIP (bundles n3_dxgi_nvenc.exe, FFmpeg, ADB, Zadig 2.9, OpenDJI helpers, n3_video0_rx, mod_pc_display_exp.so):
 .\build_exe.ps1 -Portable
 # Output: dist\OpenN3Display-Portable-Windows-x64.zip
 ```

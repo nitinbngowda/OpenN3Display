@@ -13,5 +13,7 @@ OpenN3Display builds on the public research and MIT-licensed components of the o
 | **OpenG3** | AGPL-3.0-or-later | Architectural reference only (no code copied) for Goggles 3 display/media pipeline comparison. |
 | **toolya** | AGPL-3.0-or-later | Reference only (no code copied) for DUML v1 CRC8/CRC16 test vector verification (`550e04662a1b112740076401349d`). |
 | **Khronos OpenMAX IL 1.1.2** | MIT / Khronos | Standard OpenMAX IL header definitions (`device/pc-display/include/OMX_*.h`) and `OMX_CONFIG_BOOLEANTYPE` struct layout used with DJI's `0x7f000036` (`OMX_IndexParamDisableVdecReorder`) extension index. |
-| **FFmpeg & NVIDIA NVENC** | LGPL/GPL (external binary) | External user-installed `ffmpeg.exe` invoked as a subprocess (`ddagrab`, `hwupload_cuda`, `scale_cuda`, `h264_nvenc` ULL `-delay 0 -bf 0`, `vpp_qsv`, `h264_qsv`). Not statically linked or redistributed. |
-| **CustomTkinter & PyInstaller** | MIT / GPL-2.0-with-bootloader-exception | Desktop dark UI framework and Windows `.exe` bundler. |
+| **NVIDIA Video Codec SDK (`nvEncodeAPI.h`)** | MIT | Standard NVENC C API header used by our clean-room MIT native C++ sender (`host/dxgi-nvenc-sender/n3_dxgi_nvenc.cpp`). |
+| **FFmpeg** | LGPL/GPL (external binary) | External `ffmpeg.exe` invoked as a subprocess for fallback hardware encoders (`d3d11-nvenc`, `qsv-zc`, `amf-d3d11`). Bundled unmodified in the Portable ZIP; not statically linked. |
+| **Zadig 2.9 (`pbatard/libwdi v1.5.1`)** | GPL-3.0 (external binary) | Official standalone Windows USB driver installer (`zadig-2.9.exe`, SHA-256 verified) launched on demand to bind `WinUSB` to `MI_04` on fresh PCs. Bundled unmodified in the Portable ZIP; not linked. |
+| **Python `tkinter`/`ttk` & PyInstaller** | PSF / GPL-2.0-with-bootloader-exception | Native Win32 dark desktop UI and Windows `.exe` bundler. |

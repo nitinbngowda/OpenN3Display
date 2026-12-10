@@ -22,21 +22,20 @@ Every optimization in this project was measured empirically with a phone camera 
 | **Ultra-Low Buffer (I + `120 fps`)** | Same GPU NVENC ULL @ `120 fps` | `MAIN_BUF=3`, `IN_BUF=3`, `TS_MODE=real` | `~38–52 ms` (floor) |
 | **Intel QSV Zero-Copy (`qsv-zc`)** | `ddagrab → hwmap=qsv → vpp_qsv → h264_qsv` (`-async_depth 1 -bf 0`) | Variant F | `120+ ms` (internal QSV buffering) |
 
-> Why `38–52 ms` (~14 ms spread)? Two unsynchronized 60 Hz display scanouts (laptop + goggles) naturally beat in and out of phase by up to 1 frame (`16.67 ms`). For comparison, DJI's native O4 radio link is ~24–32 ms.
+> Why `25–30 ms` (~5–15 ms spread)? Two unsynchronized 60 Hz display scanouts (PC + goggles) naturally beat in and out of phase by up to 1 frame (`16.67 ms`), on top of `~1.5–2.1 ms` NVENC encode + `~0.1 ms` RNDIS TCP + `~2–5 ms` VDEC hardware decode. For comparison, DJI's native O4 radio link is ~24–32 ms.
 
 ---
 
-## Architecture
+## Architecture (Default Zero-`/vendor`-Write Pipeline)
 
 ```mermaid
 flowchart LR
-    A["Windows Desktop (DXGI ddagrab)"] --> B["RTX GPU (hwupload_cuda + scale_cuda NV12)"]
-    B --> C["h264_nvenc ULL (-delay 0 -bf 0 -fps_mode vfr)"]
-    C --> D["Annex-B AUD Framer ([u32 LE len][AU])"]
-    D -->|"USB RNDIS TCP 192.168.60.2:5572 (0.10 ms write)"| E["mod_pc_display_exp.so (dji_services)"]
-    E --> F["OMX.dji.video_decoder.avc.vc8000d (in=4, reorder=off)"]
-    F -->|"OMX Tunnel (main_buf=4, real/zero TS)"| G["OMX.dji.iv_renderer.yuv.extra_blending"]
-    G --> H["N3 1080p60 Display"]
+    A["Windows Desktop (DXGI OutputDuplication + HW Cursor)"] --> B["Native C++ Sender (n3_dxgi_nvenc.exe)"]
+    B --> C["D3D11 VideoProcessor (sRGB -> BT.709 NV12) + NVENC ULL (1.5-2.1 ms)"]
+    C -->|"USB RNDIS TCP 192.168.60.2:5572 (or usb-adb)"| D["n3_video0_rx (/data/local/tmp/odji)"]
+    D --> E["/dev/vdec0 HW H.264 Decode (2-5 ms, ION DMA-BUF)"]
+    E --> F["/dev/dji_display plane 4 (VIDEO0) + plane 5 (gfx0 Battery/Temp OSD)"]
+    F --> G["N3 1080p60 Display (25-30 ms glass-to-glass)"]
 ```
 
 ---
@@ -44,6 +43,7 @@ flowchart LR
 ## Features
 
 - **Sleek Minimalistic Windows GUI (`OpenN3Display.exe`)** — 3 focused tabs (`Stream · Device · Logs`), obsidian dark theme, 83 FPS zero-jitter native Win32 resize:
+  - **Interactive First-Time Setup Checklist & Animated Activity Loader:** Auto-scans USB/MI_04 driver, ADB, RNDIS/Plug-and-Play, and Persistent Root on launch with inline 1-click action buttons, auto-collapses once ready, and displays a live animated top progress bar + spinner whenever background commands are running.
   - **Stream:** One-click Start / Stop (`Ctrl+Alt+S` global hotkey works from inside fullscreen sims), `RNDIS USB (25–30 ms)` or `USB Plug-and-Play (No IP Setup)`, bitrate, monitor index, auto-detected GPU encoder (`dxgi-nvenc`, `d3d11-nvenc`, `qsv-zc`, `amf-d3d11`), native on-goggles **Battery % & SoC Temp `gfx0` OSD** (invisible on PC monitor), and live FPS / Mbps / TCP send cards.
   - **1-Click Untethered Persistent Root (Zero `/vendor` Writes):** Installs self-rearming `/cache/upgrade_test/persist.sh` (`u:r:start_dji_system:s0`) so N3 (`01.00.0900`) boots with root ADB + `/data/dji/on_boot.sh` automatically — no Zadig needed on any other PC once installed, and 1-click uninstall back to 100% stock.
   - **1-Click `USB Driver (MI_04)` & `Auto-Setup RNDIS`:** Verifies `MI_04` WinUSB status (launches bundled official Zadig 2.9 only if needed) and auto-detects the DJI RNDIS adapter name.
@@ -55,11 +55,11 @@ flowchart LR
 
 ## Quick Start
 
-### Option A — Download / Build the Windows `.exe`
-1. Complete the one-time prerequisites in [docs/SETUP.md](docs/SETUP.md) (N3 on firmware `01.00.0900` with OpenDJI ADB/RNDIS, Windows RNDIS IP `192.168.60.1`, FFmpeg installed).
-2. Run `OpenN3Display.exe` (or build it yourself with `.\build_exe.ps1`).
-3. Verify **ADB Connected** and **RNDIS PING OK** in the **Device & Diagnostics** tab.
-4. Click **Start Streaming** on the **Stream Control** tab. Click **Stop & Restore UI** when finished.
+### Option A — Portable Self-Contained Package (Recommended)
+1. Download or build `OpenN3Display-Portable-Windows-x64.zip` (`.\build_exe.ps1 -Portable`) and unzip it anywhere — **no Python, FFmpeg, or ADB install needed**.
+2. Boot your Goggles N3 (`01.00.0900`, **OTG Wired Connection = OFF**), connect via USB-C, and run `OpenN3Display.exe`.
+3. Follow the live **First-Time Setup Checklist** on the **Stream** tab (1-click `Install Driver` if first time on this PC, `Enable ADB`, `Setup RNDIS`, and optional `Install` Persistent Root).
+4. Once green (`✓ All set`), click **`▶ Start Streaming`** (or press **`Ctrl+Alt+S`**). Click **`■ Stop & Restore`** when finished.
 
 ### Option B — Run from Source
 ```powershell
@@ -70,8 +70,13 @@ python -m pip install -e .
 python -m openn3display
 ```
 
-### Build the Standalone `.exe`
+### Build the Portable ZIP / Standalone `.exe`
 ```powershell
+# Recommended: self-contained portable folder + ZIP (bundles FFmpeg, ADB, n3_dxgi_nvenc, Zadig 2.9, OpenDJI helpers)
+.\build_exe.ps1 -Portable
+# Output: dist\OpenN3Display-Portable-Windows-x64.zip
+
+# Lightweight single-file exe (uses system FFmpeg/ADB):
 .\build_exe.ps1
 # Output: dist\OpenN3Display.exe
 ```

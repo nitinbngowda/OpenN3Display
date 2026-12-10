@@ -31,15 +31,21 @@ OpenN3Display enforces five automated safety guards before any `/vendor` write:
 ## Recovery Procedures
 
 ### Restore Stock Goggle UI (if stream crashes or USB disconnects)
-From the GUI, click **Force Restore Stock UI**, or run:
+From the GUI, click **Restore Stock UI**, or run:
 ```powershell
 adb shell "setprop dji.glasses_service 1"
 adb shell "getprop dji.glasses_service; getprop init.svc.dji_glasses"
 ```
-Expected output: `1` and `running`. If USB is unplugged or the receiver hangs, a normal power-cycle of the goggles always restores stock UI cleanly because nothing loads `mod_pc_display_exp.so` at boot.
+Expected output: `1` and `running`. If USB is unplugged or the receiver hangs, a normal power-cycle of the goggles always restores stock UI cleanly because nothing loads `mod_pc_display_exp.so` or `n3_video0_rx` at boot.
 
-### Completely Remove `/vendor/mod_pc_display_exp.so`
-Use the **Remove Experimental Mod** button in the GUI, or run manually:
+### Persistent Root (`/cache/upgrade_test`) Safety & Removal
+Optional **Persistent Root** writes only to `/cache/upgrade_test/` (self-rearming `persist.sh` + trigger files) — **zero `/vendor` or `/system` writes and zero `devmem`**. To revert to 100% stock boot, click **Uninstall** under **Persistent Root** in the **Device** tab, or run:
+```powershell
+openn3display uninstall-persist
+```
+
+### Completely Remove `/vendor/mod_pc_display_exp.so` (Legacy OMX Users Only)
+The current GUI never writes to `/vendor`. If you previously installed the optional OMX mod via CLI, remove it via `ModManager` or manually:
 ```powershell
 adb shell "mount -o remount,rw /vendor"
 # Remove only mod_pc_display_exp.so inside dji_services (via OpenDJI RCE helper)
