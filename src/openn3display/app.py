@@ -22,6 +22,7 @@ from .analog import FPV_BANDS, AnalogController, channel_freq_mhz
 from .config import StreamConfig, load_settings, save_settings
 from .device import DeviceController, DeviceStatus
 from .gpu_probe import detect_best_encoder
+from .state import AppState, DeviceTaskRunner, StateMachine
 from .streamer import StreamStats, StreamWorker
 
 # Minimalistic OLED-obsidian dark palette
@@ -63,12 +64,9 @@ class OpenN3DisplayApp(tk.Tk):
         self._log_queue: queue.Queue[str] = queue.Queue(maxsize=500)
         self._stats_queue: queue.Queue[StreamStats] = queue.Queue(maxsize=16)
         self._stream_worker: StreamWorker | None = None
-        self._stream_thread: threading.Thread | None = None
-        self._cancel_start = threading.Event()
-        self._op_lock = threading.Lock()
-        self._streaming = False
         self._started_device = False
-        self._closing = False
+        self._fsm = StateMachine(on_change=self._on_fsm_state_changed)
+        self._tasks = DeviceTaskRunner(self._fsm)
         self._resizing_until = 0.0
         self._last_win_size = (0, 0)
         self._resize_hidden = False
@@ -100,6 +98,39 @@ class OpenN3DisplayApp(tk.Tk):
         self.after(100, self._drain_queues)
         self.after(400, self._refresh_status_async)
         self.after(700, self._probe_gpu_async)
+
+    @property
+    def _closing(self) -> bool:
+        return self._fsm.is_closing
+
+    @property
+    def _streaming(self) -> bool:
+        return self._fsm.is_streaming_lifecycle
+
+    def _on_fsm_state_changed(self, state: AppState, label: str) -> None:
+        """Central UI sync driven by StateMachine transitions."""
+        if state == AppState.CLOSING:
+            return
+
+        def _apply() -> None:
+            if state == AppState.IDLE:
+                self._set_device_ops_enabled(True)
+                self.btn_stop.configure(state="disabled")
+                self._set_badge("IDLE", BTN_GHOST, FG_SECONDARY)
+            elif state == AppState.STREAMING:
+                self._set_device_ops_enabled(False)
+                self.btn_stop.configure(state="normal")
+                self._set_badge(label or "LIVE", ACCENT_GREEN)
+            elif state in (AppState.PREPARING_RECEIVER, AppState.STOPPING, AppState.RESTORING_STOCK):
+                self._set_device_ops_enabled(False)
+                self.btn_stop.configure(state="normal" if state == AppState.PREPARING_RECEIVER else "disabled")
+                self._set_badge(label, "#9e6a03")
+            else:
+                self._set_device_ops_enabled(False)
+                self.btn_stop.configure(state="disabled")
+                self._set_badge(label, "#9e6a03")
+
+        self._safe_after(0, _apply)
 
     def _apply_dark_theme(self) -> None:
         """Configure minimalistic dark ttk combobox styling and Win10/11 DWM dark titlebar."""
@@ -1236,47 +1267,40 @@ class OpenN3DisplayApp(tk.Tk):
             messagebox.showerror("Invalid Settings", str(exc))
 
     def _on_start_stream(self) -> None:
-        if self._streaming:
-            return
-        if not self._op_lock.acquire(blocking=False):
-            messagebox.showwarning("Device Busy", "Another goggles operation is currently in progress.")
+        if not self._fsm.is_idle:
+            if not self._streaming:
+                messagebox.showwarning("Device Busy", "Another goggles operation is currently in progress.")
             return
         try:
             cfg = self._collect_cfg_from_ui()
         except Exception as exc:
-            self._op_lock.release()
             messagebox.showerror("Invalid Settings", str(exc))
             return
 
         self.cfg = cfg
         save_settings(cfg)
-        self._cancel_start.clear()
-        self._streaming = True
         self._started_device = False
-        self._set_device_ops_enabled(False)
-        self.btn_stop.configure(state="normal")
-        self._set_badge("STARTING...", "#9e6a03")
         start_busy = self._begin_busy("Starting VIDEO0 receiver on goggles...")
+        err_holder: list[str] = [""]
 
-        def run_thread() -> None:
+        def work(cancel_ev: threading.Event) -> None:
             dev = DeviceController(cfg, on_log=self._log)
-            err_msg = ""
             start_cleared = False
             try:
-                ok, msg = dev.start_receiver(cancel_event=self._cancel_start)
+                ok, msg = dev.start_receiver(cancel_event=cancel_ev)
                 if not ok:
-                    if not self._cancel_start.is_set():
-                        err_msg = msg
+                    if not cancel_ev.is_set():
+                        err_holder[0] = msg
                     else:
                         self._log(f"Startup cancelled: {msg}")
                     return
                 self._started_device = True
-                if self._cancel_start.is_set():
+                if cancel_ev.is_set():
                     self._log("Startup cancelled right after receiver launch; restoring stock UI...")
                     return
                 start_cleared = True
                 self._safe_after(0, lambda t=start_busy: self._end_busy(t))
-                self._safe_after(0, lambda: self._set_badge("LIVE", ACCENT_GREEN))
+                self._fsm.transition(AppState.STREAMING, label="LIVE")
                 worker = StreamWorker(
                     cfg,
                     on_stats=self._push_stats,
@@ -1286,8 +1310,8 @@ class OpenN3DisplayApp(tk.Tk):
                 stats = worker.run()
                 self._log(f"Stream ended after {stats.frames} frames ({stats.elapsed_sec:.1f}s).")
             except Exception as exc:
-                if not self._cancel_start.is_set():
-                    err_msg = str(exc)
+                if not cancel_ev.is_set():
+                    err_holder[0] = str(exc)
                 self._log(f"Stream error: {exc}")
             finally:
                 if not start_cleared:
@@ -1295,58 +1319,57 @@ class OpenN3DisplayApp(tk.Tk):
                 self._stream_worker = None
                 if self._started_device:
                     restore_holder: list[int] = []
-                    def _begin_restore() -> None:
-                        self._set_badge("RESTORING...", "#9e6a03")
-                        restore_holder.append(self._begin_busy("Restoring stock goggle UI..."))
-                    self._safe_after(0, _begin_restore)
+                    self._fsm.transition(AppState.RESTORING_STOCK, label="RESTORING...")
+                    self._safe_after(0, lambda: restore_holder.append(self._begin_busy("Restoring stock goggle UI...")))
                     dev.restore_stock_ui()
                     self._started_device = False
                     self._safe_after(0, lambda: [self._end_busy(t) for t in restore_holder])
-                self._streaming = False
-                self._op_lock.release()
-                self._safe_after(0, lambda: self._on_stream_finished(err_msg))
 
-        self._stream_thread = threading.Thread(target=run_thread, daemon=True)
-        self._stream_thread.start()
+        started = self._tasks.submit_exclusive(
+            AppState.PREPARING_RECEIVER,
+            "STARTING...",
+            work,
+            on_finally=lambda: self._safe_after(0, lambda: self._on_stream_finished(err_holder[0])),
+        )
+        if not started:
+            self._end_busy(start_busy)
+            messagebox.showwarning("Device Busy", "Another goggles operation is currently in progress.")
 
     def _on_stream_finished(self, err_msg: str) -> None:
-        self._set_device_ops_enabled(True)
-        self.btn_stop.configure(state="disabled")
-        self._set_badge("IDLE", BTN_GHOST, FG_SECONDARY)
         self._refresh_status_async()
         if err_msg:
             messagebox.showerror("Stream Error", err_msg)
 
     def _on_stop_stream(self) -> None:
         self._log("Stop requested by user...")
-        self._cancel_start.set()
+        self._fsm.transition(AppState.STOPPING, label="STOPPING...")
+        self._tasks.cancel_active()
         if self._stream_worker:
             self._stream_worker.stop()
 
     def _run_serialized_device_op(self, badge: str, fn, busy_label: str = "") -> None:
-        if not self._op_lock.acquire(blocking=False):
-            messagebox.showwarning("Device Busy", "Wait for the current stream or device operation to finish.")
-            return
-        self._set_device_ops_enabled(False)
-        self._set_badge(badge, "#9e6a03")
         busy_tok = self._begin_busy(busy_label or badge.title())
 
-        def wrapper() -> None:
-            try:
-                fn()
-            except Exception as exc:
-                self._log(f"Device operation error: {exc}")
-                self._safe_after(0, lambda e=str(exc): messagebox.showerror("Device Operation Error", e))
-            finally:
-                self._op_lock.release()
-                self._safe_after(0, lambda t=busy_tok: self._end_busy(t))
-                self._safe_after(0, lambda: self._set_device_ops_enabled(True))
-                self._safe_after(0, lambda: self._set_badge("IDLE", BTN_GHOST, FG_SECONDARY))
+        def _work(_cancel_ev: threading.Event) -> None:
+            fn()
 
-        threading.Thread(target=wrapper, daemon=True).start()
+        def _on_err(exc: Exception) -> None:
+            self._log(f"Device operation error: {exc}")
+            self._safe_after(0, lambda e=str(exc): messagebox.showerror("Device Operation Error", e))
+
+        started = self._tasks.submit_exclusive(
+            AppState.DEVICE_OP,
+            badge,
+            _work,
+            on_error=_on_err,
+            on_finally=lambda: self._safe_after(0, lambda t=busy_tok: self._end_busy(t)),
+        )
+        if not started:
+            self._end_busy(busy_tok)
+            messagebox.showwarning("Device Busy", "Wait for the current stream or device operation to finish.")
 
     def _on_force_restore(self) -> None:
-        self._cancel_start.set()
+        self._tasks.cancel_active()
         if self._stream_worker:
             self._stream_worker.stop()
         try:
@@ -1438,7 +1461,8 @@ class OpenN3DisplayApp(tk.Tk):
             finally:
                 self._safe_after(0, lambda t=busy_tok: self._end_busy(t))
 
-        threading.Thread(target=work, daemon=True).start()
+        if not self._tasks.submit_background("gpu_probe", work):
+            self._end_busy(busy_tok)
 
     def _refresh_status_async(self) -> None:
         try:
@@ -1471,7 +1495,8 @@ class OpenN3DisplayApp(tk.Tk):
             finally:
                 self._safe_after(0, lambda t=busy_tok: self._end_busy(t))
 
-        threading.Thread(target=work, daemon=True).start()
+        if not self._tasks.submit_background("status", work):
+            self._end_busy(busy_tok)
 
     @staticmethod
     def _format_status(
@@ -1534,7 +1559,8 @@ class OpenN3DisplayApp(tk.Tk):
             finally:
                 self._safe_after(0, lambda t=busy_tok: self._end_busy(t))
 
-        threading.Thread(target=work, daemon=True).start()
+        if not self._tasks.submit_background("device_logs", work):
+            self._end_busy(busy_tok)
 
     # ------------------------------------------------------ Analog Actions --
 
@@ -1622,7 +1648,7 @@ class OpenN3DisplayApp(tk.Tk):
                 st = {"adb_ok": False}
             self._safe_after(0, lambda s=st: self._apply_analog_status_ui(s))
 
-        threading.Thread(target=work, daemon=True).start()
+        self._tasks.submit_background("analog_status", work)
 
     def _on_analog_install(self) -> None:
         cfg = self.cfg
@@ -1781,8 +1807,6 @@ class OpenN3DisplayApp(tk.Tk):
         widget.insert("1.0", text)
 
     def _on_close(self) -> None:
-        self._closing = True
-        self._cancel_start.set()
         if self._hotkey_registered and sys.platform == "win32":
             try:
                 ctypes.windll.user32.UnregisterHotKey(None, 0x4E33)
@@ -1791,14 +1815,14 @@ class OpenN3DisplayApp(tk.Tk):
             self._hotkey_registered = False
         if self._stream_worker:
             self._stream_worker.stop()
-        if self._stream_thread and self._stream_thread.is_alive():
+        if self._tasks.has_active_exclusive:
             try:
                 self.title(f"{__app_name__} — Restoring goggles UI...")
                 self.update_idletasks()
             except tk.TclError:
                 pass
-            # Allow full restore_stock_ui() (30s timeout + 4s stability + receiver teardown) to finish cleanly
-            self._stream_thread.join(timeout=45.0)
+        # Transition to CLOSING, cancel active work, and wait up to 45s for clean goggles UI restoration
+        self._tasks.shutdown(timeout=45.0)
         self.destroy()
 
 
