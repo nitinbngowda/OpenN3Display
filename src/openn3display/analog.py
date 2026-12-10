@@ -164,7 +164,7 @@ class AnalogController:
         self.on_log(f"Starting native 5.8 GHz Analog on {band.upper()}{ch} ({freq} MHz) — volatile Sparrow2 bring-up may take ~20s...")
         r = self.dev.shell(
             f"/system/bin/sh {DEVICE_LAUNCHER} start {band.upper()} {ch} {freq} 0",
-            timeout=55.0,
+            timeout=75.0,
         )
         out = (r.stdout + "\n" + r.stderr).strip()
         if "ANALOG_STARTED" in out:
@@ -173,10 +173,11 @@ class AnalogController:
         return False, out or "Failed to start Analog mode"
 
     def stop_analog(self) -> tuple[bool, str]:
-        if not self._has_adb():
-            return False, "ADB not connected"
+        adb_ok, adb_msg = self._ensure_adb()
+        if not adb_ok:
+            return False, adb_msg
         self.on_log("Stopping Analog mode & restoring stock Digital O4 UI...")
-        r = self.dev.shell(f"/system/bin/sh {DEVICE_LAUNCHER} stop 2>&1 || setprop dji.glasses_service 1", timeout=20.0)
+        r = self.dev.shell(f"/system/bin/sh {DEVICE_LAUNCHER} stop 2>&1 || setprop dji.glasses_service 1", timeout=25.0)
         ok, msg = self.dev.restore_stock_ui()
         if ok:
             return True, "Analog stopped and stock Digital O4 UI restored."

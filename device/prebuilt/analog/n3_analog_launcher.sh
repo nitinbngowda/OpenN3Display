@@ -16,22 +16,61 @@ ANALOG_HOME="/data/dji/analog"
 RUN_DIR="/data/local/tmp/odji"
 mkdir -p "$RUN_DIR" 2>/dev/null
 
-# Ensure runtime copies exist in /data/local/tmp/odji (expected by s2_sdr_daemon & s2_rf_switch.sh)
+# Always keep runtime copies in sync with /data/dji/analog (overwrites stale upgrades)
 sync_runtime() {
     if [ -d "$ANALOG_HOME" ]; then
         for f in s2_ap_hook.bin s2_sdr_daemon n3_analog_disp s2_rf_switch.sh; do
-            if [ -f "$ANALOG_HOME/$f" ] && [ ! -f "$RUN_DIR/$f" ]; then
-                cp "$ANALOG_HOME/$f" "$RUN_DIR/$f"
-                chmod 755 "$RUN_DIR/$f" 2>/dev/null
+            if [ -f "$ANALOG_HOME/$f" ]; then
+                if [ ! -f "$RUN_DIR/$f" ] || ! cmp -s "$ANALOG_HOME/$f" "$RUN_DIR/$f" 2>/dev/null; then
+                    cp "$ANALOG_HOME/$f" "$RUN_DIR/$f"
+                    chmod 755 "$RUN_DIR/$f" 2>/dev/null
+                fi
             fi
         done
         for f in die_probe s2_usb3_ctl; do
-            if [ -f "$ANALOG_HOME/$f" ] && [ ! -f "/data/local/tmp/$f" ]; then
-                cp "$ANALOG_HOME/$f" "/data/local/tmp/$f"
-                chmod 755 "/data/local/tmp/$f" 2>/dev/null
+            if [ -f "$ANALOG_HOME/$f" ]; then
+                if [ ! -f "/data/local/tmp/$f" ] || ! cmp -s "$ANALOG_HOME/$f" "/data/local/tmp/$f" 2>/dev/null; then
+                    cp "$ANALOG_HOME/$f" "/data/local/tmp/$f"
+                    chmod 755 "/data/local/tmp/$f" 2>/dev/null
+                fi
             fi
         done
     fi
+}
+
+# Verified SIGTERM -> SIGKILL stop so stale processes can never hold usb0bulk10 or /dev/dji_display
+stop_daemons() {
+    pkill -x n3_analog_disp 2>/dev/null
+    if [ -f "$RUN_DIR/analog.cmd" ] && pgrep -x s2_sdr_daemon >/dev/null 2>&1; then
+        echo "set-mode digital" >> "$RUN_DIR/analog.cmd" 2>/dev/null
+        sleep 0.3
+    fi
+    pkill -x s2_sdr_daemon 2>/dev/null
+    i=0
+    while [ "$i" -lt 10 ]; do
+        if ! pgrep -x n3_analog_disp >/dev/null 2>&1 && ! pgrep -x s2_sdr_daemon >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 0.2
+        i=$((i + 1))
+    done
+    pkill -9 -x n3_analog_disp 2>/dev/null
+    pkill -9 -x s2_sdr_daemon 2>/dev/null
+    sleep 0.2
+}
+
+wait_glasses_stopped() {
+    setprop dji.glasses_service 0
+    i=0
+    while [ "$i" -lt 30 ]; do
+        st="$(getprop init.svc.dji_glasses 2>/dev/null)"
+        if [ "$st" = "stopped" ]; then
+            return 0
+        fi
+        sleep 0.2
+        i=$((i + 1))
+    done
+    return 1
 }
 
 ensure_sparrow2_hook() {
@@ -43,12 +82,7 @@ ensure_sparrow2_hook() {
 }
 
 do_stop() {
-    pkill -x n3_analog_disp 2>/dev/null
-    if [ -f "$RUN_DIR/analog.cmd" ]; then
-        echo "set-mode digital" >> "$RUN_DIR/analog.cmd" 2>/dev/null
-        sleep 0.4
-    fi
-    pkill -x s2_sdr_daemon 2>/dev/null
+    stop_daemons
     /data/local/tmp/s2_usb3_ctl restore >/dev/null 2>&1
     setprop dji.glasses_service 1
     echo "ANALOG_STOPPED"
@@ -64,22 +98,45 @@ case "$cmd" in
         FREQ="${3:-5806}"
         DUR="${4:-0}"
         sync_runtime
-        pkill -x n3_analog_disp 2>/dev/null
-        pkill -x s2_sdr_daemon 2>/dev/null
-        sleep 0.3
+        stop_daemons
         ensure_sparrow2_hook || { echo "ERROR: Sparrow2 volatile bring-up failed"; exit 1; }
-        setprop dji.glasses_service 0
-        sleep 1.5
+        wait_glasses_stopped || { echo "ERROR: dji_glasses did not stop in time"; setprop dji.glasses_service 1; exit 1; }
         rm -f "$RUN_DIR/sdr-shm.bin" "$RUN_DIR/analog.cmd" "$RUN_DIR/analog.status"
         "$RUN_DIR/s2_sdr_daemon" >"$RUN_DIR/sdr_daemon.log" 2>&1 &
-        sleep 1
+        sleep 0.8
         echo "set-mode analog band $BAND ch $CH freq $FREQ" >> "$RUN_DIR/analog.cmd"
         if [ "$DUR" -gt 0 ] 2>/dev/null; then
-            "$RUN_DIR/n3_analog_disp" --shm "$RUN_DIR/sdr-shm.bin" --duration "$DUR" >"$RUN_DIR/analog_disp.log" 2>&1
+            "$RUN_DIR/n3_analog_disp" --shm "$RUN_DIR/sdr-shm.bin" --band "$BAND" --ch "$CH" --duration "$DUR" >"$RUN_DIR/analog_disp.log" 2>&1
             do_stop
         else
-            "$RUN_DIR/n3_analog_disp" --shm "$RUN_DIR/sdr-shm.bin" >"$RUN_DIR/analog_disp.log" 2>&1 &
-            echo "ANALOG_STARTED band=$BAND ch=$CH freq=$FREQ"
+            # Supervised background session: if user exits via Back button on goggles, auto-restore Digital O4 + stock UI!
+            (
+                "$RUN_DIR/n3_analog_disp" --shm "$RUN_DIR/sdr-shm.bin" --band "$BAND" --ch "$CH" >"$RUN_DIR/analog_disp.log" 2>&1
+                do_stop >/dev/null 2>&1
+            ) </dev/null >/dev/null 2>&1 &
+            # Verify both display process and SHM came online before reporting success
+            ok=0
+            i=0
+            while [ "$i" -lt 25 ]; do
+                if pgrep -x n3_analog_disp >/dev/null 2>&1 && [ -f "$RUN_DIR/sdr-shm.bin" ]; then
+                    ok=1
+                    break
+                fi
+                if ! pgrep -x n3_analog_disp >/dev/null 2>&1 && [ "$i" -gt 4 ]; then
+                    break
+                fi
+                sleep 0.2
+                i=$((i + 1))
+            done
+            if [ "$ok" -eq 1 ]; then
+                echo "ANALOG_STARTED band=$BAND ch=$CH freq=$FREQ"
+            else
+                echo "ERROR: Analog renderer failed to start:"
+                tail -n 10 "$RUN_DIR/analog_disp.log" 2>/dev/null
+                tail -n 10 "$RUN_DIR/sdr_daemon.log" 2>/dev/null
+                do_stop >/dev/null 2>&1
+                exit 1
+            fi
         fi
         ;;
     stop)
@@ -89,27 +146,28 @@ case "$cmd" in
         BAND="${1:-R}"
         CH="${2:-5}"
         FREQ="${3:-5806}"
+        if ! pgrep -x s2_sdr_daemon >/dev/null 2>&1; then
+            echo "ERROR: Analog mode is not running. Click Start 5.8 GHz Analog first."
+            exit 1
+        fi
         echo "set-mode analog band $BAND ch $CH freq $FREQ" >> "$RUN_DIR/analog.cmd"
         echo "TUNED band=$BAND ch=$CH freq=$FREQ"
         ;;
     synth)
         DUR="${1:-6}"
         sync_runtime
-        pkill -x n3_analog_disp 2>/dev/null
-        setprop dji.glasses_service 0
-        sleep 1.5
+        stop_daemons
+        trap 'setprop dji.glasses_service 1' EXIT INT TERM
+        wait_glasses_stopped || { echo "ERROR: dji_glasses did not stop in time"; exit 1; }
         "$RUN_DIR/n3_analog_disp" --synth-test --duration "$DUR" 2>&1
         setprop dji.glasses_service 1
         echo "SYNTH_DONE"
         ;;
     scan)
         sync_runtime
-        pkill -x n3_analog_disp 2>/dev/null
-        pkill -x s2_sdr_daemon 2>/dev/null
-        sleep 0.3
+        stop_daemons
         ensure_sparrow2_hook || { echo "ERROR: Sparrow2 volatile bring-up failed"; exit 1; }
         /data/local/tmp/s2_usb3_ctl bw 4 >/dev/null 2>&1
-        # Scan standard Raceband R1..R8 (5658..5917 MHz)
         for pair in "R1:5658:0x09a8" "R2:5695:0x09cd" "R3:5732:0x09f2" "R4:5769:0x0a17" "R5:5806:0x0a3c" "R6:5843:0x0a61" "R7:5880:0x0a86" "R8:5917:0x0aab"; do
             ch="${pair%%:*}"
             rest="${pair#*:}"

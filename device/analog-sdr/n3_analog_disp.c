@@ -351,12 +351,23 @@ int main(int argc, char **argv)
     int synth_test = 0;
     int duration_sec = 0;
     int no_osd = 0;
+    int init_band = 0; /* R */
+    int init_ch = 4;   /* ch 5 (0-based) */
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--shm") == 0 && i + 1 < argc) {
             shm_path = argv[++i];
         } else if (strcmp(argv[i], "--cmd") == 0 && i + 1 < argc) {
             cmd_path = argv[++i];
+        } else if (strcmp(argv[i], "--band") == 0 && i + 1 < argc) {
+            char b = argv[++i][0];
+            if (b >= 'a' && b <= 'z') b = (char)(b - 'a' + 'A');
+            for (int k = 0; k < 5; k++) {
+                if (k_band_names[k] == b) { init_band = k; break; }
+            }
+        } else if (strcmp(argv[i], "--ch") == 0 && i + 1 < argc) {
+            int c = atoi(argv[++i]);
+            if (c >= 1 && c <= 8) init_ch = c - 1;
         } else if (strcmp(argv[i], "--synth-test") == 0) {
             synth_test = 1;
         } else if (strcmp(argv[i], "--no-osd") == 0) {
@@ -450,7 +461,7 @@ int main(int argc, char **argv)
             plane, synth_test ? "synth-test" : shm_path);
 
     input_ctl_t ic;
-    input_init(&ic, cmd_path, 0, 4); /* default R5 (5806 MHz) */
+    input_init(&ic, cmd_path, init_band, init_ch);
 
     uint32_t *work_canvas = malloc(CANVAS_W * CANVAS_H * 4);
     uint64_t t_start = now_us();
