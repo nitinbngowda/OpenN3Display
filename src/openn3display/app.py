@@ -125,6 +125,21 @@ class OpenN3DisplayApp(tk.Tk):
             selectbackground=[("readonly", ACCENT_BLUE)],
             selectforeground=[("readonly", "#ffffff")],
         )
+        style.configure(
+            "Dark.Vertical.TScrollbar",
+            troughcolor=BG_ROOT,
+            background=BTN_GHOST,
+            bordercolor=BG_ROOT,
+            arrowcolor=FG_MUTED,
+            darkcolor=BTN_GHOST,
+            lightcolor=BTN_GHOST,
+            gripcount=0,
+            width=10,
+        )
+        style.map(
+            "Dark.Vertical.TScrollbar",
+            background=[("active", BTN_GHOST_H), ("pressed", FG_MUTED)],
+        )
         self.option_add("*TCombobox*Listbox.background", BG_CARD)
         self.option_add("*TCombobox*Listbox.foreground", FG_PRIMARY)
         self.option_add("*TCombobox*Listbox.selectBackground", ACCENT_BLUE)
@@ -296,9 +311,59 @@ class OpenN3DisplayApp(tk.Tk):
         self._active_tab = name
 
     def _build_stream_tab(self) -> None:
+        # Auto-hiding scrollable viewport so nothing is ever clipped on smaller windows or high DPI
+        self._stream_canvas = tk.Canvas(
+            self.tab_stream, bg=BG_ROOT, highlightthickness=0, bd=0
+        )
+        self._stream_scrollbar = ttk.Scrollbar(
+            self.tab_stream,
+            orient="vertical",
+            command=self._stream_canvas.yview,
+            style="Dark.Vertical.TScrollbar",
+        )
+        self._stream_canvas.configure(yscrollcommand=self._stream_scrollbar.set)
+        self._stream_canvas.pack(side="left", fill="both", expand=True)
+
+        body = tk.Frame(self._stream_canvas, bg=BG_ROOT, highlightthickness=0, bd=0)
+        self._stream_body = body
+        self._stream_window = self._stream_canvas.create_window((0, 0), window=body, anchor="nw")
+        self._stream_sb_visible = False
+
+        def _sync_stream_scroll(_event: tk.Event | None = None) -> None:
+            if self._closing:
+                return
+            try:
+                cw = self._stream_canvas.winfo_width()
+                ch = self._stream_canvas.winfo_height()
+                if cw > 10:
+                    self._stream_canvas.itemconfigure(self._stream_window, width=cw)
+                req_h = body.winfo_reqheight()
+                self._stream_canvas.configure(scrollregion=(0, 0, max(cw, 1), max(req_h, ch, 1)))
+                need_sb = req_h > ch + 2 and ch > 20
+                if need_sb and not self._stream_sb_visible:
+                    self._stream_scrollbar.pack(side="right", fill="y", padx=(4, 0))
+                    self._stream_sb_visible = True
+                elif not need_sb and self._stream_sb_visible:
+                    self._stream_scrollbar.pack_forget()
+                    self._stream_canvas.yview_moveto(0.0)
+                    self._stream_sb_visible = False
+            except tk.TclError:
+                pass
+
+        self._sync_stream_scroll = _sync_stream_scroll
+        body.bind("<Configure>", _sync_stream_scroll)
+        self._stream_canvas.bind("<Configure>", _sync_stream_scroll)
+
+        def _on_mousewheel(event: tk.Event) -> None:
+            if self._active_tab == "Stream" and self._stream_sb_visible:
+                delta = -1 if event.delta > 0 else 1
+                self._stream_canvas.yview_scroll(delta, "units")
+
+        self.bind_all("<MouseWheel>", _on_mousewheel)
+
         # 4 minimalistic KPI metric cards
-        cards = tk.Frame(self.tab_stream, bg=BG_ROOT, highlightthickness=0, bd=0)
-        cards.pack(fill="x", pady=(0, 14))
+        cards = tk.Frame(body, bg=BG_ROOT, highlightthickness=0, bd=0)
+        cards.pack(fill="x", pady=(0, 10))
         cards.grid_columnconfigure((0, 1, 2, 3), weight=1, uniform="kpi")
 
         self.val_fps = self._stat_card(cards, 0, "FPS", "0.0")
@@ -307,8 +372,8 @@ class OpenN3DisplayApp(tk.Tk):
         self.val_frames = self._stat_card(cards, 3, "FRAMES / IDR", "0 / 0")
 
         # Hero Start / Stop action card
-        hero = tk.Frame(self.tab_stream, bg=BG_CARD, highlightthickness=1, highlightbackground=BORDER, bd=0)
-        hero.pack(fill="x", pady=(0, 14))
+        hero = tk.Frame(body, bg=BG_CARD, highlightthickness=1, highlightbackground=BORDER, bd=0)
+        hero.pack(fill="x", pady=(0, 10))
 
         self.btn_start = self._mk_button(
             hero,
@@ -317,10 +382,10 @@ class OpenN3DisplayApp(tk.Tk):
             hover=ACCENT_GREEN_H,
             bold=True,
             padx=22,
-            pady=10,
+            pady=9,
             command=self._on_start_stream,
         )
-        self.btn_start.pack(side="left", padx=(16, 8), pady=14)
+        self.btn_start.pack(side="left", padx=(16, 8), pady=12)
 
         self.btn_stop = self._mk_button(
             hero,
@@ -328,14 +393,14 @@ class OpenN3DisplayApp(tk.Tk):
             bg=ACCENT_RED,
             hover=ACCENT_RED_H,
             padx=18,
-            pady=10,
+            pady=9,
             state="disabled",
             command=self._on_stop_stream,
         )
-        self.btn_stop.pack(side="left", padx=4, pady=14)
+        self.btn_stop.pack(side="left", padx=4, pady=12)
 
         meta = tk.Frame(hero, bg=BG_CARD, highlightthickness=0, bd=0)
-        meta.pack(side="right", padx=16, pady=10)
+        meta.pack(side="right", padx=16, pady=8)
         self.lbl_gpu_hint = tk.Label(
             meta, text="GPU: detecting...", bg=BG_CARD, fg=FG_PRIMARY, font=("Segoe UI", 9, "bold"), anchor="e"
         )
@@ -345,12 +410,13 @@ class OpenN3DisplayApp(tk.Tk):
         ).pack(anchor="e")
 
         # Interactive First-Time Setup Checklist (auto-collapses once ready)
-        self._build_checklist_card(self.tab_stream)
+        self._build_checklist_card(body)
 
-        # Minimalistic settings card
-        settings = tk.Frame(self.tab_stream, bg=BG_CARD, highlightthickness=1, highlightbackground=BORDER, bd=0)
-        settings.pack(fill="both", expand=True)
-        settings.grid_columnconfigure(1, weight=1)
+        # Compact 2-column configuration card so all controls & buttons fit cleanly on one screen
+        settings = tk.Frame(body, bg=BG_CARD, highlightthickness=1, highlightbackground=BORDER, bd=0)
+        settings.pack(fill="x", pady=(0, 4))
+        settings.grid_columnconfigure(1, weight=3)
+        settings.grid_columnconfigure(3, weight=2)
 
         tk.Label(
             settings,
@@ -358,7 +424,7 @@ class OpenN3DisplayApp(tk.Tk):
             bg=BG_CARD,
             fg=FG_MUTED,
             font=("Segoe UI", 8, "bold"),
-        ).grid(row=0, column=0, columnspan=2, sticky="w", padx=18, pady=(14, 8))
+        ).grid(row=0, column=0, columnspan=4, sticky="w", padx=16, pady=(12, 6))
 
         self.var_transport_label = tk.StringVar()
         self.var_transport_label.trace_add("write", lambda *_: self._refresh_checklist_view())
@@ -368,36 +434,37 @@ class OpenN3DisplayApp(tk.Tk):
         self.var_auto_adb = tk.BooleanVar()
         self.var_show_hud = tk.BooleanVar()
 
-        self._row_combo(
-            settings, 1, "Connection", self.var_transport_label, list(TRANSPORT_LABELS.keys()), readonly=True
+        self._grid_combo(
+            settings, 1, 0, "Connection", self.var_transport_label, list(TRANSPORT_LABELS.keys()), readonly=True
         )
-        self._row_combo(settings, 2, "Bitrate", self.var_bitrate, ["8M", "12M", "16M", "20M"], readonly=False)
-        self._row_combo(settings, 3, "Monitor", self.var_output_idx, ["0", "1", "2", "3"], readonly=True)
-        self._row_combo(
+        self._grid_combo(
             settings,
-            4,
+            1,
+            2,
             "Encoder",
             self.var_mode,
             ["auto", "dxgi-nvenc", "d3d11-nvenc", "qsv-zc", "amf-d3d11"],
             readonly=True,
         )
+        self._grid_combo(settings, 2, 0, "Bitrate", self.var_bitrate, ["8M", "12M", "16M", "20M"], readonly=False)
+        self._grid_combo(settings, 2, 2, "Monitor", self.var_output_idx, ["0", "1", "2", "3"], readonly=True)
 
         self._mk_check(
             settings,
             text="Auto-enable ADB session after goggles reboot (N3 fw 01.00.0900)",
             variable=self.var_auto_adb,
             bg=BG_CARD,
-        ).grid(row=5, column=0, columnspan=2, sticky="w", padx=18, pady=(10, 2))
+        ).grid(row=3, column=0, columnspan=4, sticky="w", padx=16, pady=(8, 1))
 
         self._mk_check(
             settings,
             text="Show native on-goggles Battery % & SoC Temp OSD (invisible on PC)",
             variable=self.var_show_hud,
             bg=BG_CARD,
-        ).grid(row=6, column=0, columnspan=2, sticky="w", padx=18, pady=(2, 6))
+        ).grid(row=4, column=0, columnspan=4, sticky="w", padx=16, pady=(1, 4))
 
         footer = tk.Frame(settings, bg=BG_CARD, highlightthickness=0, bd=0)
-        footer.grid(row=7, column=0, columnspan=2, sticky="ew", padx=18, pady=(10, 14))
+        footer.grid(row=5, column=0, columnspan=4, sticky="ew", padx=16, pady=(8, 12))
 
         self._mk_button(
             footer, text="Save Settings", bg=ACCENT_BLUE, hover=ACCENT_BLUE_H, padx=16, pady=6, command=self._on_save_settings
@@ -574,6 +641,8 @@ class OpenN3DisplayApp(tk.Tk):
         else:
             self._checklist_body.pack_forget()
             self.btn_checklist_toggle.configure(text="Show")
+        if hasattr(self, "_sync_stream_scroll"):
+            self._safe_after(10, self._sync_stream_scroll)
 
     def _refresh_checklist_view(self) -> None:
         if not hasattr(self, "_chk_rows"):
@@ -773,28 +842,30 @@ class OpenN3DisplayApp(tk.Tk):
         val.pack(anchor="w", padx=14, pady=(0, 12))
         return val
 
-    def _row_combo(
+    def _grid_combo(
         self,
         parent: tk.Misc,
         row: int,
+        col: int,
         label: str,
         var: tk.StringVar,
         values: list[str],
         *,
         readonly: bool = True,
     ) -> None:
-        tk.Label(parent, text=label, bg=BG_CARD, fg=FG_SECONDARY, font=("Segoe UI", 10)).grid(
-            row=row, column=0, sticky="w", padx=18, pady=7
+        pad_l = 16 if col == 0 else 10
+        tk.Label(parent, text=label, bg=BG_CARD, fg=FG_SECONDARY, font=("Segoe UI", 9)).grid(
+            row=row, column=col, sticky="w", padx=(pad_l, 8), pady=6
         )
         ttk.Combobox(
             parent,
             textvariable=var,
             values=values,
-            width=34,
+            width=22 if col == 0 else 16,
             state="readonly" if readonly else "normal",
             style="Dark.TCombobox",
             font=("Segoe UI", 9),
-        ).grid(row=row, column=1, sticky="ew", padx=18, pady=7)
+        ).grid(row=row, column=col + 1, sticky="ew", padx=(0, 16), pady=6)
 
     def _set_badge(self, text: str, bg: str, fg: str = "#ffffff") -> None:
         self.badge_status.configure(text=f"●  {text}", bg=bg, fg=fg)
