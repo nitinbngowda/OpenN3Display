@@ -237,16 +237,16 @@ static const char *k_band_full[5] = {
     "R (RACEBAND)", "F (FATSHARK)", "E (BOSCAM E)", "B (BOSCAM B)", "A (BOSCAM A)"
 };
 
-/* Centered DJI-styled Analog Quick Menu (5 rows) */
-#define MENU_ROWS 5
+/* Centered DJI-styled Analog Quick Menu (6 rows — works with 5D Center + Back GPIO keys!) */
+#define MENU_ROWS 6
 static void draw_quick_menu(uint32_t *canvas, int cursor, int band_idx, int ch_idx, int show_osd)
 {
-    int mw = 310, mh = 156;
+    int mw = 316, mh = 176;
     int mx = ((int)CANVAS_W - mw) / 2;
     int my = ((int)CANVAS_H - mh) / 2;
     draw_box(canvas, mx, my, mw, mh, 0xFF0D1117u, 0xFFF2C94Cu);
     draw_box(canvas, mx + 1, my + 1, mw - 2, 22, 0xFF161B22u, 0xFF262C36u);
-    draw_text(canvas, mx + 12, my + 8, "ANALOG SETTINGS  (5D JOYSTICK)", 0xFFF2C94Cu);
+    draw_text(canvas, mx + 12, my + 8, "ANALOG SETTINGS", 0xFFF2C94Cu);
 
     char lines[MENU_ROWS][48];
     snprintf(lines[0], sizeof lines[0], "BAND        < %s >", k_band_full[band_idx]);
@@ -255,6 +255,7 @@ static void draw_quick_menu(uint32_t *canvas, int cursor, int band_idx, int ch_i
     snprintf(lines[2], sizeof lines[2], "AUTO SCAN   [PRESS OK]");
     snprintf(lines[3], sizeof lines[3], "OSD BANNER  < %s >", show_osd ? "ON" : "OFF");
     snprintf(lines[4], sizeof lines[4], "EXIT TO O4  [PRESS OK]");
+    snprintf(lines[5], sizeof lines[5], "CLOSE MENU  [PRESS OK]");
 
     for (int r = 0; r < MENU_ROWS; r++) {
         int ry = my + 30 + r * 20;
@@ -266,7 +267,7 @@ static void draw_quick_menu(uint32_t *canvas, int cursor, int band_idx, int ch_i
             draw_text(canvas, mx + 24, ry + 2, lines[r], 0xFF9CA3AFu);
         }
     }
-    draw_text(canvas, mx + 12, my + mh - 14, "UP/DN:MOVE  L/R:SET  OK:SELECT  BACK:CLOSE", 0xFF6B7280u);
+    draw_text(canvas, mx + 12, my + mh - 14, "BACK:NEXT  OK:CHANGE/SELECT  HOLD BACK:EXIT", 0xFF6B7280u);
 }
 
 /* Fast 3x nearest upscale: 640x360 ARGB32 -> 1920x1080 ARGB32 (opaque alpha).
@@ -368,7 +369,7 @@ static void input_poll(input_ctl_t *ic)
 {
     struct input_event ev;
     uint64_t now = now_us();
-    if (!ic->menu_open && ic->back_down_us > 0 && (now - ic->back_down_us) >= 1200000ULL) {
+    if (ic->back_down_us > 0 && (now - ic->back_down_us) >= 1200000ULL) {
         fprintf(stderr, "n3_analog_disp: Back held >=1.2s -> exiting Analog to O4\n");
         g_stop = 1;
         return;
@@ -379,9 +380,10 @@ static void input_poll(input_ctl_t *ic)
             if (ev.type != EV_KEY) continue;
             if (ev.code == KEY_BACK || ev.code == KEY_ESC) {
                 if (ev.value == 1) {
+                    ic->back_down_us = now;
                     if (ic->menu_open) {
-                        ic->menu_open = 0;
-                        ic->back_down_us = 0;
+                        /* Short tap Back moves to the next menu row (works with N3's 2 hardware GPIO keys!) */
+                        ic->menu_cursor = (ic->menu_cursor + 1) % MENU_ROWS;
                         continue;
                     }
                     if (ic->last_back_tap_us > 0 && (now - ic->last_back_tap_us) < 450000ULL) {
@@ -389,7 +391,6 @@ static void input_poll(input_ctl_t *ic)
                         g_stop = 1;
                         return;
                     }
-                    ic->back_down_us = now;
                     ic->last_back_tap_us = now;
                 } else if (ev.value == 0) {
                     ic->back_down_us = 0;
@@ -415,7 +416,13 @@ static void input_poll(input_ctl_t *ic)
                         ic->show_osd = !ic->show_osd;
                     }
                 } else if (ev.code == KEY_ENTER || ev.code == KEY_OK) {
-                    if (ic->menu_cursor == 2) {
+                    if (ic->menu_cursor == 0) {
+                        ic->band_idx = (ic->band_idx + 1) % 5;
+                        send_tune(ic);
+                    } else if (ic->menu_cursor == 1) {
+                        ic->ch_idx = (ic->ch_idx + 1) % 8;
+                        send_tune(ic);
+                    } else if (ic->menu_cursor == 2) {
                         send_analog_cmd(ic->cmd_path, "search common\n");
                         ic->menu_open = 0;
                     } else if (ic->menu_cursor == 3) {
