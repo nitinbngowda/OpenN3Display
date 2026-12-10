@@ -161,8 +161,11 @@ class AnalogController:
 
         want_md5 = hashlib.md5(so_path.read_bytes()).hexdigest()
         self.on_log("Stopping dji_glasses & atomically installing /vendor/mod_n3_menu.so...")
+        self.dev.shell("pkill -f n3_menu_supervisor.sh 2>/dev/null")
         self.dev.run_in_dji_services("pkill -9 dji_glasses 2>/dev/null; killall -9 dji_glasses 2>/dev/null")
         self.dev.shell("setprop dji.glasses_service 0")
+        import time
+        time.sleep(1.8)
 
         r_push = self.dev.adb("push", str(so_path), "/data/dji/.n3_menu_stage", timeout=20.0)
         if r_push.returncode != 0:
@@ -189,12 +192,18 @@ class AnalogController:
             self.dev.restore_stock_ui()
             return False, f"MD5 mismatch on {DEVICE_MENU_SO}: expected {want_md5[:12]}, got {got_md5[:12]}"
 
-        # Start menu supervisor + dji_glasses with LD_PRELOAD inside u:r:dji_services:s0
+        # Start menu supervisor + dji_glasses with LD_PRELOAD inside u:r:dji_services:s0 (two short commands)
         self.dev.shell("rm -f /data/local/tmp/odji/n3_menu.log /data/local/tmp/odji/menu_guard /data/local/tmp/odji/menu_trigger")
+        self.dev.run_in_dji_services(f"/system/bin/sh {DEVICE_MENU_SUPERVISOR} >/dev/null 2>&1 &")
+        time.sleep(0.4)
         self.dev.run_in_dji_services(
-            f"/system/bin/sh {DEVICE_MENU_SUPERVISOR} >/dev/null 2>&1 & "
             f"LD_PRELOAD={DEVICE_MENU_SO} /system/bin/dji_glasses -g -f >/data/dji/glasses_menu.log 2>&1 &"
         )
+        time.sleep(3.5)
+        mb_ok = self.dev.shell("grep -c 0x1c00 /proc/net/unix 2>/dev/null").stdout.strip()
+        if mb_ok != "1":
+            self.dev.restore_stock_ui()
+            return False, f"dji_glasses with mod_n3_menu.so did not bind 0x1c00 (got {mb_ok!r}); restored stock UI."
         self.on_log("Native Settings > Analog menu installed & active! (Open Settings -> Analog on goggles)")
         return True, "Native Settings > Analog menu installed and active! Open Settings -> Analog on your goggles."
 
