@@ -140,6 +140,28 @@ class AnalogController:
         self.on_log("Analog bundle installed cleanly to /data/dji/analog/ (zero /vendor writes).")
         return True, "Analog bundle installed to /data/dji/analog/ (zero /vendor writes)."
 
+    def _stop_glasses_clean(self) -> None:
+        """Stop dji_glasses cleanly: setprop 0 FIRST, then graceful SIGTERM, escalate to SIGKILL only if needed."""
+        import time
+
+        self.dev.shell("pkill -f n3_menu_supervisor.sh 2>/dev/null; rm -f /data/local/tmp/odji/menu_supervisor.pid")
+        self.dev.shell("setprop dji.glasses_service 0")
+        for _ in range(25):
+            if self.dev.shell("getprop init.svc.dji_glasses").stdout.strip() == "stopped":
+                break
+            time.sleep(0.2)
+        self.dev.run_in_dji_services("pkill -x dji_glasses 2>/dev/null; killall dji_glasses 2>/dev/null")
+        for _ in range(15):
+            if self.dev.shell("grep -c 0x1c00 /proc/net/unix 2>/dev/null").stdout.strip() == "0":
+                return
+            time.sleep(0.2)
+        self.dev.run_in_dji_services("pkill -9 -x dji_glasses 2>/dev/null; killall -9 dji_glasses 2>/dev/null")
+        time.sleep(0.5)
+
+    def _vendor_is_ro(self) -> bool:
+        out = self.dev.shell("grep ' /vendor ' /proc/mounts 2>/dev/null").stdout
+        return any(" ro," in line or "(ro," in line or " ro " in line for line in out.splitlines())
+
     def install_native_menu(self) -> tuple[bool, str]:
         """Atomically install /vendor/mod_n3_menu.so (ELF64 verified, battery>=40%, ro remount)
         and start the native DJI Settings > Analog menu inside u:r:dji_services:s0."""
@@ -162,15 +184,7 @@ class AnalogController:
         want_md5 = hashlib.md5(so_path.read_bytes()).hexdigest()
         self.on_log("Stopping dji_glasses cleanly & atomically installing /vendor/mod_n3_menu.so...")
         import time
-        self.dev.shell("pkill -f n3_menu_supervisor.sh 2>/dev/null")
-        # Always setprop 0 FIRST so init does not race and respawn a second dji_glasses!
-        self.dev.shell("setprop dji.glasses_service 0")
-        for _ in range(20):
-            if self.dev.shell("getprop init.svc.dji_glasses").stdout.strip() == "stopped":
-                break
-            time.sleep(0.2)
-        self.dev.run_in_dji_services("pkill -x dji_glasses 2>/dev/null; killall dji_glasses 2>/dev/null")
-        time.sleep(1.0)
+        self._stop_glasses_clean()
 
         r_push = self.dev.adb("push", str(so_path), "/data/dji/.n3_menu_stage", timeout=20.0)
         if r_push.returncode != 0:
@@ -181,6 +195,7 @@ class AnalogController:
         try:
             rw = self.dev.shell("mount -o remount,rw /vendor")
             if rw.returncode != 0:
+                self.dev.restore_stock_ui()
                 return False, f"Failed to remount /vendor rw: {(rw.stderr or rw.stdout).strip()}"
             self.dev.run_in_dji_services(
                 "cp /data/dji/.n3_menu_stage /vendor/.mod_n3_menu.so.tmp && sync && "
@@ -190,6 +205,10 @@ class AnalogController:
         finally:
             self.dev.shell("mount -o remount,ro /vendor")
             self.dev.shell("rm -f /data/dji/.n3_menu_stage")
+
+        if not self._vendor_is_ro():
+            self.on_log("WARNING: /vendor did not immediately report ro; retrying remount,ro...")
+            self.dev.shell("mount -o remount,ro /vendor")
 
         got_md5_out = self.dev.shell(f"md5sum {DEVICE_MENU_SO} 2>/dev/null").stdout.strip().split()
         got_md5 = got_md5_out[0] if got_md5_out else ""
@@ -218,19 +237,13 @@ class AnalogController:
         if not adb_ok:
             return False, adb_msg
         self.on_log("Stopping menu supervisor & removing /vendor/mod_n3_menu.so...")
-        import time
-        self.dev.shell("pkill -f n3_menu_supervisor.sh 2>/dev/null")
-        self.dev.shell("setprop dji.glasses_service 0")
-        for _ in range(20):
-            if self.dev.shell("getprop init.svc.dji_glasses").stdout.strip() == "stopped":
-                break
-            time.sleep(0.2)
-        self.dev.run_in_dji_services("pkill -x dji_glasses 2>/dev/null; killall dji_glasses 2>/dev/null")
-        time.sleep(1.0)
+        self._stop_glasses_clean()
         try:
             self.dev.shell("mount -o remount,rw /vendor")
             self.dev.run_in_dji_services(f"rm -f {DEVICE_MENU_SO} && sync")
         finally:
+            self.dev.shell("mount -o remount,ro /vendor")
+        if not self._vendor_is_ro():
             self.dev.shell("mount -o remount,ro /vendor")
         ok, msg = self.dev.restore_stock_ui()
         if ok:

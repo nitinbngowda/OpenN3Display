@@ -34,10 +34,13 @@
 #include <time.h>
 #include <unistd.h>
 
-#define ID_ANALOG_MENU  0x400
-#define ID_ANALOG_MODE  0x401
-#define ID_ANALOG_BAND  0x402
-#define ID_ANALOG_CH    0x403
+#define ID_ANALOG_MENU    0x400
+#define ID_ANALOG_MODE    0x401
+#define ID_ANALOG_BAND    0x402
+#define ID_ANALOG_CH      0x403
+#define ID_ANALOG_MODE_RG 0x411
+#define ID_ANALOG_BAND_RG 0x412
+#define ID_ANALOG_CH_RG   0x413
 
 #define VMT_SLOT_DEFINE_MENU  11
 #define VMT_SLOT_ITEM_DATA    11
@@ -88,6 +91,7 @@ static fn_add_item2_t   g_add_item2    = NULL;
 static fn_add_submenu_t g_add_submenu  = NULL;
 static fn_submenu3_t    g_submenu3     = NULL;
 static fn_selector5_t   g_selector5    = NULL;
+static fn_selector5_t   g_radiogroup5  = NULL;
 static const void      *g_vmt_level3   = NULL;
 static const uint64_t  *g_vmt_selds    = NULL;
 static fn_item_data_t   g_orig_item    = NULL;
@@ -105,6 +109,7 @@ static uint64_t g_ds_vmt_ch[VMT_DS_QWORDS];
 static int g_sel_band = 0; /* R */
 static int g_sel_ch   = 4; /* Ch 5 (5806 MHz) */
 static int g_sel_mode = 0; /* 0 = Off */
+static int g_inited   = 0;
 
 static void mlog(const char *msg)
 {
@@ -272,10 +277,25 @@ static void hook_define_menu(void *tree)
     if (!item_analog) return;
     void *sub_analog = g_add_submenu(item_analog, g_ew_str("Analog"), g_vmt_level3, g_ew_str("Analog FPV"));
     if (!sub_analog) return;
-    g_add_item2(sub_analog, g_ew_str("Analog Mode"), ID_ANALOG_MODE);
-    g_add_item2(sub_analog, g_ew_str("Band"),        ID_ANALOG_BAND);
-    g_add_item2(sub_analog, g_ew_str("Channel"),     ID_ANALOG_CH);
-    mlog("Appended native Settings > Analog menu!");
+
+    /* Each SubMenuSelectorMenuItem (type=3) MUST have a child submenu containing a
+     * RadioGroupMenuItem (type=7) so clicking it renders the selectable options list. */
+    void *it_mode = g_add_item2(sub_analog, g_ew_str("Analog Mode"), ID_ANALOG_MODE);
+    if (it_mode) {
+        void *s_mode = g_add_submenu(it_mode, g_ew_str("Analog Mode"), g_vmt_level3, g_ew_str("Analog Mode"));
+        if (s_mode) g_add_item2(s_mode, g_ew_str(""), ID_ANALOG_MODE_RG);
+    }
+    void *it_band = g_add_item2(sub_analog, g_ew_str("Band"), ID_ANALOG_BAND);
+    if (it_band) {
+        void *s_band = g_add_submenu(it_band, g_ew_str("Band"), g_vmt_level3, g_ew_str("Band"));
+        if (s_band) g_add_item2(s_band, g_ew_str(""), ID_ANALOG_BAND_RG);
+    }
+    void *it_ch = g_add_item2(sub_analog, g_ew_str("Channel"), ID_ANALOG_CH);
+    if (it_ch) {
+        void *s_ch = g_add_submenu(it_ch, g_ew_str("Channel"), g_vmt_level3, g_ew_str("Channel"));
+        if (s_ch) g_add_item2(s_ch, g_ew_str(""), ID_ANALOG_CH_RG);
+    }
+    mlog("Appended native Settings > Analog menu with RadioGroup submenus!");
 }
 
 static void *hook_menu_item_data(void *coll, int id)
@@ -284,22 +304,34 @@ static void *hook_menu_item_data(void *coll, int id)
         return g_submenu3(coll, g_ew_str("Analog"), 4, NULL);
     }
     if (id == ID_ANALOG_MODE) {
-        mlog("hook_menu_item_data: Selector5 (Analog Mode)");
         void *ds = make_ds(g_ds_vmt_mode, (void *)ds_mode_size, (void *)ds_mode_name);
         ew_ref_t ref = { ds, (void *)get_mode, (void *)set_mode };
         return g_selector5(coll, g_ew_str("Analog Mode"), 3, ds, &ref, NULL, NULL);
     }
+    if (id == ID_ANALOG_MODE_RG) {
+        void *ds = make_ds(g_ds_vmt_mode, (void *)ds_mode_size, (void *)ds_mode_name);
+        ew_ref_t ref = { ds, (void *)get_mode, (void *)set_mode };
+        return g_radiogroup5(coll, NULL, 7, ds, &ref, NULL, NULL);
+    }
     if (id == ID_ANALOG_BAND) {
-        mlog("hook_menu_item_data: Selector5 (Band)");
         void *ds = make_ds(g_ds_vmt_band, (void *)ds_band_size, (void *)ds_band_name);
         ew_ref_t ref = { ds, (void *)get_band, (void *)set_band };
         return g_selector5(coll, g_ew_str("Band"), 3, ds, &ref, NULL, NULL);
     }
+    if (id == ID_ANALOG_BAND_RG) {
+        void *ds = make_ds(g_ds_vmt_band, (void *)ds_band_size, (void *)ds_band_name);
+        ew_ref_t ref = { ds, (void *)get_band, (void *)set_band };
+        return g_radiogroup5(coll, NULL, 7, ds, &ref, NULL, NULL);
+    }
     if (id == ID_ANALOG_CH) {
-        mlog("hook_menu_item_data: Selector5 (Channel)");
         void *ds = make_ds(g_ds_vmt_ch, (void *)ds_ch_size, (void *)ds_ch_name);
         ew_ref_t ref = { ds, (void *)get_ch, (void *)set_ch };
         return g_selector5(coll, g_ew_str("Channel"), 3, ds, &ref, NULL, NULL);
+    }
+    if (id == ID_ANALOG_CH_RG) {
+        void *ds = make_ds(g_ds_vmt_ch, (void *)ds_ch_size, (void *)ds_ch_name);
+        ew_ref_t ref = { ds, (void *)get_ch, (void *)set_ch };
+        return g_radiogroup5(coll, NULL, 7, ds, &ref, NULL, NULL);
     }
     return g_orig_item(coll, id);
 }
@@ -320,21 +352,27 @@ static int check_crash_guard(void)
     time_t now = time(NULL);
     time_t prev = 0;
     int fails = 0;
+    long prev_pid = 0;
+    long my_pid = (long)getpid();
     FILE *f = fopen(PATH_MENU_GUARD, "r");
     if (f) {
-        (void)fscanf(f, "%ld %d", (long *)&prev, &fails);
+        (void)fscanf(f, "%ld %d %ld", (long *)&prev, &fails, &prev_pid);
         fclose(f);
     }
-    if (prev > 0 && (now - prev) < 45 && fails >= 2) {
-        mlog("Crash guard tripped (2 quick restarts) — standing down to stock UI");
+    /* Ignore duplicate constructor calls within the same PID */
+    if (prev_pid == my_pid) {
+        return 1;
+    }
+    if (prev > 0 && (now - prev) < 30 && fails >= 3) {
+        mlog("Crash guard tripped (3 quick restarts) — standing down to stock UI");
         return 0;
     }
-    if (prev > 0 && (now - prev) >= 45) {
+    if (prev > 0 && (now - prev) >= 30) {
         fails = 0;
     }
     f = fopen(PATH_MENU_GUARD, "w");
     if (f) {
-        fprintf(f, "%ld %d\n", (long)now, fails + 1);
+        fprintf(f, "%ld %d %ld\n", (long)now, fails + 1, my_pid);
         fclose(f);
     }
     return 1;
@@ -343,11 +381,13 @@ static int check_crash_guard(void)
 __attribute__((constructor))
 static void mod_n3_menu_init(void)
 {
+    if (g_inited) return;
     /* Only activate inside dji_glasses */
     char exe[128] = {0};
     ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
     if (n <= 0 || !strstr(exe, "dji_glasses")) return;
 
+    g_inited = 1;
     if (!check_crash_guard()) return;
     load_choice();
 
@@ -358,12 +398,13 @@ static void mod_n3_menu_init(void)
     g_add_submenu = (fn_add_submenu_t)dlsym(RTLD_DEFAULT, "MxMenuDefinitionMenuItem_AddSubMenu");
     g_submenu3    = (fn_submenu3_t)dlsym(RTLD_DEFAULT, "MxMenuDefinitionItemCollection_SubMenu3");
     g_selector5   = (fn_selector5_t)dlsym(RTLD_DEFAULT, "MxMenuDefinitionItemCollection_Selector5");
+    g_radiogroup5 = (fn_selector5_t)dlsym(RTLD_DEFAULT, "MxMenuDefinitionItemCollection_RadioGroup5");
     g_vmt_level3  = dlsym(RTLD_DEFAULT, "__vmt_DuThemedControlsLevel3Menu");
     g_vmt_selds   = (const uint64_t *)dlsym(RTLD_DEFAULT, "__vmt_MxBindableMenuItemSelectorDataSource");
     uint64_t *vmt_coll = (uint64_t *)dlsym(RTLD_DEFAULT, "__vmt_DuMenuItemsItemCollection");
 
     if (!g_ew_new_obj || !g_ew_str || !g_arr_at || !g_add_item2 || !g_add_submenu ||
-        !g_submenu3 || !g_selector5 || !g_vmt_level3 || !g_vmt_selds || !vmt_coll) {
+        !g_submenu3 || !g_selector5 || !g_radiogroup5 || !g_vmt_level3 || !g_vmt_selds || !vmt_coll) {
         mlog("Missing Embedded Wizard symbol(s) — standing down safely");
         return;
     }

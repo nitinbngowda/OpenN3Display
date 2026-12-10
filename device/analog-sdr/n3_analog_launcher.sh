@@ -139,6 +139,25 @@ case "$cmd" in
             fi
         fi
         ;;
+    start-menu)
+        # Foreground mode called by n3_menu_supervisor.sh: stops daemons + restores Sparrow2 on exit,
+        # but leaves dji_glasses restoration to the supervisor (eliminates double-restart race).
+        BAND="${1:-R}"
+        CH="${2:-5}"
+        FREQ="${3:-5806}"
+        sync_runtime
+        stop_daemons
+        ensure_sparrow2_hook || { echo "ERROR: Sparrow2 volatile bring-up failed"; exit 1; }
+        wait_glasses_stopped || { echo "ERROR: dji_glasses did not stop in time"; exit 1; }
+        rm -f "$RUN_DIR/sdr-shm.bin" "$RUN_DIR/analog.cmd" "$RUN_DIR/analog.status"
+        "$RUN_DIR/s2_sdr_daemon" >"$RUN_DIR/sdr_daemon.log" 2>&1 &
+        sleep 0.8
+        echo "set-mode analog band $BAND ch $CH freq $FREQ" >> "$RUN_DIR/analog.cmd"
+        "$RUN_DIR/n3_analog_disp" --shm "$RUN_DIR/sdr-shm.bin" --band "$BAND" --ch "$CH" >"$RUN_DIR/analog_disp.log" 2>&1
+        stop_daemons
+        /data/local/tmp/s2_usb3_ctl restore >/dev/null 2>&1
+        echo "ANALOG_MENU_SESSION_ENDED"
+        ;;
     stop)
         do_stop
         ;;

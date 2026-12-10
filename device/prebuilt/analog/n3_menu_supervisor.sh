@@ -27,11 +27,8 @@ log() {
     echo "[menu-sup] $1" >> "$LOG" 2>/dev/null
 }
 
-launch_glasses_with_menu() {
-    if [ -f "$NO_MENU" ] || [ ! -f /vendor/mod_n3_menu.so ]; then
-        setprop dji.glasses_service 1
-        return
-    fi
+stop_glasses_clean() {
+    # Always setprop 0 FIRST so init never races to respawn a second dji_glasses
     setprop dji.glasses_service 0
     i=0
     while [ "$i" -lt 25 ]; do
@@ -39,11 +36,28 @@ launch_glasses_with_menu() {
         sleep 0.2
         i=$((i + 1))
     done
+    # Graceful SIGTERM first so VOP/display pipeline shuts down cleanly
+    pkill -x dji_glasses 2>/dev/null || killall dji_glasses 2>/dev/null || true
+    i=0
+    while [ "$i" -lt 15 ]; do
+        [ "$(grep -c 0x1c00 /proc/net/unix 2>/dev/null)" = "0" ] && return 0
+        sleep 0.2
+        i=$((i + 1))
+    done
+    # Escalate to SIGKILL only if still alive after 3s
+    pkill -9 -x dji_glasses 2>/dev/null || killall -9 dji_glasses 2>/dev/null || true
+    sleep 0.5
+}
+
+launch_glasses_with_menu() {
+    if [ -f "$NO_MENU" ] || [ ! -f /vendor/mod_n3_menu.so ]; then
+        setprop dji.glasses_service 1
+        return
+    fi
+    stop_glasses_clean
     ctx="$(cat /proc/self/attr/current 2>/dev/null || true)"
     case "$ctx" in
         *start_dji_system*|*dji_services*)
-            pkill -9 -x dji_glasses 2>/dev/null || killall -9 dji_glasses 2>/dev/null || true
-            sleep 0.5
             LD_PRELOAD=/vendor/mod_n3_menu.so /system/bin/dji_glasses -g -f >/data/dji/glasses_menu.log 2>&1 &
             ;;
         *)
@@ -77,18 +91,11 @@ while true; do
         act="$1"; band="${2:-R}"; ch="${3:-5}"; freq="${4:-5806}"
         if [ "$act" = "start" ]; then
             log "Menu triggered Analog: $band$ch ($freq MHz)"
-            # Stop custom dji_glasses cleanly (n3_analog_launcher.sh handles Sparrow2 + display + restore)
-            pkill -9 -x dji_glasses 2>/dev/null
-            setprop dji.glasses_service 0
-            sleep 1.0
-            /system/bin/sh "$ANALOG_HOME/n3_analog_launcher.sh" start "$band" "$ch" "$freq" 0 >> "$LOG" 2>&1
-            # Wait while n3_analog_disp is active (user exits by holding Back 1.2s)
-            sleep 2
-            while pgrep -x n3_analog_disp >/dev/null 2>&1; do
-                sleep 0.5
-            done
+            stop_glasses_clean
+            # Run start-menu synchronously (no setprop 1 inside launcher) so only this supervisor restores UI
+            /system/bin/sh "$ANALOG_HOME/n3_analog_launcher.sh" start-menu "$band" "$ch" "$freq" >> "$LOG" 2>&1
             log "Analog session ended — restoring UI with Settings > Analog menu"
-            sleep 1.5
+            sleep 0.8
             launch_glasses_with_menu
         fi
     fi
