@@ -13,19 +13,23 @@
 #   n3_analog_launcher.sh status
 
 ANALOG_HOME="/data/dji/analog"
-VENDOR_ODJI="/vendor/odji"
 RUN_DIR="/data/local/tmp/odji"
 mkdir -p "$RUN_DIR" 2>/dev/null
 
-# Prefer /vendor/odji (vendor_file SELinux label, executable by start_dji_system on cold boot)
+# Prefer flat /vendor/odji_* (vendor_file SELinux label, executable by start_dji_system on cold boot)
 # and fall back to /data/dji/analog (zero-/vendor-write PC-tethered su mode).
-if [ -x "$VENDOR_ODJI/n3_analog_disp" ] && [ -x "$VENDOR_ODJI/s2_sdr_daemon" ]; then
-    BIN_DIR="$VENDOR_ODJI"
+if [ -x "/vendor/odji_n3_analog_disp" ]; then
+    DISP_BIN="/vendor/odji_n3_analog_disp"
 else
-    BIN_DIR="$ANALOG_HOME"
+    DISP_BIN="$ANALOG_HOME/n3_analog_disp"
 fi
-if [ -x "$VENDOR_ODJI/s2_usb3_ctl" ]; then
-    USB3_CTL="$VENDOR_ODJI/s2_usb3_ctl"
+if [ -x "/vendor/odji_s2_sdr_daemon" ]; then
+    DAEMON_BIN="/vendor/odji_s2_sdr_daemon"
+else
+    DAEMON_BIN="$ANALOG_HOME/s2_sdr_daemon"
+fi
+if [ -x "/vendor/odji_s2_usb3_ctl" ]; then
+    USB3_CTL="/vendor/odji_s2_usb3_ctl"
 elif [ -x "$ANALOG_HOME/s2_usb3_ctl" ]; then
     USB3_CTL="$ANALOG_HOME/s2_usb3_ctl"
 else
@@ -139,16 +143,16 @@ case "$cmd" in
         ensure_sparrow2_hook || { echo "ERROR: Sparrow2 volatile bring-up failed"; exit 1; }
         wait_glasses_stopped || { echo "ERROR: dji_glasses did not stop in time"; setprop dji.glasses_service 1; exit 1; }
         rm -f "$RUN_DIR/sdr-shm.bin" "$RUN_DIR/analog.cmd" "$RUN_DIR/analog.status"
-        nohup "$BIN_DIR/s2_sdr_daemon" </dev/null >"$RUN_DIR/sdr_daemon.log" 2>&1 &
+        nohup "$DAEMON_BIN" </dev/null >"$RUN_DIR/sdr_daemon.log" 2>&1 &
         sleep 0.8
         echo "set-mode analog band $BAND ch $CH freq $FREQ" >> "$RUN_DIR/analog.cmd"
         if [ "$DUR" -gt 0 ] 2>/dev/null; then
-            "$BIN_DIR/n3_analog_disp" --shm "$RUN_DIR/sdr-shm.bin" --band "$BAND" --ch "$CH" --duration "$DUR" >"$RUN_DIR/analog_disp.log" 2>&1
+            "$DISP_BIN" --shm "$RUN_DIR/sdr-shm.bin" --band "$BAND" --ch "$CH" --duration "$DUR" >"$RUN_DIR/analog_disp.log" 2>&1
             do_stop
         else
             # Supervised background session with all stdio detached so `adb shell` returns immediately!
             nohup /system/bin/sh -c '"$1" --shm "$2" --band "$3" --ch "$4" >"$5" 2>&1; /system/bin/sh "$6" stop >/dev/null 2>&1' _ \
-                "$BIN_DIR/n3_analog_disp" "$RUN_DIR/sdr-shm.bin" "$BAND" "$CH" "$RUN_DIR/analog_disp.log" "$ANALOG_HOME/n3_analog_launcher.sh" \
+                "$DISP_BIN" "$RUN_DIR/sdr-shm.bin" "$BAND" "$CH" "$RUN_DIR/analog_disp.log" "$ANALOG_HOME/n3_analog_launcher.sh" \
                 </dev/null >/dev/null 2>&1 &
             # Verify both display process and SHM came online before reporting success
             ok=0
@@ -186,10 +190,10 @@ case "$cmd" in
         ensure_sparrow2_hook || { echo "ERROR: Sparrow2 volatile bring-up failed"; exit 1; }
         wait_glasses_stopped || { echo "ERROR: dji_glasses did not stop in time"; exit 1; }
         rm -f "$RUN_DIR/sdr-shm.bin" "$RUN_DIR/analog.cmd" "$RUN_DIR/analog.status"
-        "$BIN_DIR/s2_sdr_daemon" >"$RUN_DIR/sdr_daemon.log" 2>&1 &
+        "$DAEMON_BIN" >"$RUN_DIR/sdr_daemon.log" 2>&1 &
         sleep 0.8
         echo "set-mode analog band $BAND ch $CH freq $FREQ" >> "$RUN_DIR/analog.cmd"
-        "$BIN_DIR/n3_analog_disp" --shm "$RUN_DIR/sdr-shm.bin" --band "$BAND" --ch "$CH" >"$RUN_DIR/analog_disp.log" 2>&1
+        "$DISP_BIN" --shm "$RUN_DIR/sdr-shm.bin" --band "$BAND" --ch "$CH" >"$RUN_DIR/analog_disp.log" 2>&1
         stop_daemons
         "$USB3_CTL" restore >/dev/null 2>&1
         echo "ANALOG_MENU_SESSION_ENDED"
@@ -214,7 +218,7 @@ case "$cmd" in
         stop_daemons
         trap 'restore_glasses_ui' EXIT INT TERM
         wait_glasses_stopped || { echo "ERROR: dji_glasses did not stop in time"; exit 1; }
-        "$BIN_DIR/n3_analog_disp" --synth-test --duration "$DUR" 2>&1
+        "$DISP_BIN" --synth-test --duration "$DUR" 2>&1
         restore_glasses_ui
         echo "SYNTH_DONE"
         ;;
@@ -224,7 +228,7 @@ case "$cmd" in
         sync_runtime
         stop_daemons
         wait_glasses_stopped || { echo "ERROR: dji_glasses did not stop in time"; exit 1; }
-        "$BIN_DIR/n3_analog_disp" --synth-test --duration "$DUR" 2>&1
+        "$DISP_BIN" --synth-test --duration "$DUR" 2>&1
         echo "SYNTH_MENU_DONE"
         ;;
     scan)
