@@ -19,10 +19,27 @@ try {
         $ExtraData += @("--add-data", "host\dxgi-nvenc-sender\n3_dxgi_nvenc.exe;bin")
     }
 
+    $DistRoot = Join-Path $Root "dist"
+    $StageDist = $DistRoot
+    $UsedStage = $false
+    if ($OneDir) {
+        $TargetDir = Join-Path $DistRoot "OpenN3Display"
+        if (Test-Path $TargetDir) {
+            Remove-Item $TargetDir -Recurse -Force -ErrorAction SilentlyContinue
+            if (Test-Path $TargetDir) {
+                # Folder handle held (e.g. open in File Explorer); build to temp stage and sync contents in.
+                $StageDist = Join-Path $Root "build\dist_stage"
+                if (Test-Path $StageDist) { Remove-Item $StageDist -Recurse -Force }
+                $UsedStage = $true
+            }
+        }
+    }
+
     Write-Host "Building OpenN3Display.exe ($ModeFlag, $WinFlag)..."
     & python -m PyInstaller `
         --noconfirm `
         --clean `
+        --distpath $StageDist `
         $ModeFlag `
         $WinFlag `
         --name "OpenN3Display" `
@@ -41,6 +58,14 @@ try {
 
     if ($LASTEXITCODE -ne 0) {
         throw "PyInstaller failed with exit code $LASTEXITCODE"
+    }
+
+    if ($UsedStage) {
+        $TargetDir = Join-Path $DistRoot "OpenN3Display"
+        $StageApp  = Join-Path $StageDist "OpenN3Display"
+        Get-ChildItem $TargetDir -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
+        Copy-Item (Join-Path $StageApp "*") $TargetDir -Recurse -Force
+        Remove-Item $StageDist -Recurse -Force -ErrorAction SilentlyContinue
     }
 
     $OutPath = if ($OneDir) { Join-Path $Root "dist\OpenN3Display\OpenN3Display.exe" } else { Join-Path $Root "dist\OpenN3Display.exe" }
