@@ -102,11 +102,11 @@ echo "$$" > "$PIDFILE"
 
 log "Supervisor online (pid=$$ ctx=$(cat /proc/self/attr/current 2>/dev/null))"
 
-# If started on cold boot inside start_dji_system, wait for stock boot then attach menu
+# If started on cold boot inside start_dji_system, wait for stock UI to settle then attach menu
 ctx="$(cat /proc/self/attr/current 2>/dev/null || true)"
 case "$ctx" in
     *start_dji_system*)
-        sleep 10
+        sleep 4
         if [ ! -f "$NO_MENU" ] && [ -f /vendor/mod_n3_menu.so ]; then
             log "Cold-boot attaching Settings > Analog menu..."
             launch_glasses_with_menu

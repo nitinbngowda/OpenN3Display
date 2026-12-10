@@ -123,16 +123,21 @@ class AnalogController:
             f"chmod 755 /data/local/tmp/die_probe /data/local/tmp/s2_usb3_ctl /data/local/tmp/odji/*"
         )
         if enable_boot_sync:
-            # Lightweight /data/dji/on_boot.sh sync so Persistent Root restores runtime copies
-            # and starts the Settings > Analog menu supervisor if /vendor/mod_n3_menu.so is installed.
+            # Lightweight /data/dji/on_boot.sh sync so Persistent Root restores runtime copies,
+            # clears stale pre-reboot PID/IPC files, and starts the Settings > Analog supervisor.
+            # NOTE: Must use `[ -f ... ]` (not `-x`) because u:r:start_dji_system:s0 may be denied
+            # SELinux execute-check on system_data_file while `/system/bin/sh <script>` only needs read!
             self.dev.shell(
                 "cat > /data/dji/on_boot.sh << 'EOF'\n"
                 "#!/system/bin/sh\n"
                 "mkdir -p /data/local/tmp/odji\n"
+                "rm -f /data/local/tmp/odji/menu_supervisor.pid /data/local/tmp/odji/menu_helper.pid "
+                "/data/local/tmp/odji/glasses_stop /data/local/tmp/odji/glasses_start "
+                "/data/local/tmp/odji/menu_trigger /data/local/tmp/odji/menu_guard\n"
                 "for f in die_probe s2_usb3_ctl; do [ -f /data/dji/analog/$f ] && cp /data/dji/analog/$f /data/local/tmp/$f && chmod 755 /data/local/tmp/$f; done\n"
                 "for f in s2_ap_hook.bin s2_sdr_daemon n3_analog_disp s2_rf_switch.sh; do [ -f /data/dji/analog/$f ] && cp /data/dji/analog/$f /data/local/tmp/odji/$f && chmod 755 /data/local/tmp/odji/$f; done\n"
-                "if [ -f /vendor/mod_n3_menu.so ] && [ -x /data/dji/analog/n3_menu_supervisor.sh ]; then\n"
-                "    /system/bin/sh /data/dji/analog/n3_menu_supervisor.sh >/dev/null 2>&1 &\n"
+                "if [ -f /vendor/mod_n3_menu.so ] && [ -f /data/dji/analog/n3_menu_supervisor.sh ]; then\n"
+                "    nohup /system/bin/sh /data/dji/analog/n3_menu_supervisor.sh </dev/null >/dev/null 2>&1 &\n"
                 "fi\n"
                 "EOF\n"
                 "chmod 755 /data/dji/on_boot.sh"
