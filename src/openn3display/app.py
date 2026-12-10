@@ -60,8 +60,8 @@ class OpenN3DisplayApp(tk.Tk):
         self.cfg = load_settings()
         self.cfg.receiver_backend = "video0"
 
-        self._log_queue: queue.Queue[str] = queue.Queue()
-        self._stats_queue: queue.Queue[StreamStats] = queue.Queue()
+        self._log_queue: queue.Queue[str] = queue.Queue(maxsize=500)
+        self._stats_queue: queue.Queue[StreamStats] = queue.Queue(maxsize=16)
         self._stream_worker: StreamWorker | None = None
         self._stream_thread: threading.Thread | None = None
         self._cancel_start = threading.Event()
@@ -1075,7 +1075,31 @@ class OpenN3DisplayApp(tk.Tk):
 
     def _log(self, msg: str) -> None:
         ts = datetime.now().strftime("%H:%M:%S")
-        self._log_queue.put(f"[{ts}] {msg}")
+        line = f"[{ts}] {msg}"
+        try:
+            self._log_queue.put_nowait(line)
+        except queue.Full:
+            try:
+                self._log_queue.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                self._log_queue.put_nowait(line)
+            except queue.Full:
+                pass
+
+    def _push_stats(self, stats: StreamStats) -> None:
+        try:
+            self._stats_queue.put_nowait(stats)
+        except queue.Full:
+            try:
+                self._stats_queue.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                self._stats_queue.put_nowait(stats)
+            except queue.Full:
+                pass
 
     def _safe_after(self, ms: int, fn) -> None:
         if self._closing:
@@ -1253,7 +1277,7 @@ class OpenN3DisplayApp(tk.Tk):
                 self._safe_after(0, lambda: self._set_badge("LIVE", ACCENT_GREEN))
                 worker = StreamWorker(
                     cfg,
-                    on_stats=lambda s: self._stats_queue.put(s),
+                    on_stats=self._push_stats,
                     on_log=self._log,
                 )
                 self._stream_worker = worker

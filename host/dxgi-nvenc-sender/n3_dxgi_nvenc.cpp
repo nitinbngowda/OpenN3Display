@@ -52,15 +52,35 @@ void safe_release(T*& p) {
     }
 }
 
-bool send_all(SOCKET s, const uint8_t* data, size_t len) {
-    size_t sent = 0;
-    while (sent < len && !g_stop.load(std::memory_order_relaxed)) {
-        int n = send(s, reinterpret_cast<const char*>(data + sent),
-                     static_cast<int>(len - sent), 0);
-        if (n <= 0) return false;
-        sent += static_cast<size_t>(n);
+bool send_frame(SOCKET s, const uint8_t hdr[4], const uint8_t* payload, size_t payload_len) {
+    size_t hdr_off = 0;
+    size_t pay_off = 0;
+    while ((hdr_off < 4 || pay_off < payload_len) && !g_stop.load(std::memory_order_relaxed)) {
+        WSABUF bufs[2];
+        DWORD count = 0;
+        if (hdr_off < 4) {
+            bufs[count].buf = reinterpret_cast<CHAR*>(const_cast<uint8_t*>(hdr + hdr_off));
+            bufs[count].len = static_cast<ULONG>(4 - hdr_off);
+            count++;
+        }
+        if (pay_off < payload_len) {
+            bufs[count].buf = reinterpret_cast<CHAR*>(const_cast<uint8_t*>(payload + pay_off));
+            bufs[count].len = static_cast<ULONG>(payload_len - pay_off);
+            count++;
+        }
+        DWORD sent = 0;
+        if (WSASend(s, bufs, count, &sent, 0, nullptr, nullptr) != 0 || sent == 0) {
+            return false;
+        }
+        size_t rem = sent;
+        if (hdr_off < 4) {
+            size_t take = (4 - hdr_off < rem) ? (4 - hdr_off) : rem;
+            hdr_off += take;
+            rem -= take;
+        }
+        pay_off += rem;
     }
-    return sent == len;
+    return hdr_off == 4 && pay_off == payload_len;
 }
 
 struct Config {
@@ -1134,8 +1154,7 @@ int main(int argc, char** argv) {
                 static_cast<uint8_t>((au_len >> 24) & 0xFFu),
             };
             auto ts0 = clock::now();
-            send_ok = send_all(sock, hdr, 4) &&
-                      send_all(sock, static_cast<const uint8_t*>(lb.bitstreamBufferPtr), au_len);
+            send_ok = send_frame(sock, hdr, static_cast<const uint8_t*>(lb.bitstreamBufferPtr), au_len);
             send_ms = std::chrono::duration<double, std::milli>(clock::now() - ts0).count();
         }
         pipe.nv.nvEncUnlockBitstream(pipe.enc, pipe.bitstream);

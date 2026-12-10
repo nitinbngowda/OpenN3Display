@@ -491,7 +491,7 @@ class StreamWorker:
                     duration_reached = True
                     break
                 try:
-                    chunk = os.read(fd, 8192)
+                    chunk = os.read(fd, 65536)
                 except OSError:
                     break
                 if not chunk:
