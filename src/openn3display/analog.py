@@ -297,6 +297,8 @@ class AnalogController:
             "bundle_installed": False,
             "menu_installed": False,
             "persist_armed": False,
+            "on_boot_menu_ok": False,
+            "menu_persistent": False,
             "analog_running": False,
             "sparrow2_hook": False,
             "freq_mhz": None,
@@ -310,6 +312,8 @@ class AnalogController:
             f"[ -f {DEVICE_MENU_SO} ] && echo MENU=1 || echo MENU=0; "
             "([ -f /cache/upgrade_test/persist.sh ] || grep -q ARMED /data/local/tmp/odji/pchk 2>/dev/null || [ -s /data/local/tmp/odji/persist.log ]) "
             "&& echo PERSIST=1 || echo PERSIST=0; "
+            "(grep -q n3_menu_supervisor /data/dji/on_boot.sh 2>/dev/null && [ ! -f /data/local/tmp/odji/no_menu ]) "
+            "&& echo BOOTMENU=1 || echo BOOTMENU=0; "
             "pgrep -x n3_analog_disp >/dev/null 2>&1 && echo DISP=1 || echo DISP=0; "
             f"({DEVICE_ANALOG_HOME}/s2_usb3_ctl ping >/dev/null 2>&1 || /data/local/tmp/s2_usb3_ctl ping >/dev/null 2>&1) "
             "&& echo HOOK=1 || echo HOOK=0; "
@@ -320,6 +324,8 @@ class AnalogController:
         res["bundle_installed"] = "BUNDLE=1" in out
         res["menu_installed"] = "MENU=1" in out
         res["persist_armed"] = "PERSIST=1" in out
+        res["on_boot_menu_ok"] = "BOOTMENU=1" in out
+        res["menu_persistent"] = bool(res["menu_installed"] and res["persist_armed"] and res["on_boot_menu_ok"])
         res["analog_running"] = "DISP=1" in out
         res["sparrow2_hook"] = "HOOK=1" in out
         m_f = re.search(r"freq[=:]\s*(\d{4})", out)

@@ -89,6 +89,7 @@ class OpenN3DisplayApp(tk.Tk):
         self._last_mi04_str = "Checking..."
         self._last_persist_ok = False
         self._last_persist_str = "unknown"
+        self._last_analog_status: dict[str, object] = {}
 
         self._build_ui()
         self._apply_cfg_to_ui(self.cfg)
@@ -1145,6 +1146,35 @@ class OpenN3DisplayApp(tk.Tk):
         except tk.TclError:
             pass
 
+    def _sync_install_button_states(self) -> None:
+        """Disable Install buttons for components already installed (and Remove/Uninstall when absent)."""
+        if not self._fsm.is_idle:
+            return
+        st = self._last_analog_status
+        adb_ok = bool(st.get("adb_ok")) or bool(self._last_status and self._last_status.adb_ok)
+        bundle_ok = bool(st.get("bundle_installed"))
+        menu_ok = bool(st.get("menu_installed"))
+        persist_ok = bool(self._last_persist_ok or st.get("persist_armed"))
+
+        try:
+            self.btn_install_persist.configure(
+                text="Installed" if persist_ok else "Install",
+                state="disabled" if persist_ok else "normal",
+            )
+            self.btn_uninstall_persist.configure(state="normal" if (adb_ok and persist_ok) else "disabled")
+            self.btn_analog_install.configure(
+                text="Bundle Installed" if bundle_ok else "Install Bundle",
+                state="disabled" if bundle_ok else "normal",
+            )
+            self.btn_analog_uninstall.configure(state="normal" if (adb_ok and bundle_ok) else "disabled")
+            self.btn_menu_install.configure(
+                text="Menu Installed" if menu_ok else "Install Menu",
+                state="disabled" if menu_ok else "normal",
+            )
+            self.btn_menu_remove.configure(state="normal" if (adb_ok and menu_ok) else "disabled")
+        except tk.TclError:
+            pass
+
     def _set_device_ops_enabled(self, enabled: bool) -> None:
         state = "normal" if enabled else "disabled"
         for btn in self._device_action_buttons:
@@ -1152,6 +1182,8 @@ class OpenN3DisplayApp(tk.Tk):
                 btn.configure(state=state)
             except tk.TclError:
                 pass
+        if enabled:
+            self._sync_install_button_states()
 
     def _on_root_configure(self, event: tk.Event) -> None:
         if event.widget is self:
@@ -1490,6 +1522,7 @@ class OpenN3DisplayApp(tk.Tk):
                     self._last_persist_str = persist_str
                     self._set_textbox(self.txt_status, text)
                     self._refresh_checklist_view()
+                    self._sync_install_button_states()
 
                 self._safe_after(0, _apply)
             finally:
@@ -1574,10 +1607,12 @@ class OpenN3DisplayApp(tk.Tk):
             self.btn_analog_chk_toggle.configure(text="Hide")
 
     def _apply_analog_status_ui(self, st: dict[str, object]) -> None:
+        self._last_analog_status = st
         adb_ok = bool(st.get("adb_ok"))
         bundle_ok = bool(st.get("bundle_installed"))
         menu_ok = bool(st.get("menu_installed"))
         persist_ok = bool(st.get("persist_armed"))
+        menu_persistent = bool(st.get("menu_persistent"))
         running = bool(st.get("analog_running"))
         hooked = bool(st.get("sparrow2_hook"))
         freq = st.get("freq_mhz")
@@ -1604,10 +1639,12 @@ class OpenN3DisplayApp(tk.Tk):
                 text="Hooked (5.8G)" if hooked else "Stock O4",
                 fg=ACCENT_BLUE if hooked else FG_PRIMARY,
             )
-            self.val_analog_menu.configure(
-                text="Active" if menu_ok else "Not Installed",
-                fg=ACCENT_GREEN if menu_ok else ACCENT_AMBER,
-            )
+            if menu_persistent:
+                self.val_analog_menu.configure(text="Persistent ✓", fg=ACCENT_GREEN)
+            elif menu_ok:
+                self.val_analog_menu.configure(text="Session Only", fg=ACCENT_AMBER)
+            else:
+                self.val_analog_menu.configure(text="Not Installed", fg=FG_MUTED)
 
         # Update checklist rows
         def _set_arow(key: str, done: bool, msg: str, show_btn: bool, optional: bool = False) -> None:
@@ -1628,15 +1665,25 @@ class OpenN3DisplayApp(tk.Tk):
 
         _set_arow("adb", adb_ok, "1. Goggles ADB root session active" if adb_ok else "1. Connect goggles & unlock ADB session", not adb_ok)
         _set_arow("bundle", bundle_ok, "2. 5.8 GHz Analog bundle installed (/data/dji/analog)" if bundle_ok else "2. Install 5.8 GHz Analog bundle (/data/dji/analog, zero /vendor writes)", not bundle_ok)
-        _set_arow("menu", menu_ok, "3. Native DJI Settings > Analog menu installed" if menu_ok else "3. Install Native DJI Settings > Analog menu (/vendor/mod_n3_menu.so)", not menu_ok)
+        if menu_persistent:
+            menu_msg = "3. Native Settings > Analog menu — Persistent on cold boot"
+        elif menu_ok:
+            menu_msg = "3. Native Settings > Analog menu — Session only (install Step 4 for cold boot)"
+        else:
+            menu_msg = "3. Install Native DJI Settings > Analog menu (/vendor/mod_n3_menu.so)"
+        _set_arow("menu", menu_ok, menu_msg, not menu_ok)
         _set_arow("persist", persist_ok, "4. Persistent Root armed (cold-boot standalone ready)" if persist_ok else "4. Optional: Install Persistent Root for cold-boot standalone menu", not persist_ok, optional=True)
 
-        if adb_ok and bundle_ok and menu_ok:
-            self.lbl_analog_chk_summary.configure(text="✓ Ready — Launch from PC or goggles Settings > Analog", fg=ACCENT_GREEN)
+        if adb_ok and bundle_ok and menu_persistent:
+            self.lbl_analog_chk_summary.configure(text="✓ Persistent — Auto-attaches Settings > Analog on every boot", fg=ACCENT_GREEN)
+        elif adb_ok and bundle_ok and menu_ok:
+            self.lbl_analog_chk_summary.configure(text="✓ Active (Session) — Install Step 4 for cold-boot persistence", fg=ACCENT_BLUE)
         elif adb_ok and bundle_ok:
             self.lbl_analog_chk_summary.configure(text="Bundle ready — optionally install Settings > Analog menu", fg=ACCENT_BLUE)
         else:
             self.lbl_analog_chk_summary.configure(text="Follow steps below to enable Analog FPV", fg=ACCENT_AMBER)
+
+        self._sync_install_button_states()
 
     def _refresh_analog_status_async(self) -> None:
         cfg = self.cfg
