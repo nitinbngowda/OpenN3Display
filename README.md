@@ -94,6 +94,21 @@ python -m openn3display
 
 ---
 
+## Credits & Acknowledgments
+
+OpenN3Display would not exist without the open DJI FPV goggles research community:
+
+- **[OpenDJI](https://github.com/open-dji/OpenDJI) (MIT)** — Foundational N3 (`e3t_zv300`) root/ADB research, DUML v1 framing, `/cache/upgrade_test` discovery, atomic `/vendor` push workflow, offline ELF64 validator, and the MIT `pc-display` OMX receiver.
+- **E420Z (`PC-TO-GOGGLES.md`, MIT docs)** — Public documentation of the TCP `5572` Annex-B framing and OpenMAX IL tunnel sequence.
+- **AnalG3N (MIT)** — Sparrow2 analog FPV pipeline, active DMA-BUF surface insights, and persistence research.
+- **tinkerglass / free-visor / OpenGoggles / OpenG3 / toolya** — Public architectural research and prior art (cited in [docs/REFERENCES.md](docs/REFERENCES.md); no GPL/AGPL code copied).
+- **[ArmasF31/dji-goggles-n3-pc-stream](https://github.com/ArmasF31/dji-goggles-n3-pc-stream)** — Inspiration for showing live Goggles Battery % and SoC temperature during PC streaming (implemented here natively on the goggles' `gfx0` hardware plane).
+- **External Tools & SDKs:** [NVIDIA Video Codec SDK (`nvEncodeAPI.h`)](https://developer.nvidia.com/nvidia-video-codec-sdk) (MIT), [Khronos OpenMAX IL 1.1.2](https://www.khronos.org/openmax/), [FFmpeg](https://ffmpeg.org/), [Android Platform-Tools (ADB)](https://developer.android.com/tools/releases/platform-tools), [Zadig 2.9 (`pbatard/libwdi`)](https://github.com/pbatard/libwdi), [PyUSB](https://github.com/pyusb/pyusb) / [libusb](https://libusb.info/), and [PyInstaller](https://pyinstaller.org/).
+
+See [docs/REFERENCES.md](docs/REFERENCES.md) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for the complete attribution and license matrix.
+
+---
+
 ## License
 
 MIT License — see [LICENSE](LICENSE).
