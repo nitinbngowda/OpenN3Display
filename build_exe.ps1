@@ -2,7 +2,7 @@ param(
     [switch]$OneDir,
     [switch]$Portable,
     [switch]$Console,
-    [string]$OpenDjiRoot = "C:\Development\OpenDJI"
+    [string]$OpenDjiRoot = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -109,21 +109,34 @@ try {
             }
         }
 
-        # Bundle MIT OpenDJI vendor_push.py + duml package so zero external repo is needed
-        $OdjiRootSrc = Join-Path $OpenDjiRoot "tools\root\vendor_push.py"
-        $OdjiDumlSrc = Join-Path $OpenDjiRoot "tools\duml\duml"
-        if (-not (Test-Path $OdjiRootSrc)) { throw "OpenDJI vendor_push.py not found at: $OdjiRootSrc" }
-        if (-not (Test-Path $OdjiDumlSrc)) { throw "OpenDJI duml package not found at: $OdjiDumlSrc" }
+        # Optionally bundle MIT OpenDJI vendor_push.py + duml package if present locally
+        if (-not $OpenDjiRoot) {
+            if ($env:OPENDJI_ROOT) {
+                $OpenDjiRoot = $env:OPENDJI_ROOT
+            } else {
+                $SiblingOpenDji = Join-Path (Split-Path -Parent $Root) "OpenDJI"
+                if (Test-Path $SiblingOpenDji) { $OpenDjiRoot = $SiblingOpenDji }
+            }
+        }
+        $OdjiRootSrc = if ($OpenDjiRoot) { Join-Path $OpenDjiRoot "tools\root\vendor_push.py" } else { "" }
+        $OdjiDumlSrc = if ($OpenDjiRoot) { Join-Path $OpenDjiRoot "tools\duml\duml" } else { "" }
+        if ($OdjiRootSrc -and (Test-Path $OdjiRootSrc) -and (Test-Path $OdjiDumlSrc)) {
+            $OdjiRootDst = Join-Path $DistDir "opendji\tools\root"
+            $OdjiDumlDst = Join-Path $DistDir "opendji\tools\duml\duml"
+            New-Item -ItemType Directory -Force -Path $OdjiRootDst, $OdjiDumlDst | Out-Null
+            Copy-Item $OdjiRootSrc (Join-Path $OdjiRootDst "vendor_push.py") -Force
+            Copy-Item (Join-Path $OdjiDumlSrc "*.py") $OdjiDumlDst -Force
+        } else {
+            Write-Host "Note: OpenDJI not found locally; skipping optional legacy /vendor push helper (not needed for default VIDEO0 mode)."
+        }
 
-        $OdjiRootDst = Join-Path $DistDir "opendji\tools\root"
-        $OdjiDumlDst = Join-Path $DistDir "opendji\tools\duml\duml"
-        New-Item -ItemType Directory -Force -Path $OdjiRootDst, $OdjiDumlDst | Out-Null
-        Copy-Item $OdjiRootSrc (Join-Path $OdjiRootDst "vendor_push.py") -Force
-        Copy-Item (Join-Path $OdjiDumlSrc "*.py") $OdjiDumlDst -Force
-
-        # Copy README & LICENSE into portable folder
+        # Copy README, LICENSE, and THIRD_PARTY_NOTICES into portable folder
         Copy-Item (Join-Path $Root "README.md") (Join-Path $DistDir "README.md") -Force
         Copy-Item (Join-Path $Root "LICENSE") (Join-Path $DistDir "LICENSE") -Force
+        $NoticesSrc = Join-Path $Root "THIRD_PARTY_NOTICES.md"
+        if (Test-Path $NoticesSrc) {
+            Copy-Item $NoticesSrc (Join-Path $DistDir "THIRD_PARTY_NOTICES.md") -Force
+        }
 
         $ZipPath = Join-Path $Root "dist\OpenN3Display-Portable-Windows-x64.zip"
         if (Test-Path $ZipPath) { Remove-Item $ZipPath -Force }

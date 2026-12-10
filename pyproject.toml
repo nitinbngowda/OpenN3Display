@@ -5,10 +5,23 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "openn3display"
 version = "0.1.0"
-description = "Low-latency Windows desktop-to-DJI Goggles N3 streamer with GUI, OMX tuning, and safe mod management."
+description = "25-30 ms low-latency Windows desktop-to-DJI Goggles N3 streamer (zero /vendor writes, native DXGI->NVENC, VIDEO0 zero-copy, gfx0 hardware OSD)."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.10"
+keywords = ["dji", "goggles-n3", "fpv", "simulator", "nvenc", "dxgi", "low-latency", "video0"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Win32 (MS Windows)",
+    "Intended Audience :: End Users/Desktop",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Multimedia :: Video :: Display",
+]
 dependencies = [
     "pyusb>=1.2.1",
     "libusb-package>=1.0.26",

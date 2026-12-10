@@ -130,12 +130,16 @@ def find_opendji_root(preferred: str = "") -> str:
     """Locate OpenDJI root containing `tools/root/vendor_push.py` (bundled portable folder first)."""
     if preferred and (Path(preferred) / "tools" / "root" / "vendor_push.py").is_file():
         return str(Path(preferred))
+    env_root = os.environ.get("OPENDJI_ROOT", "").strip()
+    if env_root and (Path(env_root) / "tools" / "root" / "vendor_push.py").is_file():
+        return str(Path(env_root))
     candidates: list[Path] = []
     if getattr(sys, "frozen", False):
         exe_dir = Path(sys.executable).resolve().parent
         candidates.append(exe_dir / "opendji")
     candidates.append(resource_root() / "opendji")
+    candidates.append(resource_root().parent / "OpenDJI")
     for cand in candidates:
         if (cand / "tools" / "root" / "vendor_push.py").is_file():
             return str(cand)
-    return preferred or r"C:\Development\OpenDJI"
+    return preferred or ""

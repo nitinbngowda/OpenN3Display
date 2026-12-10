@@ -83,7 +83,7 @@ class StreamConfig:
     show_hud: bool = True
     ffmpeg_path: str = ""
     adb_path: str = ""
-    opendji_root: str = r"C:\Development\OpenDJI"
+    opendji_root: str = ""
     backup_dir: str = r"C:\n3-backup"
     csv_log_path: str = ""
     omx: OmxConfig = field(default_factory=OmxConfig)
