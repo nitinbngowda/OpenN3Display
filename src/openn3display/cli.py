@@ -51,6 +51,8 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("analog-install", help="Install zero-/vendor-write 5.8 GHz Sparrow2 Analog bundle to /data/dji/analog")
     sub.add_parser("analog-uninstall", help="Remove /data/dji/analog and restore stock Digital O4")
+    sub.add_parser("analog-install-menu", help="Install native DJI Settings > Analog menu (/vendor/mod_n3_menu.so + supervisor)")
+    sub.add_parser("analog-remove-menu", help="Remove /vendor/mod_n3_menu.so and restore 100% stock DJI UI")
     p_as = sub.add_parser("analog-start", help="Start live 5.8 GHz Sparrow2 Analog FPV on goggles")
     p_as.add_argument("--band", default="R")
     p_as.add_argument("--ch", type=int, default=5)
@@ -129,6 +131,16 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "analog-uninstall":
         ok, msg = AnalogController(cfg, on_log=print).uninstall_bundle()
+        print(("OK: " if ok else "FAILED: ") + msg)
+        return 0 if ok else 1
+
+    if args.cmd == "analog-install-menu":
+        ok, msg = AnalogController(cfg, on_log=print).install_native_menu()
+        print(("OK: " if ok else "FAILED: ") + msg)
+        return 0 if ok else 1
+
+    if args.cmd == "analog-remove-menu":
+        ok, msg = AnalogController(cfg, on_log=print).remove_native_menu()
         print(("OK: " if ok else "FAILED: ") + msg)
         return 0 if ok else 1
 

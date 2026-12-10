@@ -564,24 +564,34 @@ class OpenN3DisplayApp(tk.Tk):
         )
         self.btn_analog_scan.pack(side="right", padx=12, pady=8)
 
-        # Standalone On-Goggles Bundle card
+        # Standalone Bundle + Native DJI Settings Menu card
         bundle = tk.Frame(self.tab_analog, bg=BG_CARD, highlightthickness=1, highlightbackground=BORDER, bd=0)
         bundle.pack(fill="x", pady=(0, 10))
         tk.Label(
             bundle,
-            text="STANDALONE BUNDLE (/data/dji/analog · 5D Joystick: L/R Ch · U/D Band · Center Scan · Hold Back O4)",
+            text="ON-GOGGLES INSTALL (Analog Bundle + Native DJI Settings > Analog Menu)",
             bg=BG_CARD,
             fg=FG_SECONDARY,
             font=("Segoe UI", 8, "bold"),
         ).pack(side="left", padx=(14, 10), pady=10)
 
         self.btn_analog_uninstall = self._mk_button(
-            bundle, text="Uninstall", bg="#5c2323", hover="#732b2b", padx=12, pady=5, command=self._on_analog_uninstall
+            bundle, text="Uninstall", bg="#5c2323", hover="#732b2b", padx=10, pady=5, command=self._on_analog_uninstall
         )
         self.btn_analog_uninstall.pack(side="right", padx=(4, 12), pady=8)
 
+        self.btn_menu_remove = self._mk_button(
+            bundle, text="Remove Menu", bg="#5c2323", hover="#732b2b", padx=10, pady=5, command=self._on_analog_remove_menu
+        )
+        self.btn_menu_remove.pack(side="right", padx=4, pady=8)
+
+        self.btn_menu_install = self._mk_button(
+            bundle, text="Install Settings Menu", bg=ACCENT_BLUE, hover=ACCENT_BLUE_H, padx=12, pady=5, command=self._on_analog_install_menu
+        )
+        self.btn_menu_install.pack(side="right", padx=4, pady=8)
+
         self.btn_analog_install = self._mk_button(
-            bundle, text="Install to Goggles", bg=ACCENT_GREEN, hover=ACCENT_GREEN_H, padx=14, pady=5, command=self._on_analog_install
+            bundle, text="Install Bundle", bg=ACCENT_GREEN, hover=ACCENT_GREEN_H, padx=12, pady=5, command=self._on_analog_install
         )
         self.btn_analog_install.pack(side="right", padx=4, pady=8)
 
@@ -593,6 +603,8 @@ class OpenN3DisplayApp(tk.Tk):
             self.btn_analog_scan,
             self.btn_analog_install,
             self.btn_analog_uninstall,
+            self.btn_menu_install,
+            self.btn_menu_remove,
         ])
 
         self.txt_analog_out = self._make_textbox(self.tab_analog, height_lines=14, font_size=9, expand=True)
@@ -1473,6 +1485,46 @@ class OpenN3DisplayApp(tk.Tk):
                 self._safe_after(0, lambda m=msg: messagebox.showwarning("Analog Uninstall", m))
 
         self._run_serialized_device_op("REMOVING...", work, "Removing N3 Analog bundle...")
+
+    def _on_analog_install_menu(self) -> None:
+        if not messagebox.askyesno(
+            "Install Native Settings > Analog Menu",
+            "Install clean-room MIT mod_n3_menu.so to /vendor/mod_n3_menu.so and enable "
+            "the native Settings > Analog menu on your goggles?\n\n"
+            "- Adds Analog Mode / Band / Channel right below About in DJI Settings\n"
+            "- Validated ELF64, atomic push, immediately remounted /vendor ro\n"
+            "- 2-crash auto-fallback to stock UI + 1-click Remove Menu anytime",
+        ):
+            return
+        cfg = self.cfg
+
+        def work() -> None:
+            ok, msg = AnalogController(cfg, on_log=self._log).install_native_menu()
+            self._safe_after(0, lambda m=msg: self._set_textbox(self.txt_analog_out, m))
+            if ok:
+                self._safe_after(0, lambda m=msg: messagebox.showinfo("Native Menu Installed", m))
+            else:
+                self._safe_after(0, lambda m=msg: messagebox.showwarning("Native Menu", m))
+
+        self._run_serialized_device_op("INSTALLING MENU...", work, "Installing native Settings > Analog menu...")
+
+    def _on_analog_remove_menu(self) -> None:
+        if not messagebox.askyesno(
+            "Remove Native Settings > Analog Menu",
+            "Remove /vendor/mod_n3_menu.so and restore 100% stock DJI Settings UI?",
+        ):
+            return
+        cfg = self.cfg
+
+        def work() -> None:
+            ok, msg = AnalogController(cfg, on_log=self._log).remove_native_menu()
+            self._safe_after(0, lambda m=msg: self._set_textbox(self.txt_analog_out, m))
+            if ok:
+                self._safe_after(0, lambda m=msg: messagebox.showinfo("Native Menu Removed", m))
+            else:
+                self._safe_after(0, lambda m=msg: messagebox.showwarning("Remove Menu", m))
+
+        self._run_serialized_device_op("REMOVING MENU...", work, "Removing native Settings > Analog menu...")
 
     def _on_analog_start(self) -> None:
         cfg = self.cfg

@@ -19,6 +19,8 @@ def main() -> int:
         "backup-vendor",
         "analog-install",
         "analog-uninstall",
+        "analog-install-menu",
+        "analog-remove-menu",
         "analog-start",
         "analog-stop",
         "analog-tune",

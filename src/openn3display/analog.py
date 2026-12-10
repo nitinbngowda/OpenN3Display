@@ -35,10 +35,14 @@ ANALOG_FILES = (
     "n3_analog_disp",
     "s2_rf_switch.sh",
     "n3_analog_launcher.sh",
+    "n3_menu_supervisor.sh",
+    "mod_n3_menu.so",
 )
 
 DEVICE_ANALOG_HOME = "/data/dji/analog"
 DEVICE_LAUNCHER = f"{DEVICE_ANALOG_HOME}/n3_analog_launcher.sh"
+DEVICE_MENU_SUPERVISOR = f"{DEVICE_ANALOG_HOME}/n3_menu_supervisor.sh"
+DEVICE_MENU_SO = "/vendor/mod_n3_menu.so"
 
 
 def channel_freq_mhz(band: str, ch: int) -> int:
@@ -119,18 +123,99 @@ class AnalogController:
             f"chmod 755 /data/local/tmp/die_probe /data/local/tmp/s2_usb3_ctl /data/local/tmp/odji/*"
         )
         if enable_boot_sync:
-            # Lightweight /data/dji/on_boot.sh sync so Persistent Root restores runtime copies after cold boot
+            # Lightweight /data/dji/on_boot.sh sync so Persistent Root restores runtime copies
+            # and starts the Settings > Analog menu supervisor if /vendor/mod_n3_menu.so is installed.
             self.dev.shell(
                 "cat > /data/dji/on_boot.sh << 'EOF'\n"
                 "#!/system/bin/sh\n"
                 "mkdir -p /data/local/tmp/odji\n"
                 "for f in die_probe s2_usb3_ctl; do [ -f /data/dji/analog/$f ] && cp /data/dji/analog/$f /data/local/tmp/$f && chmod 755 /data/local/tmp/$f; done\n"
                 "for f in s2_ap_hook.bin s2_sdr_daemon n3_analog_disp s2_rf_switch.sh; do [ -f /data/dji/analog/$f ] && cp /data/dji/analog/$f /data/local/tmp/odji/$f && chmod 755 /data/local/tmp/odji/$f; done\n"
+                "if [ -f /vendor/mod_n3_menu.so ] && [ -x /data/dji/analog/n3_menu_supervisor.sh ]; then\n"
+                "    /system/bin/sh /data/dji/analog/n3_menu_supervisor.sh >/dev/null 2>&1 &\n"
+                "fi\n"
                 "EOF\n"
                 "chmod 755 /data/dji/on_boot.sh"
             )
         self.on_log("Analog bundle installed cleanly to /data/dji/analog/ (zero /vendor writes).")
         return True, "Analog bundle installed to /data/dji/analog/ (zero /vendor writes)."
+
+    def install_native_menu(self) -> tuple[bool, str]:
+        """Atomically install /vendor/mod_n3_menu.so (ELF64 verified, battery>=40%, ro remount)
+        and start the native DJI Settings > Analog menu inside u:r:dji_services:s0."""
+        from .elf_validate import validate_library
+
+        ok, msg = self.install_bundle(enable_boot_sync=True)
+        if not ok:
+            return False, msg
+
+        so_path = bundled_analog_dir() / "mod_n3_menu.so"
+        try:
+            validate_library(so_path)
+        except Exception as exc:
+            return False, f"ELF64 validation failed for mod_n3_menu.so: {exc}"
+
+        st = self.dev.query_status()
+        if st.battery_percent is not None and st.battery_percent < 40:
+            return False, f"Battery too low ({st.battery_percent}%) — charge to >=40% before writing /vendor."
+
+        want_md5 = hashlib.md5(so_path.read_bytes()).hexdigest()
+        self.on_log("Stopping dji_glasses & atomically installing /vendor/mod_n3_menu.so...")
+        self.dev.run_in_dji_services("pkill -9 dji_glasses 2>/dev/null; killall -9 dji_glasses 2>/dev/null")
+        self.dev.shell("setprop dji.glasses_service 0")
+
+        r_push = self.dev.adb("push", str(so_path), "/data/dji/.n3_menu_stage", timeout=20.0)
+        if r_push.returncode != 0:
+            self.dev.restore_stock_ui()
+            return False, f"Failed to stage mod_n3_menu.so: {(r_push.stderr or r_push.stdout).strip()}"
+        self.dev.shell("chmod 755 /data/dji/.n3_menu_stage")
+
+        try:
+            rw = self.dev.shell("mount -o remount,rw /vendor")
+            if rw.returncode != 0:
+                return False, f"Failed to remount /vendor rw: {(rw.stderr or rw.stdout).strip()}"
+            self.dev.run_in_dji_services(
+                "cp /data/dji/.n3_menu_stage /vendor/.mod_n3_menu.so.tmp && sync && "
+                f"mv -f /vendor/.mod_n3_menu.so.tmp {DEVICE_MENU_SO} && "
+                f"chmod 755 {DEVICE_MENU_SO} && sync"
+            )
+        finally:
+            self.dev.shell("mount -o remount,ro /vendor")
+            self.dev.shell("rm -f /data/dji/.n3_menu_stage")
+
+        got_md5_out = self.dev.shell(f"md5sum {DEVICE_MENU_SO} 2>/dev/null").stdout.strip().split()
+        got_md5 = got_md5_out[0] if got_md5_out else ""
+        if got_md5 != want_md5:
+            self.dev.restore_stock_ui()
+            return False, f"MD5 mismatch on {DEVICE_MENU_SO}: expected {want_md5[:12]}, got {got_md5[:12]}"
+
+        # Start menu supervisor + dji_glasses with LD_PRELOAD inside u:r:dji_services:s0
+        self.dev.shell("rm -f /data/local/tmp/odji/n3_menu.log /data/local/tmp/odji/menu_guard /data/local/tmp/odji/menu_trigger")
+        self.dev.run_in_dji_services(
+            f"/system/bin/sh {DEVICE_MENU_SUPERVISOR} >/dev/null 2>&1 & "
+            f"LD_PRELOAD={DEVICE_MENU_SO} /system/bin/dji_glasses -g -f >/data/dji/glasses_menu.log 2>&1 &"
+        )
+        self.on_log("Native Settings > Analog menu installed & active! (Open Settings -> Analog on goggles)")
+        return True, "Native Settings > Analog menu installed and active! Open Settings -> Analog on your goggles."
+
+    def remove_native_menu(self) -> tuple[bool, str]:
+        """Atomically remove /vendor/mod_n3_menu.so, remount /vendor ro, and restore stock UI."""
+        adb_ok, adb_msg = self._ensure_adb()
+        if not adb_ok:
+            return False, adb_msg
+        self.on_log("Stopping menu supervisor & removing /vendor/mod_n3_menu.so...")
+        self.dev.shell("pkill -f n3_menu_supervisor.sh 2>/dev/null")
+        self.dev.run_in_dji_services("pkill -9 dji_glasses 2>/dev/null; killall -9 dji_glasses 2>/dev/null")
+        self.dev.shell("setprop dji.glasses_service 0")
+        try:
+            self.dev.shell("mount -o remount,rw /vendor")
+            self.dev.run_in_dji_services(f"rm -f {DEVICE_MENU_SO} && sync")
+        finally:
+            self.dev.shell("mount -o remount,ro /vendor")
+        ok, msg = self.dev.restore_stock_ui()
+        if ok:
+            return True, "Removed /vendor/mod_n3_menu.so and restored 100% stock DJI UI."
+        return False, f"Removed mod_n3_menu.so, restore_stock_ui: {msg}"
 
     def uninstall_bundle(self) -> tuple[bool, str]:
         adb_ok, adb_msg = self._ensure_adb()
