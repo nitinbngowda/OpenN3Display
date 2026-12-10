@@ -42,9 +42,10 @@ flowchart LR
 
 ## Features
 
-- **Sleek Minimalistic Windows GUI (`OpenN3Display.exe`)** — 3 focused tabs (`Stream · Device · Logs`), obsidian dark theme, 83 FPS zero-jitter native Win32 resize:
+- **Sleek Minimalistic Windows GUI (`OpenN3Display.exe`)** — 4 focused tabs (`Stream · Analog · Device · Logs`), obsidian dark theme, 83 FPS zero-jitter native Win32 resize:
   - **Interactive First-Time Setup Checklist & Animated Activity Loader:** Auto-scans USB/MI_04 driver, ADB, RNDIS/Plug-and-Play, and Persistent Root on launch with inline 1-click action buttons, auto-collapses once ready, and displays a live animated top progress bar + spinner whenever background commands are running.
   - **Stream:** One-click Start / Stop (`Ctrl+Alt+S` global hotkey works from inside fullscreen sims), `RNDIS USB (25–30 ms)` or `USB Plug-and-Play (No IP Setup)`, bitrate, monitor index, auto-detected GPU encoder (`dxgi-nvenc`, `d3d11-nvenc`, `qsv-zc`, `amf-d3d11`), native on-goggles **Battery % & SoC Temp `gfx0` OSD** (invisible on PC monitor), and live FPS / Mbps / TCP send cards.
+  - **Analog (NEW — Native 5.8 GHz Sparrow2 SDR, `44–46 FPS`, Zero `/vendor` Writes):** 1-click install to `/data/dji/analog/`, volatile RAM-only Sparrow2 bring-up with **N3 `01.00.0900` 2-word L1C2 Mute-Lock**, direct 1080p `/dev/dji_display` renderer (`n3_analog_disp`) with **5D Joystick & Back Button** channel/band/O4-restore control, live Raceband R1–R8 spectrum scanner, and 1080p60 synthetic color-bars test.
   - **1-Click Untethered Persistent Root (Zero `/vendor` Writes):** Installs self-rearming `/cache/upgrade_test/persist.sh` (`u:r:start_dji_system:s0`) so N3 (`01.00.0900`) boots with root ADB + `/data/dji/on_boot.sh` automatically — no Zadig needed on any other PC once installed, and 1-click uninstall back to 100% stock.
   - **1-Click `USB Driver (MI_04)` & `Auto-Setup RNDIS`:** Verifies `MI_04` WinUSB status (launches bundled official Zadig 2.9 only if needed) and auto-detects the DJI RNDIS adapter name.
   - **Safe Auto-Restore:** Stopping the stream, cancelling startup, closing the window, or hitting any error automatically restores the stock goggle UI (`setprop dji.glasses_service 1`) and verifies `init.svc.dji_glasses == running` + `@/duss/mb/0x1c00`.

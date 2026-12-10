@@ -47,6 +47,7 @@ try {
         --add-data "device\prebuilt\mod_pc_display_exp.so;device\prebuilt" `
         --add-data "device\prebuilt\n3_video0_rx;device\prebuilt" `
         --add-data "device\prebuilt\SHA256SUMS.txt;device\prebuilt" `
+        --add-data "device\prebuilt\analog;device\prebuilt\analog" `
         --add-data "device\scripts\run_pcd_exp.sh;device\scripts" `
         @ExtraData `
         --collect-all "libusb_package" `

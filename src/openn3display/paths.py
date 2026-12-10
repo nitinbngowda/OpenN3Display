@@ -30,6 +30,10 @@ def bundled_video0_rx() -> Path:
     return resource_root() / "device" / "prebuilt" / "n3_video0_rx"
 
 
+def bundled_analog_dir() -> Path:
+    return resource_root() / "device" / "prebuilt" / "analog"
+
+
 def bundled_launcher_sh() -> Path:
     return resource_root() / "device" / "scripts" / "run_pcd_exp.sh"
 

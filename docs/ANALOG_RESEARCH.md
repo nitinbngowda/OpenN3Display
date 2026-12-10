@@ -40,10 +40,10 @@ This document consolidates all verified hardware, firmware, RF/SDR, and display-
 | AP Thumb-2 Symbols | `AP_LOG=0x587d`, `KAL_TASK_CREATE=0x23391`, `VTASK_DELAY=0x3a7d9`, `XTASK_GET_TICK=0x3f6e9`, `DEV_FIND/OPEN/READ/WRITE=0xe4cd/e529/e555/e5e1` | `AP_LOG=0x6409`, `KAL_TASK_CREATE=0x1e3d1`, `VTASK_DELAY=0x31809`, `XTASK_GET_TICK=0x350ed`, `DEV_FIND/OPEN/READ/WRITE=0xe311/e36d/e399/e425` |
 | L1C DTCM Symbols | `DUMP_BASE_PTR=0x71201ddc`, `RXDFE_DUMP_CTL=0x71202e64`, `SCAN_BW=0x7125331c`, `SCAN_SLOT0/1=0x71253324/28`, `RF_CUR_NF=0x71238dac` | `DUMP_BASE_PTR=0x71202780`, `RXDFE_DUMP_CTL=0x71203634`, `SCAN_SLOT0_A..1_B=0x71286ab0..c8`, `RF_CUR_NF=0x71248f7c` |
 | L1C Band 4 Patch (`5470.5–5969.5 MHz`) | `0x71047e30..48` & `0x7104b054..68` (**PROVEN live on N3**) | `0x71047078..90` & `0x710493f4..940c` |
-| **L1C2 Mute-Lock (`0x73018000` overlay)** | **NOT YET MAPPED FOR N3 `0900`** | `0x7302a710`, `a798`, `a79c`, `a860`, `a890` (5 words verified on G3 `1400`/`1600`) |
+| **L1C2 Mute-Lock (`0x73018000` overlay)** | **LIVE-PROVEN ON N3 `01.00.0900` (2 words):** `0x73029d94` (`0x09122217` → `0x22022217`, `movs r2, #2`) & `0x73029db0` (`0x7320d040` → `0x7320e040`, `b 0x73029e34`), plus `L1C_RF_DWELL_MS = 0x71238d78`, `L1C_RF_RX_STATE = 0x71238d7c` | `0x7302a710`, `a798`, `a79c`, `a860`, `a890` (5 words verified on G3 `1400`/`1600`) |
 | **Gain Table Record 0 (`GAIN_WORD_ADDR`)** | **NOT YET MAPPED FOR N3 `0900`** | `0x712161a4` (`s2_sdr_daemon_fix33.c:561`) |
 | SELinux & `.so` Loading | Enforcing (`dji_services` can only exec-map `vendor_file` on `/vendor`; no N3 `devmem` permissive address) | G3 flips permissive via `busybox devmem 0x17B6648/9`, loading `.so` from `/data/local/tmp/odji/` |
-| Boot Persistence | `/cache` has `force_format` in `fstab.e3t` (session-only via host USB trigger) | `/cache/upgrade_test/persist.sh` (self-rearming) |
+| Boot Persistence | **LIVE-PROVEN:** `/cache/upgrade_test/persist.sh` (self-rearming, zero `/vendor` writes) + `/data/dji/on_boot.sh` | `/cache/upgrade_test/persist.sh` (self-rearming) |
 | `/proc` Visibility | `hidepid=2,gid=3009` (`su` cannot `pidof dji_glasses`; use `getprop init.svc.*`) | Standard `pidof` works after permissive flip |
 
 ---
@@ -104,20 +104,24 @@ Unlike `OpenN3Display` (which kills `dji_glasses` and drives `OMX vc8000d -> ext
 
 ---
 
-## 5. Concrete Porting Roadmap for DJI Goggles N3 (`e3t_zv300`, fw `01.00.0900`)
+## 5. Live-Verified N3 `01.00.0900` Implementation (Completed!)
 
-1. **RE N3 `01.00.0900` L1C2 Mute-Lock (5 words — highest impact, ~3x FPS):**
-   - Dump N3 `0900` plaintext L1C2 (`0x73018000`) during the LK fastboot window (`sparrow2_lk_dump.py` / LK `dw`).
-   - Match the G3 Thumb-2 idle-scan mute sequence (`1a12ea4f`, `ea4f1012`, `98261a10`, `faf1fbb2`, `d10fb00e`) in N3's `l1c.img` (`547,616 B`).
-   - Add an `e3t_zv300` mute-lock profile to bring-up.
-2. **Build N3 `m7pick-ov` Hook (`hook_m7pick_ov.c`):**
-   - Compile `free-visor/sim/hook_m7pick_ov/hook_m7pick_ov.c` **without** `-DTARGET_G3_1400` (all N3 `0900` AP & L1C symbols are already in the `#else` branch).
-3. **Adapt `s2_sdr_daemon_fix33.c` for N3:**
-   - Restrict antenna candidate list `g_a4` to N3's 2 active chains `{0x04, 0x08, 0x0c}` (instead of G3's 4-chain list).
-   - Disable hardcoded G3 `GAIN_WORD_ADDR` (`0x712161a4`) via `g_gain_on = 0` until N3's equivalent L1C DTCM gain-table record 0 address is mapped.
-4. **Live N3 Bench Test & Display Verification:**
-   - Test with a real 5.8 GHz analog VTX (linear or LHCP antenna) using `odji_canvas_tx` -> PC viewer first, then verify `mod_sdr_view.so` live inside `dji_glasses` on N3 (or feed decoded CVBS into an alternate full-screen path).
-   - Check N3 thermal stability under continuous L1C2 mute-lock RX.
+All critical milestones for native 5.8 GHz Analog FPV on DJI Goggles N3 (`e3t_zv300`, fw `01.00.0900`) are now **live-verified on real hardware with zero `/vendor` writes**:
+
+1. **Mapped N3 `01.00.0900` 2-Word L1C2 Mute-Lock (Dumped `0x73018000` via LK UART):**
+   - Located N3's idle-scan state machine at `0x73029d80..0x73029e40`:
+     - `0x73029d94`: `0x09122217` (`lsrs r2, r2, #4`) → **`0x22022217`** (`movs r2, #2`, always live 5.8 GHz RX, 0% mute windows).
+     - `0x73029db0`: `0x7320d040` (`beq 0x73029e34`) → **`0x7320e040`** (`b 0x73029e34`, holds locked channel slot — zero 480 ms hop glitches).
+     - Mapped N3 DTCM symbols `L1C_RF_DWELL_MS = 0x71238d78`, `L1C_RF_RX_STATE = 0x71238d7c` (`+0x34` = `L1C_RF_CUR_NF = 0x71238dac`).
+   - Verified 10/10 consecutive live dual-antenna captures at `5800 MHz` (`lock_ms=0`, `dt=11–14 ms`, `0%` dead third) and clean instant restore back to stock Digital O4 (`0x09122217` / `0x7320d040`).
+2. **N3 Enforcing SELinux `/tmp` Discovery:**
+   - Under N3's Enforcing SELinux, `u:r:su:s0` is denied `create` inside `/tmp` (`tmpfs`). Moving `s2_sdr_daemon`'s SHM (`/data/local/tmp/odji/sdr-shm.bin`) and `s2_rf_switch.sh`'s lock/logs to `/data/local/tmp/odji/` (`shell_data_file`) allows **100% on-device Sparrow2 volatile bring-up** and lock-free `SYS_futex` SHM with zero `setenforce 0`.
+3. **Zero-`/vendor`-Write Direct `/dev/dji_display` Renderer (`device/analog-sdr/n3_analog_disp.c`):**
+   - Replaces G3's `/vendor` `LD_PRELOAD` `mod_display_hook.so` / `mod_sdr_view.so` with direct `libduml_hal.so` `disp_open` → `1920×1080` ARGB (`DUSS_FMT_ARGB8888 = 20015`, 256-byte aligned `stride = 7680`).
+   - Uses a 7.5 KiB L1-cached row buffer during 3× upscale (`640×360 → 1920×1080`) to eliminate uncached ION readbacks (**`13.0 FPS` → `59.0 FPS`** synthetic, **`44.6 FPS`** live 5.8 GHz Sparrow2 SDR at `42°C`).
+   - Polls `/dev/input/event0..3` directly (`OPEN_OK` under N3 Enforcing SELinux) for native **5D Joystick & Back Button** channel/band/search/O4-restore control.
+4. **Integrated into OpenN3Display (`Analog` Tab + CLI + `device/prebuilt/analog/`):**
+   - Bundled SHA-256-verified prebuilt binaries (`die_probe`, `s2_usb3_ctl`, `s2_ap_hook.bin`, `s2_sdr_daemon`, `n3_analog_disp`, `s2_rf_switch.sh`, `n3_analog_launcher.sh`) with 1-click install to `/data/dji/analog/`, live Raceband R1–R8 scanner, band/channel tuner, and 1080p60 synthetic color-bars test.
 
 ---
 

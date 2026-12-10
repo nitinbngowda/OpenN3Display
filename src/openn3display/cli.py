@@ -6,6 +6,7 @@ import argparse
 import sys
 
 from . import __version__
+from .analog import AnalogController
 from .config import PRESETS, VALID_ENCODER_MODES, VALID_TRANSPORT_MODES, StreamConfig, load_settings
 from .device import DeviceController
 from .gpu_probe import detect_best_encoder
@@ -47,6 +48,19 @@ def main(argv: list[str] | None = None) -> int:
 
     p_bv = sub.add_parser("backup-vendor", help="Read-only backup of /dev/block/by-name/vendor and vendor_2 with SHA-256 manifest")
     p_bv.add_argument("--backup-dir", default=r"C:\n3-backup")
+
+    sub.add_parser("analog-install", help="Install zero-/vendor-write 5.8 GHz Sparrow2 Analog bundle to /data/dji/analog")
+    sub.add_parser("analog-uninstall", help="Remove /data/dji/analog and restore stock Digital O4")
+    p_as = sub.add_parser("analog-start", help="Start live 5.8 GHz Sparrow2 Analog FPV on goggles")
+    p_as.add_argument("--band", default="R")
+    p_as.add_argument("--ch", type=int, default=5)
+    sub.add_parser("analog-stop", help="Stop Analog FPV and restore stock Digital O4 UI")
+    p_at = sub.add_parser("analog-tune", help="Tune live Analog FPV channel")
+    p_at.add_argument("--band", default="R")
+    p_at.add_argument("--ch", type=int, default=5)
+    sub.add_parser("analog-scan", help="Scan 5.8 GHz Raceband R1-R8 RSSI on Sparrow2 ANT2+ANT3")
+    p_asy = sub.add_parser("analog-synth", help="Run 1080p60 synthetic color-bars test on goggles")
+    p_asy.add_argument("--duration", type=int, default=6)
 
     args = ap.parse_args(argv)
     cfg = load_settings()
@@ -105,6 +119,45 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "backup-vendor":
         ok, msg = ModManager(cfg, on_log=print).backup_vendor_partitions(args.backup_dir)
+        print(("OK: " if ok else "FAILED: ") + msg)
+        return 0 if ok else 1
+
+    if args.cmd == "analog-install":
+        ok, msg = AnalogController(cfg, on_log=print).install_bundle()
+        print(("OK: " if ok else "FAILED: ") + msg)
+        return 0 if ok else 1
+
+    if args.cmd == "analog-uninstall":
+        ok, msg = AnalogController(cfg, on_log=print).uninstall_bundle()
+        print(("OK: " if ok else "FAILED: ") + msg)
+        return 0 if ok else 1
+
+    if args.cmd == "analog-start":
+        ok, msg = AnalogController(cfg, on_log=print).start_analog(band=args.band, ch=args.ch)
+        print(("OK: " if ok else "FAILED: ") + msg)
+        return 0 if ok else 1
+
+    if args.cmd == "analog-stop":
+        ok, msg = AnalogController(cfg, on_log=print).stop_analog()
+        print(("OK: " if ok else "FAILED: ") + msg)
+        return 0 if ok else 1
+
+    if args.cmd == "analog-tune":
+        ok, msg = AnalogController(cfg, on_log=print).tune(args.band, args.ch)
+        print(("OK: " if ok else "FAILED: ") + msg)
+        return 0 if ok else 1
+
+    if args.cmd == "analog-scan":
+        ok, rows, msg = AnalogController(cfg, on_log=print).scan_raceband()
+        if not ok:
+            print("FAILED: " + msg)
+            return 1
+        for row in rows:
+            print(f"{row['channel']} ({row['freq_mhz']} MHz) ANT2={row['rms2']:.1f} (pk={row['pk2']}) ANT3={row['rms3']:.1f} (pk={row['pk3']})")
+        return 0
+
+    if args.cmd == "analog-synth":
+        ok, msg = AnalogController(cfg, on_log=print).run_synth_test(duration_sec=args.duration)
         print(("OK: " if ok else "FAILED: ") + msg)
         return 0 if ok else 1
 

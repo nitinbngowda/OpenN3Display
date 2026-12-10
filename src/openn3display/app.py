@@ -18,6 +18,7 @@ import tkinter as tk
 from tkinter import messagebox, ttk
 
 from . import __app_name__, __version__
+from .analog import FPV_BANDS, AnalogController, channel_freq_mhz
 from .config import StreamConfig, load_settings, save_settings
 from .device import DeviceController, DeviceStatus
 from .gpu_probe import detect_best_encoder
@@ -269,7 +270,7 @@ class OpenN3DisplayApp(tk.Tk):
         self._tab_buttons: dict[str, tk.Button] = {}
         self._active_tab = ""
 
-        for name in ("Stream", "Device", "Logs"):
+        for name in ("Stream", "Analog", "Device", "Logs"):
             btn = self._mk_button(
                 nav,
                 text=name,
@@ -285,10 +286,12 @@ class OpenN3DisplayApp(tk.Tk):
             self._tab_frames[name] = tk.Frame(self._tab_container, bg=BG_ROOT, highlightthickness=0, bd=0)
 
         self.tab_stream = self._tab_frames["Stream"]
+        self.tab_analog = self._tab_frames["Analog"]
         self.tab_device = self._tab_frames["Device"]
         self.tab_logs = self._tab_frames["Logs"]
 
         self._build_stream_tab()
+        self._build_analog_tab()
         self._build_device_tab()
         self._build_logs_tab()
         self._select_tab("Stream")
@@ -474,6 +477,137 @@ class OpenN3DisplayApp(tk.Tk):
         )
         self.btn_restore_quick.pack(side="right")
         self._device_action_buttons.extend([self.btn_start, self.btn_restore_quick])
+
+    def _build_analog_tab(self) -> None:
+        # Hero Analog Start / Stop / Synth card
+        hero = tk.Frame(self.tab_analog, bg=BG_CARD, highlightthickness=1, highlightbackground=BORDER, bd=0)
+        hero.pack(fill="x", pady=(0, 10))
+
+        self.btn_analog_start = self._mk_button(
+            hero,
+            text="▶  Start 5.8 GHz Analog",
+            bg=ACCENT_GREEN,
+            hover=ACCENT_GREEN_H,
+            bold=True,
+            padx=18,
+            pady=9,
+            command=self._on_analog_start,
+        )
+        self.btn_analog_start.pack(side="left", padx=(14, 6), pady=12)
+
+        self.btn_analog_stop = self._mk_button(
+            hero,
+            text="■  Stop & Restore O4",
+            bg=ACCENT_RED,
+            hover=ACCENT_RED_H,
+            padx=16,
+            pady=9,
+            command=self._on_analog_stop,
+        )
+        self.btn_analog_stop.pack(side="left", padx=4, pady=12)
+
+        self.btn_analog_synth = self._mk_button(
+            hero,
+            text="Synth Color Bars (6s)",
+            padx=12,
+            pady=9,
+            command=self._on_analog_synth,
+        )
+        self.btn_analog_synth.pack(side="left", padx=4, pady=12)
+
+        meta = tk.Frame(hero, bg=BG_CARD, highlightthickness=0, bd=0)
+        meta.pack(side="right", padx=14, pady=8)
+        tk.Label(
+            meta, text="44-46 FPS · N3 L1C2 Mute-Lock", bg=BG_CARD, fg=FG_PRIMARY, font=("Segoe UI", 9, "bold"), anchor="e"
+        ).pack(anchor="e")
+        tk.Label(
+            meta, text="Zero /vendor Writes · RAM-Only Sparrow2", bg=BG_CARD, fg=FG_MUTED, font=("Segoe UI", 8), anchor="e"
+        ).pack(anchor="e")
+
+        # Band / Channel Tuner + Raceband Scanner card
+        tuner = tk.Frame(self.tab_analog, bg=BG_CARD, highlightthickness=1, highlightbackground=BORDER, bd=0)
+        tuner.pack(fill="x", pady=(0, 10))
+
+        tk.Label(tuner, text="BAND", bg=BG_CARD, fg=FG_MUTED, font=("Segoe UI", 8, "bold")).pack(side="left", padx=(14, 6), pady=10)
+        self.var_analog_band = tk.StringVar(value="R")
+        self.var_analog_ch = tk.StringVar(value="5")
+        self.lbl_analog_freq = tk.Label(tuner, text="5806 MHz", bg=BG_CARD, fg=ACCENT_BLUE, font=("Segoe UI", 9, "bold"), width=10)
+
+        def _update_freq_lbl(*_args) -> None:
+            try:
+                f = channel_freq_mhz(self.var_analog_band.get(), int(self.var_analog_ch.get()))
+                self.lbl_analog_freq.configure(text=f"{f} MHz")
+            except Exception:
+                self.lbl_analog_freq.configure(text="--- MHz")
+
+        self.var_analog_band.trace_add("write", _update_freq_lbl)
+        self.var_analog_ch.trace_add("write", _update_freq_lbl)
+
+        ttk.Combobox(
+            tuner, textvariable=self.var_analog_band, values=list(FPV_BANDS.keys()), width=5, state="readonly", style="Dark.TCombobox"
+        ).pack(side="left", padx=(0, 10), pady=8)
+
+        tk.Label(tuner, text="CH", bg=BG_CARD, fg=FG_MUTED, font=("Segoe UI", 8, "bold")).pack(side="left", padx=(0, 6), pady=10)
+        ttk.Combobox(
+            tuner, textvariable=self.var_analog_ch, values=[str(i) for i in range(1, 9)], width=5, state="readonly", style="Dark.TCombobox"
+        ).pack(side="left", padx=(0, 10), pady=8)
+
+        self.lbl_analog_freq.pack(side="left", padx=(0, 10))
+
+        self.btn_analog_tune = self._mk_button(
+            tuner, text="Tune Live", bg=ACCENT_BLUE, hover=ACCENT_BLUE_H, padx=14, pady=5, command=self._on_analog_tune
+        )
+        self.btn_analog_tune.pack(side="left", padx=4, pady=8)
+
+        self.btn_analog_scan = self._mk_button(
+            tuner, text="Scan Raceband (R1-R8)", padx=14, pady=5, command=self._on_analog_scan
+        )
+        self.btn_analog_scan.pack(side="right", padx=12, pady=8)
+
+        # Standalone On-Goggles Bundle card
+        bundle = tk.Frame(self.tab_analog, bg=BG_CARD, highlightthickness=1, highlightbackground=BORDER, bd=0)
+        bundle.pack(fill="x", pady=(0, 10))
+        tk.Label(
+            bundle,
+            text="STANDALONE BUNDLE (/data/dji/analog · 5D Joystick: L/R Ch · U/D Band · Center Scan · Hold Back O4)",
+            bg=BG_CARD,
+            fg=FG_SECONDARY,
+            font=("Segoe UI", 8, "bold"),
+        ).pack(side="left", padx=(14, 10), pady=10)
+
+        self.btn_analog_uninstall = self._mk_button(
+            bundle, text="Uninstall", bg="#5c2323", hover="#732b2b", padx=12, pady=5, command=self._on_analog_uninstall
+        )
+        self.btn_analog_uninstall.pack(side="right", padx=(4, 12), pady=8)
+
+        self.btn_analog_install = self._mk_button(
+            bundle, text="Install to Goggles", bg=ACCENT_GREEN, hover=ACCENT_GREEN_H, padx=14, pady=5, command=self._on_analog_install
+        )
+        self.btn_analog_install.pack(side="right", padx=4, pady=8)
+
+        self._device_action_buttons.extend([
+            self.btn_analog_start,
+            self.btn_analog_stop,
+            self.btn_analog_synth,
+            self.btn_analog_tune,
+            self.btn_analog_scan,
+            self.btn_analog_install,
+            self.btn_analog_uninstall,
+        ])
+
+        self.txt_analog_out = self._make_textbox(self.tab_analog, height_lines=14, font_size=9, expand=True)
+        self._set_textbox(
+            self.txt_analog_out,
+            "Native 5.8 GHz Sparrow2 Analog FPV (DJI Goggles N3 fw 01.00.0900)\n"
+            "-----------------------------------------------------------------\n"
+            "- Zero /vendor writes, zero modem flash writes (100% volatile RAM-only hook).\n"
+            "- Uses N3's built-in LHCP antennas (ANT2+ANT3) with 2-word L1C2 Mute-Lock (44-46 FPS).\n"
+            "- No analog drone yet? Click 'Scan Raceband (R1-R8)' to see live 5 GHz Wi-Fi spikes\n"
+            "  or 'Synth Color Bars (6s)' to verify 1080p60 direct /dev/dji_display rendering.\n"
+            "- On-goggles 5D Joystick controls while in Analog mode:\n"
+            "    Left/Right = Channel (1-8) | Up/Down = Band (R/F/E/B/A)\n"
+            "    Center = Auto-Search       | Hold Back (1.2s) or Double-Tap Back = Restore O4\n",
+        )
 
     def _build_device_tab(self) -> None:
         top = tk.Frame(self.tab_device, bg=BG_CARD, highlightthickness=1, highlightbackground=BORDER, bd=0)
@@ -1306,6 +1440,112 @@ class OpenN3DisplayApp(tk.Tk):
                 self._safe_after(0, lambda t=busy_tok: self._end_busy(t))
 
         threading.Thread(target=work, daemon=True).start()
+
+    # ------------------------------------------------------ Analog Actions --
+
+    def _on_analog_install(self) -> None:
+        cfg = self.cfg
+
+        def work() -> None:
+            ok, msg = AnalogController(cfg, on_log=self._log).install_bundle()
+            self._safe_after(0, lambda m=msg: self._set_textbox(self.txt_analog_out, m))
+            if ok:
+                self._safe_after(0, lambda m=msg: messagebox.showinfo("Analog Bundle Installed", m))
+            else:
+                self._safe_after(0, lambda m=msg: messagebox.showwarning("Analog Bundle", m))
+
+        self._run_serialized_device_op("INSTALLING...", work, "Installing N3 5.8 GHz Analog bundle...")
+
+    def _on_analog_uninstall(self) -> None:
+        if not messagebox.askyesno(
+            "Uninstall Analog Bundle",
+            "Remove /data/dji/analog/ and restore stock Digital O4?",
+        ):
+            return
+        cfg = self.cfg
+
+        def work() -> None:
+            ok, msg = AnalogController(cfg, on_log=self._log).uninstall_bundle()
+            self._safe_after(0, lambda m=msg: self._set_textbox(self.txt_analog_out, m))
+            if ok:
+                self._safe_after(0, lambda m=msg: messagebox.showinfo("Analog Removed", m))
+            else:
+                self._safe_after(0, lambda m=msg: messagebox.showwarning("Analog Uninstall", m))
+
+        self._run_serialized_device_op("REMOVING...", work, "Removing N3 Analog bundle...")
+
+    def _on_analog_start(self) -> None:
+        cfg = self.cfg
+        band = self.var_analog_band.get().strip() or "R"
+        ch = int(self.var_analog_ch.get().strip() or "5")
+
+        def work() -> None:
+            ok, msg = AnalogController(cfg, on_log=self._log).start_analog(band=band, ch=ch)
+            self._safe_after(0, lambda m=msg: self._set_textbox(self.txt_analog_out, m))
+            if not ok:
+                self._safe_after(0, lambda m=msg: messagebox.showwarning("Analog Start", m))
+
+        self._run_serialized_device_op("ANALOG...", work, f"Starting 5.8 GHz Analog ({band}{ch})...")
+
+    def _on_analog_stop(self) -> None:
+        cfg = self.cfg
+
+        def work() -> None:
+            ok, msg = AnalogController(cfg, on_log=self._log).stop_analog()
+            self._safe_after(0, lambda m=msg: self._set_textbox(self.txt_analog_out, m))
+            if not ok:
+                self._safe_after(0, lambda m=msg: messagebox.showwarning("Analog Stop", m))
+
+        self._run_serialized_device_op("RESTORING...", work, "Stopping Analog & restoring Digital O4...")
+
+    def _on_analog_tune(self) -> None:
+        cfg = self.cfg
+        band = self.var_analog_band.get().strip() or "R"
+        ch = int(self.var_analog_ch.get().strip() or "5")
+
+        def work() -> None:
+            ok, msg = AnalogController(cfg, on_log=self._log).tune(band, ch)
+            self._safe_after(0, lambda m=msg: self._set_textbox(self.txt_analog_out, m))
+            if not ok:
+                self._safe_after(0, lambda m=msg: messagebox.showwarning("Analog Tune", m))
+
+        self._run_serialized_device_op("TUNING...", work, f"Tuning Analog RX to {band}{ch}...")
+
+    def _on_analog_synth(self) -> None:
+        cfg = self.cfg
+
+        def work() -> None:
+            ok, msg = AnalogController(cfg, on_log=self._log).run_synth_test(duration_sec=6)
+            self._safe_after(0, lambda m=msg: self._set_textbox(self.txt_analog_out, m))
+            if not ok:
+                self._safe_after(0, lambda m=msg: messagebox.showwarning("Synth Color Bars", m))
+
+        self._run_serialized_device_op("SYNTH TEST...", work, "Running 6s 1080p60 synthetic color-bars test...")
+
+    def _on_analog_scan(self) -> None:
+        cfg = self.cfg
+
+        def work() -> None:
+            ok, rows, msg = AnalogController(cfg, on_log=self._log).scan_raceband()
+            if not ok:
+                self._safe_after(0, lambda m=msg: self._set_textbox(self.txt_analog_out, m))
+                self._safe_after(0, lambda m=msg: messagebox.showwarning("Raceband Scan", m))
+                return
+            lines = ["5.8 GHz Raceband Spectrum Scan (Sparrow2 ANT2 + ANT3):", ""]
+            for row in rows:
+                rms = max(float(row["rms2"]), float(row["rms3"]))
+                bars = "#" * min(32, max(1, int(rms / 12.0)))
+                lines.append(
+                    f"  {row['channel']} ({row['freq_mhz']} MHz)  "
+                    f"ANT2={row['rms2']:6.1f} (pk={row['pk2']:4d})  "
+                    f"ANT3={row['rms3']:6.1f} (pk={row['pk3']:4d})  {bars}"
+                )
+            lines.append("")
+            lines.append("Tip: Strong peaks (>200 RMS) without a drone are nearby 5 GHz Wi-Fi routers.")
+            out_txt = "\n".join(lines)
+            self._safe_after(0, lambda t=out_txt: self._set_textbox(self.txt_analog_out, t))
+
+        self._run_serialized_device_op("SCANNING...", work, "Scanning 5.8 GHz Raceband R1-R8...")
 
     @staticmethod
     def _set_textbox(widget: tk.Text, text: str) -> None:
