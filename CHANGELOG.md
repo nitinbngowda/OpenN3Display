@@ -2,16 +2,21 @@
 
 All notable changes to **OpenN3Display** are documented in this file.
 
-## [0.2.0] — Native 5.8 GHz Sparrow2 Analog FPV & DJI `Settings → Analog` Menu
+## [0.2.0] — Native 5.8 GHz Sparrow2 Analog FPV, DJI `Settings → Analog` Menu & Architecture Hardening
 
 ### Added
-- **Native 5.8 GHz Sparrow2 Analog FPV (`44–46 FPS`, Zero `/vendor` Writes):**
+- **Native 5.8 GHz Sparrow2 Analog FPV (`44–46 FPS`):**
   - Discovered and live-verified **N3 `01.00.0900` 2-word L1C2 Mute-Lock** (`0x73029d94` / `0x73029db0`), achieving 10/10 dual-antenna captures with 0% mute windows and instant clean restore to Digital O4.
-  - Direct 1080p `/dev/dji_display` renderer (`device/analog-sdr/n3_analog_disp.c`) with 7.5 KiB L1-cached row-buffer 3× upscale (`59.0 FPS` synthetic, `44.6 FPS` live SDR) and native **5D Joystick & Back Button** controls (`Left/Right` channel, `Up/Down` band, `Center` scan, `Hold Back 1.2s` restore O4).
-  - Full **Analog** tab in the GUI + `analog-*` CLI subcommands (`analog-install`, `analog-start`, `analog-stop`, `analog-tune`, `analog-scan`, `analog-synth`, `analog-install-menu`, `analog-remove-menu`).
+  - Direct 1080p `/dev/dji_display` renderer (`device/analog-sdr/n3_analog_disp.c`) with 7.5 KiB L1-cached row-buffer 3× upscale (`59.0 FPS` synthetic, `44.6–45.8 FPS` live SDR) and a built-in **2-Button On-Screen Analog Settings Menu** (`OK` = open/change/select, `Back` = next row, `Hold Back 1.2s` = exit to Digital O4) that works reliably on N3's hardware `gpio_keys` while `dji_glasses` is stopped.
+  - Full **Analog** tab in the GUI with 4 live KPI status cards (`ANALOG STATUS`, `CHANNEL`, `SPARROW2 RF`, `NATIVE MENU` showing `Persistent ✓` vs `Session Only`), guided **Analog Setup Checklist**, smart Install/Remove button states, plus `analog-*` CLI subcommands.
 - **Clean-Room MIT Native DJI `Settings → Analog` Menu (`device/analog-sdr/mod_n3_menu.c`):**
   - Injects a native DJI-styled **`Analog`** submenu below `About` in DJI Settings with **`Analog Mode`** (`Off (Digital O4)` / `Launch Analog` / `Test Color Bars (6s)`), **`Band`** (`R/F/E/B/A`), and **`Channel`** (`Ch 1–8` with live MHz).
-  - Two-context SELinux-clean supervisor (`n3_menu_supervisor.sh`: `dji_services` helper + `su` launcher) with graceful `setprop 0 → SIGTERM` lifecycle, `no_menu` kill switch, 3-restart crash guard, and 1-click install/remove.
+  - Stages 4 flat helper binaries (`/vendor/odji_*`, ~395 KB, `vendor_file` SELinux label) alongside `/vendor/mod_n3_menu.so` (16 KB) so cold-boot untethered `u:r:start_dji_system:s0` launches Analog cleanly with zero PC connected, with 1-click full removal.
+  - Graceful `setprop 0 → SIGTERM` lifecycle, stale-PID auto-fallback to stock UI, `no_menu` kill switch, and 3-restart crash guard.
+- **Architecture & Reliability Hardening:**
+  - Central **`AppState` Finite-State Machine** + unified **`DeviceTaskRunner`** (`src/openn3display/state.py`) replacing scattered GUI lifecycle booleans and ad-hoc threads.
+  - Single-packet **`WSASend()` scatter-gather** + 5s non-blocking TCP `connect()` / `SO_SNDTIMEO` timeouts + strict numeric CLI bounds in `n3_dxgi_nvenc.cpp`.
+  - Fail-closed VIDEO0 `SHA256SUMS.txt` verification, bounded non-blocking GUI queues, 64 KiB FFmpeg read buffer, and **57/57 unit tests passing**.
 
 ---
 
