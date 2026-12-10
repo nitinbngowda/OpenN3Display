@@ -51,8 +51,8 @@ class OpenN3DisplayApp(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
         self.title(f"{__app_name__} v{__version__}")
-        self.geometry("840x590")
-        self.minsize(740, 520)
+        self.geometry("880x670")
+        self.minsize(760, 560)
         self.configure(bg=BG_ROOT)
         self._apply_dark_theme()
 
@@ -74,6 +74,22 @@ class OpenN3DisplayApp(tk.Tk):
         self._resize_restore_id: str | None = None
         self._hotkey_registered = False
         self._device_action_buttons: list[tk.Button] = []
+
+        # Background activity loader state (ref-counted for concurrent tasks)
+        self._busy_seq = 0
+        self._busy_tasks: dict[int, str] = {}
+        self._loader_after_id: str | None = None
+        self._loader_phase = 0
+        self._spinner_frames = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
+
+        # Interactive first-time setup checklist state
+        self._checklist_expanded = True
+        self._checklist_user_toggled = False
+        self._last_status: DeviceStatus | None = None
+        self._last_mi04_state = "unknown"
+        self._last_mi04_str = "Checking..."
+        self._last_persist_ok = False
+        self._last_persist_str = "unknown"
 
         self._build_ui()
         self._apply_cfg_to_ui(self.cfg)
@@ -206,10 +222,24 @@ class OpenN3DisplayApp(tk.Tk):
             padx=12,
             pady=4,
         )
-        self.badge_status.pack(side="right", padx=20, pady=12)
+        self.badge_status.pack(side="right", padx=(8, 20), pady=12)
 
-        # Hairline divider under header
-        tk.Frame(self, bg=BORDER, height=1, highlightthickness=0, bd=0).pack(fill="x")
+        self.lbl_busy = tk.Label(
+            topbar,
+            text="",
+            bg=BG_CARD,
+            fg=ACCENT_BLUE,
+            font=("Segoe UI", 9),
+            anchor="e",
+        )
+        self.lbl_busy.pack(side="right", padx=(8, 4), pady=12)
+
+        # Animated 3px indeterminate progress strip under header (renders as subtle border when idle)
+        self._loader_canvas = tk.Canvas(
+            self, bg=BORDER, height=3, highlightthickness=0, bd=0
+        )
+        self._loader_canvas.pack(fill="x")
+        self._loader_bar = self._loader_canvas.create_rectangle(0, 0, 0, 3, fill=ACCENT_BLUE, outline="")
 
         # Main content area
         shell = tk.Frame(self, bg=BG_ROOT, highlightthickness=0, bd=0)
@@ -314,6 +344,9 @@ class OpenN3DisplayApp(tk.Tk):
             meta, text="VIDEO0 Zero-Copy · Ctrl+Alt+S Toggle", bg=BG_CARD, fg=FG_MUTED, font=("Segoe UI", 8), anchor="e"
         ).pack(anchor="e")
 
+        # Interactive First-Time Setup Checklist (auto-collapses once ready)
+        self._build_checklist_card(self.tab_stream)
+
         # Minimalistic settings card
         settings = tk.Frame(self.tab_stream, bg=BG_CARD, highlightthickness=1, highlightbackground=BORDER, bd=0)
         settings.pack(fill="both", expand=True)
@@ -328,6 +361,7 @@ class OpenN3DisplayApp(tk.Tk):
         ).grid(row=0, column=0, columnspan=2, sticky="w", padx=18, pady=(14, 8))
 
         self.var_transport_label = tk.StringVar()
+        self.var_transport_label.trace_add("write", lambda *_: self._refresh_checklist_view())
         self.var_bitrate = tk.StringVar()
         self.var_output_idx = tk.StringVar()
         self.var_mode = tk.StringVar()
@@ -430,6 +464,277 @@ class OpenN3DisplayApp(tk.Tk):
             side="right"
         )
         self.txt_logs = self._make_textbox(self.tab_logs, height_lines=20, font_size=9, expand=True)
+
+    # ------------------------------------------------- Checklist & Loader --
+
+    def _build_checklist_card(self, parent: tk.Misc) -> None:
+        self._checklist_card = tk.Frame(
+            parent, bg=BG_CARD, highlightthickness=1, highlightbackground=BORDER, bd=0
+        )
+        self._checklist_card.pack(fill="x", pady=(0, 14))
+
+        hdr = tk.Frame(self._checklist_card, bg=BG_CARD, highlightthickness=0, bd=0)
+        hdr.pack(fill="x", padx=16, pady=(10, 8))
+
+        tk.Label(
+            hdr,
+            text="FIRST-TIME SETUP CHECKLIST",
+            bg=BG_CARD,
+            fg=FG_MUTED,
+            font=("Segoe UI", 8, "bold"),
+        ).pack(side="left")
+
+        self.lbl_checklist_summary = tk.Label(
+            hdr,
+            text="Checking goggles connection...",
+            bg=BG_CARD,
+            fg=ACCENT_BLUE,
+            font=("Segoe UI", 8, "bold"),
+        )
+        self.lbl_checklist_summary.pack(side="left", padx=(12, 0))
+
+        self.btn_checklist_toggle = self._mk_button(
+            hdr,
+            text="Hide",
+            bg=BTN_GHOST,
+            hover=BTN_GHOST_H,
+            padx=10,
+            pady=2,
+            command=self._toggle_checklist,
+        )
+        self.btn_checklist_toggle.pack(side="right")
+
+        self.btn_checklist_refresh = self._mk_button(
+            hdr,
+            text="↻ Refresh",
+            bg=BTN_GHOST,
+            hover=BTN_GHOST_H,
+            padx=10,
+            pady=2,
+            command=self._refresh_status_async,
+        )
+        self.btn_checklist_refresh.pack(side="right", padx=(0, 6))
+
+        self._checklist_body = tk.Frame(self._checklist_card, bg=BG_CARD, highlightthickness=0, bd=0)
+        self._checklist_body.pack(fill="x", padx=16, pady=(0, 10))
+
+        self._chk_rows: dict[str, tuple[tk.Label, tk.Label, tk.Button]] = {}
+        steps = [
+            ("usb", "1. Connect Goggles & USB Driver (MI_04)", "Install Driver", self._on_install_usb_driver),
+            ("adb", "2. Unlock Goggles ADB Session", "Enable ADB", self._on_enable_adb),
+            ("net", "3. Setup RNDIS Network (25-30 ms) or switch to USB Plug-and-Play", "Setup RNDIS", self._on_assign_rndis),
+            ("persist", "4. Optional: Install Persistent Root (auto-connect after reboot, no Zadig on other PCs)", "Install", self._on_install_persist),
+        ]
+        for key, default_text, btn_text, cmd in steps:
+            row = tk.Frame(self._checklist_body, bg=BG_CARD, highlightthickness=0, bd=0)
+            row.pack(fill="x", pady=2)
+            icon = tk.Label(
+                row,
+                text="○",
+                bg=BG_CARD,
+                fg=FG_MUTED,
+                font=("Segoe UI", 10, "bold"),
+                width=2,
+                anchor="w",
+            )
+            icon.pack(side="left")
+            lbl = tk.Label(
+                row,
+                text=default_text,
+                bg=BG_CARD,
+                fg=FG_SECONDARY,
+                font=("Segoe UI", 9),
+                anchor="w",
+            )
+            lbl.pack(side="left", fill="x", expand=True, padx=(2, 8))
+            btn = self._mk_button(
+                row,
+                text=btn_text,
+                bg=BTN_GHOST,
+                hover=BTN_GHOST_H,
+                padx=10,
+                pady=3,
+                command=cmd,
+            )
+            btn.pack(side="right")
+            self._device_action_buttons.append(btn)
+            self._chk_rows[key] = (icon, lbl, btn)
+
+    def _toggle_checklist(self) -> None:
+        self._checklist_user_toggled = True
+        self._set_checklist_expanded(not self._checklist_expanded)
+
+    def _set_checklist_expanded(self, expanded: bool) -> None:
+        if self._checklist_expanded == expanded:
+            return
+        self._checklist_expanded = expanded
+        if expanded:
+            self._checklist_body.pack(fill="x", padx=16, pady=(0, 10))
+            self.btn_checklist_toggle.configure(text="Hide")
+        else:
+            self._checklist_body.pack_forget()
+            self.btn_checklist_toggle.configure(text="Show")
+
+    def _refresh_checklist_view(self) -> None:
+        if not hasattr(self, "_chk_rows"):
+            return
+        st = self._last_status
+        if st is None:
+            return
+
+        transport = TRANSPORT_LABELS.get(self.var_transport_label.get().strip(), "rndis-tcp")
+        mi04_state = self._last_mi04_state
+
+        # Step 1: USB connection + MI_04 WinUSB driver (bypassed if ADB is already active)
+        step1_ok = st.adb_ok or mi04_state == "ok"
+        icon1, lbl1, btn1 = self._chk_rows["usb"]
+        if st.adb_ok:
+            icon1.configure(text="✓", fg="#3fb950")
+            lbl1.configure(text="1. Goggles connected over USB (ADB active)", fg=FG_SECONDARY)
+            btn1.pack_forget()
+        elif mi04_state == "ok":
+            icon1.configure(text="✓", fg="#3fb950")
+            lbl1.configure(text="1. Goggles connected & MI_04 WinUSB driver ready", fg=FG_SECONDARY)
+            btn1.pack_forget()
+        elif mi04_state == "disconnected":
+            icon1.configure(text="○", fg="#d29922")
+            lbl1.configure(
+                text="1. Plug in powered-on Goggles N3 via USB-C (ensure OTG Wired Connection is OFF)",
+                fg=FG_PRIMARY,
+            )
+            btn1.configure(text="Check Again", command=self._refresh_status_async)
+            btn1.pack(side="right")
+        else:
+            icon1.configure(text="○", fg="#d29922")
+            lbl1.configure(
+                text="1. First time on this PC: install WinUSB driver on Interface 4 (MI_04)",
+                fg=FG_PRIMARY,
+            )
+            btn1.configure(text="Install Driver", command=self._on_install_usb_driver)
+            btn1.pack(side="right")
+
+        # Step 2: ADB session
+        step2_ok = st.adb_ok
+        icon2, lbl2, btn2 = self._chk_rows["adb"]
+        if step2_ok:
+            suffix = " (Persistent Root)" if self._last_persist_ok else ""
+            icon2.configure(text="✓", fg="#3fb950")
+            lbl2.configure(text=f"2. Goggles ADB root session unlocked{suffix}", fg=FG_SECONDARY)
+            btn2.pack_forget()
+        else:
+            icon2.configure(text="○", fg="#d29922")
+            lbl2.configure(
+                text="2. Unlock ADB session on goggles (or click Start Streaming with Auto-ADB checked)",
+                fg=FG_PRIMARY,
+            )
+            btn2.pack(side="right")
+
+        # Step 3: Network link (RNDIS or USB Plug-and-Play)
+        step3_ok = st.rndis_ok or transport == "usb-adb"
+        icon3, lbl3, btn3 = self._chk_rows["net"]
+        if st.rndis_ok:
+            icon3.configure(text="✓", fg="#3fb950")
+            lbl3.configure(text="3. RNDIS USB network ready (192.168.60.2 · fastest 25-30 ms)", fg=FG_SECONDARY)
+            btn3.pack_forget()
+        elif transport == "usb-adb":
+            icon3.configure(text="✓", fg="#3fb950")
+            lbl3.configure(text="3. Using USB Plug-and-Play transport (no static IP required)", fg=FG_SECONDARY)
+            btn3.pack_forget()
+        else:
+            icon3.configure(text="○", fg="#d29922")
+            lbl3.configure(
+                text="3. Assign 192.168.60.1 to RNDIS adapter (fastest 25-30 ms) or switch to USB Plug-and-Play",
+                fg=FG_PRIMARY,
+            )
+            btn3.pack(side="right")
+
+        # Step 4: Optional Persistent Root
+        icon4, lbl4, btn4 = self._chk_rows["persist"]
+        if self._last_persist_ok:
+            icon4.configure(text="✓", fg="#3fb950")
+            lbl4.configure(
+                text="4. Persistent Root installed — goggles auto-connect after every reboot (no Zadig on other PCs)",
+                fg=FG_SECONDARY,
+            )
+            btn4.pack_forget()
+        else:
+            icon4.configure(text="◌", fg=FG_MUTED)
+            lbl4.configure(
+                text="4. Optional: Install Persistent Root to auto-connect after reboot & skip Zadig on other PCs",
+                fg=FG_MUTED,
+            )
+            btn4.pack(side="right")
+
+        done_req = sum((step1_ok, step2_ok, step3_ok))
+        if done_req == 3:
+            self.lbl_checklist_summary.configure(
+                text="✓ All set — Click Start Streaming or press Ctrl+Alt+S",
+                fg="#3fb950",
+            )
+            if not self._checklist_user_toggled:
+                self._set_checklist_expanded(False)
+        else:
+            self.lbl_checklist_summary.configure(
+                text=f"{done_req} / 3 required steps ready",
+                fg="#d29922",
+            )
+            if not self._checklist_user_toggled:
+                self._set_checklist_expanded(True)
+
+    def _begin_busy(self, label: str) -> int:
+        self._busy_seq += 1
+        token = self._busy_seq
+        self._busy_tasks[token] = label
+        self._update_busy_indicator()
+        if self._loader_after_id is None:
+            self._tick_loader()
+        return token
+
+    def _end_busy(self, token: int) -> None:
+        self._busy_tasks.pop(token, None)
+        self._update_busy_indicator()
+        if not self._busy_tasks:
+            if self._loader_after_id is not None:
+                try:
+                    self.after_cancel(self._loader_after_id)
+                except tk.TclError:
+                    pass
+                self._loader_after_id = None
+            try:
+                self._loader_canvas.coords(self._loader_bar, 0, 0, 0, 3)
+            except tk.TclError:
+                pass
+
+    def _update_busy_indicator(self) -> None:
+        if self._closing:
+            return
+        try:
+            if not self._busy_tasks:
+                self.lbl_busy.configure(text="")
+            else:
+                latest_label = list(self._busy_tasks.values())[-1]
+                frame = self._spinner_frames[self._loader_phase % len(self._spinner_frames)]
+                self.lbl_busy.configure(text=f"{frame}  {latest_label}")
+        except tk.TclError:
+            pass
+
+    def _tick_loader(self) -> None:
+        if self._closing or not self._busy_tasks:
+            self._loader_after_id = None
+            return
+        self._loader_phase = (self._loader_phase + 1) % 60
+        if time.monotonic() >= self._resizing_until:
+            try:
+                w = max(self._loader_canvas.winfo_width(), 200)
+                seg = max(int(w * 0.28), 80)
+                pos = (self._loader_phase / 60.0) * (w + seg) - seg
+                self._loader_canvas.coords(self._loader_bar, pos, 0, pos + seg, 3)
+                latest_label = list(self._busy_tasks.values())[-1]
+                frame = self._spinner_frames[(self._loader_phase // 2) % len(self._spinner_frames)]
+                self.lbl_busy.configure(text=f"{frame}  {latest_label}")
+            except tk.TclError:
+                pass
+        self._loader_after_id = self.after(40, self._tick_loader)
 
     # ------------------------------------------------------------ Helpers --
 
@@ -651,10 +956,12 @@ class OpenN3DisplayApp(tk.Tk):
         self._set_device_ops_enabled(False)
         self.btn_stop.configure(state="normal")
         self._set_badge("STARTING...", "#9e6a03")
+        start_busy = self._begin_busy("Starting VIDEO0 receiver on goggles...")
 
         def run_thread() -> None:
             dev = DeviceController(cfg, on_log=self._log)
             err_msg = ""
+            start_cleared = False
             try:
                 ok, msg = dev.start_receiver(cancel_event=self._cancel_start)
                 if not ok:
@@ -667,6 +974,8 @@ class OpenN3DisplayApp(tk.Tk):
                 if self._cancel_start.is_set():
                     self._log("Startup cancelled right after receiver launch; restoring stock UI...")
                     return
+                start_cleared = True
+                self._safe_after(0, lambda t=start_busy: self._end_busy(t))
                 self._safe_after(0, lambda: self._set_badge("LIVE", ACCENT_GREEN))
                 worker = StreamWorker(
                     cfg,
@@ -681,10 +990,18 @@ class OpenN3DisplayApp(tk.Tk):
                     err_msg = str(exc)
                 self._log(f"Stream error: {exc}")
             finally:
+                if not start_cleared:
+                    self._safe_after(0, lambda t=start_busy: self._end_busy(t))
                 self._stream_worker = None
                 if self._started_device:
+                    restore_holder: list[int] = []
+                    def _begin_restore() -> None:
+                        self._set_badge("RESTORING...", "#9e6a03")
+                        restore_holder.append(self._begin_busy("Restoring stock goggle UI..."))
+                    self._safe_after(0, _begin_restore)
                     dev.restore_stock_ui()
                     self._started_device = False
+                    self._safe_after(0, lambda: [self._end_busy(t) for t in restore_holder])
                 self._streaming = False
                 self._op_lock.release()
                 self._safe_after(0, lambda: self._on_stream_finished(err_msg))
@@ -696,6 +1013,7 @@ class OpenN3DisplayApp(tk.Tk):
         self._set_device_ops_enabled(True)
         self.btn_stop.configure(state="disabled")
         self._set_badge("IDLE", BTN_GHOST, FG_SECONDARY)
+        self._refresh_status_async()
         if err_msg:
             messagebox.showerror("Stream Error", err_msg)
 
@@ -705,12 +1023,13 @@ class OpenN3DisplayApp(tk.Tk):
         if self._stream_worker:
             self._stream_worker.stop()
 
-    def _run_serialized_device_op(self, badge: str, fn) -> None:
+    def _run_serialized_device_op(self, badge: str, fn, busy_label: str = "") -> None:
         if not self._op_lock.acquire(blocking=False):
             messagebox.showwarning("Device Busy", "Wait for the current stream or device operation to finish.")
             return
         self._set_device_ops_enabled(False)
         self._set_badge(badge, "#9e6a03")
+        busy_tok = self._begin_busy(busy_label or badge.title())
 
         def wrapper() -> None:
             try:
@@ -720,6 +1039,7 @@ class OpenN3DisplayApp(tk.Tk):
                 self._safe_after(0, lambda e=str(exc): messagebox.showerror("Device Operation Error", e))
             finally:
                 self._op_lock.release()
+                self._safe_after(0, lambda t=busy_tok: self._end_busy(t))
                 self._safe_after(0, lambda: self._set_device_ops_enabled(True))
                 self._safe_after(0, lambda: self._set_badge("IDLE", BTN_GHOST, FG_SECONDARY))
 
@@ -740,7 +1060,7 @@ class OpenN3DisplayApp(tk.Tk):
             self._log(f"Restore result: {ok} ({msg})")
             self._safe_after(0, self._refresh_status_async)
 
-        self._run_serialized_device_op("RESTORING...", work)
+        self._run_serialized_device_op("RESTORING...", work, "Restoring stock goggle UI...")
 
     def _on_install_persist(self) -> None:
         if not messagebox.askyesno(
@@ -761,7 +1081,7 @@ class OpenN3DisplayApp(tk.Tk):
                 self._safe_after(0, lambda m=msg: messagebox.showwarning("Persistent Root", m))
             self._safe_after(0, self._refresh_status_async)
 
-        self._run_serialized_device_op("INSTALLING...", work)
+        self._run_serialized_device_op("INSTALLING...", work, "Installing persistent root...")
 
     def _on_uninstall_persist(self) -> None:
         if not messagebox.askyesno(
@@ -780,7 +1100,7 @@ class OpenN3DisplayApp(tk.Tk):
                 self._safe_after(0, lambda m=msg: messagebox.showwarning("Persistent Root", m))
             self._safe_after(0, self._refresh_status_async)
 
-        self._run_serialized_device_op("REMOVING...", work)
+        self._run_serialized_device_op("REMOVING...", work, "Removing persistent root...")
 
     def _on_enable_adb(self) -> None:
         try:
@@ -798,21 +1118,25 @@ class OpenN3DisplayApp(tk.Tk):
                 self._safe_after(0, lambda m=msg: messagebox.showwarning("Enable ADB Session", m))
             self._safe_after(0, self._refresh_status_async)
 
-        self._run_serialized_device_op("ENABLING ADB...", work)
+        self._run_serialized_device_op("ENABLING ADB...", work, "Enabling ADB session on goggles...")
 
     def _probe_gpu_async(self) -> None:
         if self._streaming:
             return
         ff = self.cfg.ffmpeg_path
+        busy_tok = self._begin_busy("Detecting GPU encoder...")
 
         def work() -> None:
-            if self._streaming:
-                return
-            res = detect_best_encoder(ff)
-            self._log(f"GPU Encoder Probe: {res.summary()}")
-            for k, v in res.details.items():
-                self._log(f"  encoder {k}: {v}")
-            self._safe_after(0, lambda s=f"GPU: {res.selected_mode}": self.lbl_gpu_hint.configure(text=s))
+            try:
+                if self._streaming:
+                    return
+                res = detect_best_encoder(ff)
+                self._log(f"GPU Encoder Probe: {res.summary()}")
+                for k, v in res.details.items():
+                    self._log(f"  encoder {k}: {v}")
+                self._safe_after(0, lambda s=f"GPU: {res.selected_mode}": self.lbl_gpu_hint.configure(text=s))
+            finally:
+                self._safe_after(0, lambda t=busy_tok: self._end_busy(t))
 
         threading.Thread(target=work, daemon=True).start()
 
@@ -821,16 +1145,31 @@ class OpenN3DisplayApp(tk.Tk):
             cfg = self._collect_cfg_from_ui()
         except Exception:
             cfg = self.cfg
+        busy_tok = self._begin_busy("Checking goggles status...")
 
         def work() -> None:
-            dev = DeviceController(cfg)
-            st = dev.query_status()
-            _, mi04_str = dev.check_mi04_driver()
-            persist_str = "unknown"
-            if st.adb_ok:
-                _, persist_str = dev.check_persistent_root()
-            text = self._format_status(st, cfg, persist_str, mi04_str)
-            self._safe_after(0, lambda t=text: self._set_textbox(self.txt_status, t))
+            try:
+                dev = DeviceController(cfg)
+                st = dev.query_status()
+                mi04_state, mi04_str = dev.check_mi04_driver()
+                persist_ok = False
+                persist_str = "unknown"
+                if st.adb_ok:
+                    persist_ok, persist_str = dev.check_persistent_root()
+                text = self._format_status(st, cfg, persist_str, mi04_str)
+
+                def _apply() -> None:
+                    self._last_status = st
+                    self._last_mi04_state = mi04_state
+                    self._last_mi04_str = mi04_str
+                    self._last_persist_ok = persist_ok
+                    self._last_persist_str = persist_str
+                    self._set_textbox(self.txt_status, text)
+                    self._refresh_checklist_view()
+
+                self._safe_after(0, _apply)
+            finally:
+                self._safe_after(0, lambda t=busy_tok: self._end_busy(t))
 
         threading.Thread(target=work, daemon=True).start()
 
@@ -868,7 +1207,7 @@ class OpenN3DisplayApp(tk.Tk):
                 self._safe_after(0, lambda m=msg: messagebox.showwarning("USB Driver (MI_04 WinUSB)", m))
             self._safe_after(0, self._refresh_status_async)
 
-        self._run_serialized_device_op("USB DRIVER...", work)
+        self._run_serialized_device_op("USB DRIVER...", work, "Checking / launching USB Driver (MI_04)...")
 
     def _on_assign_rndis(self) -> None:
         cfg = self.cfg
@@ -881,15 +1220,19 @@ class OpenN3DisplayApp(tk.Tk):
             else:
                 self._safe_after(0, lambda m=msg: messagebox.showwarning("RNDIS IP", m))
 
-        self._run_serialized_device_op("SETTING RNDIS...", work)
+        self._run_serialized_device_op("SETTING RNDIS...", work, "Assigning RNDIS IP (192.168.60.1)...")
 
     def _on_pull_device_logs(self) -> None:
         cfg = self.cfg
+        busy_tok = self._begin_busy("Pulling device logs...")
 
         def work() -> None:
-            v0_log, pc_log = DeviceController(cfg).read_device_logs()
-            combined = f"=== v0.log (VIDEO0 receiver) ===\n{v0_log}\n\n=== pc-display.log ===\n{pc_log}"
-            self._safe_after(0, lambda c=combined: self._set_textbox(self.txt_dev_logs, c))
+            try:
+                v0_log, pc_log = DeviceController(cfg).read_device_logs()
+                combined = f"=== v0.log (VIDEO0 receiver) ===\n{v0_log}\n\n=== pc-display.log ===\n{pc_log}"
+                self._safe_after(0, lambda c=combined: self._set_textbox(self.txt_dev_logs, c))
+            finally:
+                self._safe_after(0, lambda t=busy_tok: self._end_busy(t))
 
         threading.Thread(target=work, daemon=True).start()
 
