@@ -285,6 +285,45 @@ class AnalogController:
         r = self.dev.shell(f"[ -x {DEVICE_LAUNCHER} ] && echo YES || echo NO", timeout=5.0)
         return "YES" in r.stdout
 
+    def query_analog_status(self) -> dict[str, object]:
+        """Fast single-ADB query of Analog bundle, native menu, persist, Sparrow2 hook, and live renderer state."""
+        res: dict[str, object] = {
+            "adb_ok": False,
+            "bundle_installed": False,
+            "menu_installed": False,
+            "persist_armed": False,
+            "analog_running": False,
+            "sparrow2_hook": False,
+            "freq_mhz": None,
+            "rssi_db": None,
+        }
+        if not self._has_adb():
+            return res
+        res["adb_ok"] = True
+        r = self.dev.shell(
+            f"[ -x {DEVICE_LAUNCHER} ] && echo BUNDLE=1 || echo BUNDLE=0; "
+            f"[ -f {DEVICE_MENU_SO} ] && echo MENU=1 || echo MENU=0; "
+            "[ -f /cache/upgrade_test/persist.sh ] && echo PERSIST=1 || echo PERSIST=0; "
+            "pgrep -x n3_analog_disp >/dev/null 2>&1 && echo DISP=1 || echo DISP=0; "
+            f"({DEVICE_ANALOG_HOME}/s2_usb3_ctl ping >/dev/null 2>&1 || /data/local/tmp/s2_usb3_ctl ping >/dev/null 2>&1) "
+            "&& echo HOOK=1 || echo HOOK=0; "
+            "cat /data/local/tmp/odji/analog.status 2>/dev/null",
+            timeout=6.0,
+        )
+        out = r.stdout or ""
+        res["bundle_installed"] = "BUNDLE=1" in out
+        res["menu_installed"] = "MENU=1" in out
+        res["persist_armed"] = "PERSIST=1" in out
+        res["analog_running"] = "DISP=1" in out
+        res["sparrow2_hook"] = "HOOK=1" in out
+        m_f = re.search(r"freq[=:]\s*(\d{4})", out)
+        if m_f:
+            res["freq_mhz"] = int(m_f.group(1))
+        m_r = re.search(r"rssi[=:]\s*(-?\d+)", out)
+        if m_r:
+            res["rssi_db"] = int(m_r.group(1))
+        return res
+
     def start_analog(self, band: str = "R", ch: int = 5) -> tuple[bool, str]:
         freq = channel_freq_mhz(band, ch)
         adb_ok, adb_msg = self._ensure_adb()

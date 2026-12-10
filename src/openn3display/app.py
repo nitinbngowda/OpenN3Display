@@ -312,6 +312,8 @@ class OpenN3DisplayApp(tk.Tk):
                 btn._hover_bg = BTN_GHOST  # type: ignore[attr-defined]
                 btn.configure(bg=BG_CARD, fg=FG_SECONDARY, font=("Segoe UI", 9, "normal"))
         self._active_tab = name
+        if name == "Analog":
+            self._refresh_analog_status_async()
 
     def _build_stream_tab(self) -> None:
         # Auto-hiding scrollable viewport so nothing is ever clipped on smaller windows or high DPI
@@ -479,6 +481,16 @@ class OpenN3DisplayApp(tk.Tk):
         self._device_action_buttons.extend([self.btn_start, self.btn_restore_quick])
 
     def _build_analog_tab(self) -> None:
+        # 4 minimalistic Analog KPI status cards (matching Stream tab)
+        acards = tk.Frame(self.tab_analog, bg=BG_ROOT, highlightthickness=0, bd=0)
+        acards.pack(fill="x", pady=(0, 10))
+        acards.grid_columnconfigure((0, 1, 2, 3), weight=1, uniform="akpi")
+
+        self.val_analog_state = self._stat_card(acards, 0, "ANALOG STATUS", "IDLE (O4)")
+        self.val_analog_chan = self._stat_card(acards, 1, "CHANNEL", "R5 · 5806 MHz")
+        self.val_analog_rf = self._stat_card(acards, 2, "SPARROW2 RF", "Stock O4")
+        self.val_analog_menu = self._stat_card(acards, 3, "NATIVE MENU", "Checking...")
+
         # Hero Analog Start / Stop / Synth card
         hero = tk.Frame(self.tab_analog, bg=BG_CARD, highlightthickness=1, highlightbackground=BORDER, bd=0)
         hero.pack(fill="x", pady=(0, 10))
@@ -521,8 +533,52 @@ class OpenN3DisplayApp(tk.Tk):
             meta, text="44-46 FPS · N3 L1C2 Mute-Lock", bg=BG_CARD, fg=FG_PRIMARY, font=("Segoe UI", 9, "bold"), anchor="e"
         ).pack(anchor="e")
         tk.Label(
-            meta, text="Zero /vendor Writes · RAM-Only Sparrow2", bg=BG_CARD, fg=FG_MUTED, font=("Segoe UI", 8), anchor="e"
+            meta, text="5D Center = On-Screen Menu · Hold Back = O4", bg=BG_CARD, fg=FG_MUTED, font=("Segoe UI", 8), anchor="e"
         ).pack(anchor="e")
+
+        # Guided Analog Setup Checklist (matching Stream tab's First-Time Setup Checklist)
+        self._analog_chk_card = tk.Frame(self.tab_analog, bg=BG_CARD, highlightthickness=1, highlightbackground=BORDER, bd=0)
+        self._analog_chk_card.pack(fill="x", pady=(0, 10))
+
+        ahdr = tk.Frame(self._analog_chk_card, bg=BG_CARD, highlightthickness=0, bd=0)
+        ahdr.pack(fill="x", padx=14, pady=(8, 4))
+        tk.Label(
+            ahdr, text="ANALOG SETUP CHECKLIST", bg=BG_CARD, fg=FG_MUTED, font=("Segoe UI", 8, "bold")
+        ).pack(side="left")
+        self.lbl_analog_chk_summary = tk.Label(
+            ahdr, text="Checking goggles...", bg=BG_CARD, fg=FG_SECONDARY, font=("Segoe UI", 8, "bold")
+        )
+        self.lbl_analog_chk_summary.pack(side="left", padx=(10, 0))
+
+        self._analog_chk_collapsed = False
+        self.btn_analog_chk_toggle = self._mk_button(
+            ahdr, text="Hide", bg=BTN_GHOST, hover=BTN_GHOST_H, padx=10, pady=2, command=self._toggle_analog_checklist
+        )
+        self.btn_analog_chk_toggle.pack(side="right")
+        self._mk_button(
+            ahdr, text="↻ Refresh", bg=BTN_GHOST, hover=BTN_GHOST_H, padx=10, pady=2, command=self._refresh_analog_status_async
+        ).pack(side="right", padx=(0, 6))
+
+        self._analog_chk_body = tk.Frame(self._analog_chk_card, bg=BG_CARD, highlightthickness=0, bd=0)
+        self._analog_chk_body.pack(fill="x", padx=14, pady=(0, 8))
+
+        self._analog_chk_rows: dict[str, tuple[tk.Label, tk.Label, tk.Button]] = {}
+        asteps = [
+            ("adb", "1. Goggles ADB root session active", "Enable ADB", self._on_enable_adb),
+            ("bundle", "2. Install 5.8 GHz Analog bundle (/data/dji/analog, zero /vendor writes)", "Install Bundle", self._on_analog_install),
+            ("menu", "3. Install Native DJI Settings > Analog menu (/vendor/mod_n3_menu.so)", "Install Menu", self._on_analog_install_menu),
+            ("persist", "4. Optional: Persistent Root (auto-attaches Settings > Analog on cold boot)", "Install", self._on_install_persist),
+        ]
+        for key, text, btxt, cmd in asteps:
+            row = tk.Frame(self._analog_chk_body, bg=BG_CARD, highlightthickness=0, bd=0)
+            row.pack(fill="x", pady=1)
+            ic = tk.Label(row, text="○", bg=BG_CARD, fg=FG_MUTED, font=("Segoe UI", 10, "bold"), width=2, anchor="w")
+            ic.pack(side="left")
+            lb = tk.Label(row, text=text, bg=BG_CARD, fg=FG_SECONDARY, font=("Segoe UI", 9), anchor="w")
+            lb.pack(side="left", fill="x", expand=True, padx=(2, 8))
+            bt = self._mk_button(row, text=btxt, bg=BTN_GHOST, hover=BTN_GHOST_H, padx=10, pady=2, command=cmd)
+            bt.pack(side="right")
+            self._analog_chk_rows[key] = (ic, lb, bt)
 
         # Band / Channel Tuner + Raceband Scanner card
         tuner = tk.Frame(self.tab_analog, bg=BG_CARD, highlightthickness=1, highlightbackground=BORDER, bd=0)
@@ -617,8 +673,9 @@ class OpenN3DisplayApp(tk.Tk):
             "- No analog drone yet? Click 'Scan Raceband (R1-R8)' to see live 5 GHz Wi-Fi spikes\n"
             "  or 'Synth Color Bars (6s)' to verify 1080p60 direct /dev/dji_display rendering.\n"
             "- On-goggles 5D Joystick controls while in Analog mode:\n"
-            "    Left/Right = Channel (1-8) | Up/Down = Band (R/F/E/B/A)\n"
-            "    Center = Auto-Search       | Hold Back (1.2s) or Double-Tap Back = Restore O4\n",
+            "    Center (OK) = Open On-Screen Analog Settings Menu (Band, Channel, Auto-Scan, OSD, Exit)\n"
+            "    Left/Right  = Quick-tune Channel (1-8) | Up/Down = Quick-tune Band (R/F/E/B/A)\n"
+            "    Hold Back (1.2s) or Double-Tap Back = Exit back to Digital O4\n",
         )
 
     def _build_device_tab(self) -> None:
@@ -1455,12 +1512,99 @@ class OpenN3DisplayApp(tk.Tk):
 
     # ------------------------------------------------------ Analog Actions --
 
+    def _toggle_analog_checklist(self) -> None:
+        self._analog_chk_collapsed = not self._analog_chk_collapsed
+        if self._analog_chk_collapsed:
+            self._analog_chk_body.pack_forget()
+            self.btn_analog_chk_toggle.configure(text="Show Steps")
+        else:
+            self._analog_chk_body.pack(fill="x", padx=14, pady=(0, 8))
+            self.btn_analog_chk_toggle.configure(text="Hide")
+
+    def _apply_analog_status_ui(self, st: dict[str, object]) -> None:
+        adb_ok = bool(st.get("adb_ok"))
+        bundle_ok = bool(st.get("bundle_installed"))
+        menu_ok = bool(st.get("menu_installed"))
+        persist_ok = bool(st.get("persist_armed"))
+        running = bool(st.get("analog_running"))
+        hooked = bool(st.get("sparrow2_hook"))
+        freq = st.get("freq_mhz")
+        rssi = st.get("rssi_db")
+
+        # Update 4 KPI cards
+        if not adb_ok:
+            self.val_analog_state.configure(text="NO ADB", fg=FG_MUTED)
+            self.val_analog_rf.configure(text="Offline", fg=FG_MUTED)
+            self.val_analog_menu.configure(text="Unknown", fg=FG_MUTED)
+        else:
+            if running:
+                self.val_analog_state.configure(text="LIVE ANALOG", fg=ACCENT_GREEN)
+            else:
+                self.val_analog_state.configure(text="IDLE (O4)", fg=FG_PRIMARY)
+            if freq:
+                rtxt = f"{freq} MHz" + (f" · {rssi} dB" if rssi is not None else "")
+                self.val_analog_chan.configure(text=rtxt)
+            else:
+                b = self.var_analog_band.get() or "R"
+                c = int(self.var_analog_ch.get() or "5")
+                self.val_analog_chan.configure(text=f"{b}{c} · {channel_freq_mhz(b, c)} MHz")
+            self.val_analog_rf.configure(
+                text="Hooked (5.8G)" if hooked else "Stock O4",
+                fg=ACCENT_BLUE if hooked else FG_PRIMARY,
+            )
+            self.val_analog_menu.configure(
+                text="Active" if menu_ok else "Not Installed",
+                fg=ACCENT_GREEN if menu_ok else ACCENT_AMBER,
+            )
+
+        # Update checklist rows
+        def _set_arow(key: str, done: bool, msg: str, show_btn: bool, optional: bool = False) -> None:
+            ic, lb, bt = self._analog_chk_rows[key]
+            if done:
+                ic.configure(text="✓", fg=ACCENT_GREEN)
+                lb.configure(text=msg, fg=FG_SECONDARY)
+            elif optional:
+                ic.configure(text="○", fg=FG_MUTED)
+                lb.configure(text=msg, fg=FG_MUTED)
+            else:
+                ic.configure(text="!", fg=ACCENT_AMBER)
+                lb.configure(text=msg, fg=FG_PRIMARY)
+            if show_btn:
+                bt.pack(side="right")
+            else:
+                bt.pack_forget()
+
+        _set_arow("adb", adb_ok, "1. Goggles ADB root session active" if adb_ok else "1. Connect goggles & unlock ADB session", not adb_ok)
+        _set_arow("bundle", bundle_ok, "2. 5.8 GHz Analog bundle installed (/data/dji/analog)" if bundle_ok else "2. Install 5.8 GHz Analog bundle (/data/dji/analog, zero /vendor writes)", not bundle_ok)
+        _set_arow("menu", menu_ok, "3. Native DJI Settings > Analog menu installed" if menu_ok else "3. Install Native DJI Settings > Analog menu (/vendor/mod_n3_menu.so)", not menu_ok)
+        _set_arow("persist", persist_ok, "4. Persistent Root armed (cold-boot standalone ready)" if persist_ok else "4. Optional: Install Persistent Root for cold-boot standalone menu", not persist_ok, optional=True)
+
+        if adb_ok and bundle_ok and menu_ok:
+            self.lbl_analog_chk_summary.configure(text="✓ Ready — Launch from PC or goggles Settings > Analog", fg=ACCENT_GREEN)
+        elif adb_ok and bundle_ok:
+            self.lbl_analog_chk_summary.configure(text="Bundle ready — optionally install Settings > Analog menu", fg=ACCENT_BLUE)
+        else:
+            self.lbl_analog_chk_summary.configure(text="Follow steps below to enable Analog FPV", fg=ACCENT_AMBER)
+
+    def _refresh_analog_status_async(self) -> None:
+        cfg = self.cfg
+
+        def work() -> None:
+            try:
+                st = AnalogController(cfg, on_log=self._log).query_analog_status()
+            except Exception:
+                st = {"adb_ok": False}
+            self._safe_after(0, lambda s=st: self._apply_analog_status_ui(s))
+
+        threading.Thread(target=work, daemon=True).start()
+
     def _on_analog_install(self) -> None:
         cfg = self.cfg
 
         def work() -> None:
             ok, msg = AnalogController(cfg, on_log=self._log).install_bundle()
             self._safe_after(0, lambda m=msg: self._set_textbox(self.txt_analog_out, m))
+            self._refresh_analog_status_async()
             if ok:
                 self._safe_after(0, lambda m=msg: messagebox.showinfo("Analog Bundle Installed", m))
             else:
@@ -1479,6 +1623,7 @@ class OpenN3DisplayApp(tk.Tk):
         def work() -> None:
             ok, msg = AnalogController(cfg, on_log=self._log).uninstall_bundle()
             self._safe_after(0, lambda m=msg: self._set_textbox(self.txt_analog_out, m))
+            self._refresh_analog_status_async()
             if ok:
                 self._safe_after(0, lambda m=msg: messagebox.showinfo("Analog Removed", m))
             else:
@@ -1493,7 +1638,7 @@ class OpenN3DisplayApp(tk.Tk):
             "the native Settings > Analog menu on your goggles?\n\n"
             "- Adds Analog Mode / Band / Channel right below About in DJI Settings\n"
             "- Validated ELF64, atomic push, immediately remounted /vendor ro\n"
-            "- 2-crash auto-fallback to stock UI + 1-click Remove Menu anytime",
+            "- 3-restart auto-fallback to stock UI + 1-click Remove Menu anytime",
         ):
             return
         cfg = self.cfg
@@ -1501,6 +1646,7 @@ class OpenN3DisplayApp(tk.Tk):
         def work() -> None:
             ok, msg = AnalogController(cfg, on_log=self._log).install_native_menu()
             self._safe_after(0, lambda m=msg: self._set_textbox(self.txt_analog_out, m))
+            self._refresh_analog_status_async()
             if ok:
                 self._safe_after(0, lambda m=msg: messagebox.showinfo("Native Menu Installed", m))
             else:
@@ -1519,6 +1665,7 @@ class OpenN3DisplayApp(tk.Tk):
         def work() -> None:
             ok, msg = AnalogController(cfg, on_log=self._log).remove_native_menu()
             self._safe_after(0, lambda m=msg: self._set_textbox(self.txt_analog_out, m))
+            self._refresh_analog_status_async()
             if ok:
                 self._safe_after(0, lambda m=msg: messagebox.showinfo("Native Menu Removed", m))
             else:
@@ -1534,6 +1681,7 @@ class OpenN3DisplayApp(tk.Tk):
         def work() -> None:
             ok, msg = AnalogController(cfg, on_log=self._log).start_analog(band=band, ch=ch)
             self._safe_after(0, lambda m=msg: self._set_textbox(self.txt_analog_out, m))
+            self._refresh_analog_status_async()
             if not ok:
                 self._safe_after(0, lambda m=msg: messagebox.showwarning("Analog Start", m))
 
@@ -1545,6 +1693,7 @@ class OpenN3DisplayApp(tk.Tk):
         def work() -> None:
             ok, msg = AnalogController(cfg, on_log=self._log).stop_analog()
             self._safe_after(0, lambda m=msg: self._set_textbox(self.txt_analog_out, m))
+            self._refresh_analog_status_async()
             if not ok:
                 self._safe_after(0, lambda m=msg: messagebox.showwarning("Analog Stop", m))
 
@@ -1558,6 +1707,7 @@ class OpenN3DisplayApp(tk.Tk):
         def work() -> None:
             ok, msg = AnalogController(cfg, on_log=self._log).tune(band, ch)
             self._safe_after(0, lambda m=msg: self._set_textbox(self.txt_analog_out, m))
+            self._refresh_analog_status_async()
             if not ok:
                 self._safe_after(0, lambda m=msg: messagebox.showwarning("Analog Tune", m))
 

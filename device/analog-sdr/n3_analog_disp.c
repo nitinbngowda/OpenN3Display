@@ -152,24 +152,71 @@ static void glyph_5x7(char ch, uint8_t r[7])
     case 'G': { static const uint8_t g[7]={0x0E,0x11,0x10,0x17,0x11,0x11,0x0F}; memcpy(r,g,7); break; }
     case 'H': { static const uint8_t g[7]={0x11,0x11,0x11,0x1F,0x11,0x11,0x11}; memcpy(r,g,7); break; }
     case 'I': { static const uint8_t g[7]={0x0E,0x04,0x04,0x04,0x04,0x04,0x0E}; memcpy(r,g,7); break; }
+    case 'J': { static const uint8_t g[7]={0x07,0x02,0x02,0x02,0x12,0x12,0x0C}; memcpy(r,g,7); break; }
     case 'K': { static const uint8_t g[7]={0x11,0x12,0x14,0x18,0x14,0x12,0x11}; memcpy(r,g,7); break; }
     case 'L': { static const uint8_t g[7]={0x10,0x10,0x10,0x10,0x10,0x10,0x1F}; memcpy(r,g,7); break; }
     case 'M': { static const uint8_t g[7]={0x11,0x1B,0x15,0x15,0x11,0x11,0x11}; memcpy(r,g,7); break; }
     case 'N': { static const uint8_t g[7]={0x11,0x19,0x15,0x13,0x11,0x11,0x11}; memcpy(r,g,7); break; }
     case 'O': { static const uint8_t g[7]={0x0E,0x11,0x11,0x11,0x11,0x11,0x0E}; memcpy(r,g,7); break; }
     case 'P': { static const uint8_t g[7]={0x1E,0x11,0x11,0x1E,0x10,0x10,0x10}; memcpy(r,g,7); break; }
+    case 'Q': { static const uint8_t g[7]={0x0E,0x11,0x11,0x11,0x15,0x12,0x0D}; memcpy(r,g,7); break; }
     case 'R': { static const uint8_t g[7]={0x1E,0x11,0x11,0x1E,0x14,0x12,0x11}; memcpy(r,g,7); break; }
     case 'S': { static const uint8_t g[7]={0x0F,0x10,0x10,0x0E,0x01,0x01,0x1E}; memcpy(r,g,7); break; }
     case 'T': { static const uint8_t g[7]={0x1F,0x04,0x04,0x04,0x04,0x04,0x04}; memcpy(r,g,7); break; }
     case 'U': { static const uint8_t g[7]={0x11,0x11,0x11,0x11,0x11,0x11,0x0E}; memcpy(r,g,7); break; }
     case 'V': { static const uint8_t g[7]={0x11,0x11,0x11,0x11,0x11,0x0A,0x04}; memcpy(r,g,7); break; }
+    case 'W': { static const uint8_t g[7]={0x11,0x11,0x11,0x15,0x15,0x1B,0x11}; memcpy(r,g,7); break; }
+    case 'X': { static const uint8_t g[7]={0x11,0x11,0x0A,0x04,0x0A,0x11,0x11}; memcpy(r,g,7); break; }
+    case 'Y': { static const uint8_t g[7]={0x11,0x11,0x0A,0x04,0x04,0x04,0x04}; memcpy(r,g,7); break; }
     case 'Z': { static const uint8_t g[7]={0x1F,0x01,0x02,0x04,0x08,0x10,0x1F}; memcpy(r,g,7); break; }
     case '%': { static const uint8_t g[7]={0x18,0x19,0x02,0x04,0x08,0x13,0x03}; memcpy(r,g,7); break; }
     case '.': { static const uint8_t g[7]={0x00,0x00,0x00,0x00,0x00,0x0C,0x0C}; memcpy(r,g,7); break; }
     case '-': { static const uint8_t g[7]={0x00,0x00,0x00,0x1F,0x00,0x00,0x00}; memcpy(r,g,7); break; }
     case ':': { static const uint8_t g[7]={0x00,0x0C,0x0C,0x00,0x0C,0x0C,0x00}; memcpy(r,g,7); break; }
     case '|': { static const uint8_t g[7]={0x04,0x04,0x04,0x04,0x04,0x04,0x04}; memcpy(r,g,7); break; }
+    case '/': { static const uint8_t g[7]={0x01,0x02,0x02,0x04,0x08,0x08,0x10}; memcpy(r,g,7); break; }
+    case '(': { static const uint8_t g[7]={0x02,0x04,0x08,0x08,0x08,0x04,0x02}; memcpy(r,g,7); break; }
+    case ')': { static const uint8_t g[7]={0x08,0x04,0x02,0x02,0x02,0x04,0x08}; memcpy(r,g,7); break; }
+    case '<': { static const uint8_t g[7]={0x02,0x04,0x08,0x10,0x08,0x04,0x02}; memcpy(r,g,7); break; }
+    case '>': { static const uint8_t g[7]={0x08,0x04,0x02,0x01,0x02,0x04,0x08}; memcpy(r,g,7); break; }
+    case '[': { static const uint8_t g[7]={0x0E,0x08,0x08,0x08,0x08,0x08,0x0E}; memcpy(r,g,7); break; }
+    case ']': { static const uint8_t g[7]={0x0E,0x02,0x02,0x02,0x02,0x02,0x0E}; memcpy(r,g,7); break; }
     default: break;
+    }
+}
+
+static void draw_text(uint32_t *canvas, int x0, int y0, const char *text, uint32_t fg)
+{
+    int cx = x0;
+    for (const char *p = text; *p && cx + 5 < (int)CANVAS_W; p++) {
+        uint8_t g[7];
+        glyph_5x7(*p, g);
+        for (int gy = 0; gy < 7; gy++) {
+            int py = y0 + gy;
+            if (py < 0 || py >= (int)CANVAS_H) continue;
+            uint32_t *row = canvas + (uint32_t)py * CANVAS_W;
+            for (int gx = 0; gx < 5; gx++) {
+                if (g[gy] & (0x10u >> gx)) {
+                    row[cx + gx] = fg;
+                }
+            }
+        }
+        cx += 6;
+    }
+}
+
+static void draw_box(uint32_t *canvas, int x0, int y0, int w, int h, uint32_t fill, uint32_t border)
+{
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    int x1 = x0 + w; if (x1 > (int)CANVAS_W) x1 = (int)CANVAS_W;
+    int y1 = y0 + h; if (y1 > (int)CANVAS_H) y1 = (int)CANVAS_H;
+    for (int y = y0; y < y1; y++) {
+        uint32_t *row = canvas + (uint32_t)y * CANVAS_W;
+        for (int x = x0; x < x1; x++) {
+            int on_edge = (y == y0 || y == y1 - 1 || x == x0 || x == x1 - 1);
+            row[x] = on_edge ? border : fill;
+        }
     }
 }
 
@@ -177,35 +224,49 @@ static void glyph_5x7(char ch, uint8_t r[7])
 static void draw_osd_banner(uint32_t *canvas, const char *text)
 {
     int len = (int)strlen(text);
-    int pad_x = 10, pad_y = 6;
+    int pad_x = 8, pad_y = 5;
     int bw = len * 6 + pad_x * 2;
     int bh = 7 + pad_y * 2;
     int x0 = 12, y0 = 10;
     if (x0 + bw >= (int)CANVAS_W) bw = (int)CANVAS_W - x0 - 4;
+    draw_box(canvas, x0, y0, bw, bh, 0xFF0D1117u, 0xFF262C36u);
+    draw_text(canvas, x0 + pad_x, y0 + pad_y, text, 0xFFF0F6FCu);
+}
 
-    for (int y = y0; y < y0 + bh; y++) {
-        uint32_t *row = canvas + (uint32_t)y * CANVAS_W;
-        for (int x = x0; x < x0 + bw; x++) {
-            uint32_t c = (y == y0 || y == y0 + bh - 1 || x == x0 || x == x0 + bw - 1)
-                             ? 0xFF262C36u
-                             : 0xFF0D1117u;
-            row[x] = c;
+static const char *k_band_full[5] = {
+    "R (RACEBAND)", "F (FATSHARK)", "E (BOSCAM E)", "B (BOSCAM B)", "A (BOSCAM A)"
+};
+
+/* Centered DJI-styled Analog Quick Menu (5 rows) */
+#define MENU_ROWS 5
+static void draw_quick_menu(uint32_t *canvas, int cursor, int band_idx, int ch_idx, int show_osd)
+{
+    int mw = 310, mh = 156;
+    int mx = ((int)CANVAS_W - mw) / 2;
+    int my = ((int)CANVAS_H - mh) / 2;
+    draw_box(canvas, mx, my, mw, mh, 0xFF0D1117u, 0xFFF2C94Cu);
+    draw_box(canvas, mx + 1, my + 1, mw - 2, 22, 0xFF161B22u, 0xFF262C36u);
+    draw_text(canvas, mx + 12, my + 8, "ANALOG SETTINGS  (5D JOYSTICK)", 0xFFF2C94Cu);
+
+    char lines[MENU_ROWS][48];
+    snprintf(lines[0], sizeof lines[0], "BAND        < %s >", k_band_full[band_idx]);
+    snprintf(lines[1], sizeof lines[1], "CHANNEL     < CH %d (%u MHZ) >",
+             ch_idx + 1, k_band_freqs[band_idx][ch_idx]);
+    snprintf(lines[2], sizeof lines[2], "AUTO SCAN   [PRESS OK]");
+    snprintf(lines[3], sizeof lines[3], "OSD BANNER  < %s >", show_osd ? "ON" : "OFF");
+    snprintf(lines[4], sizeof lines[4], "EXIT TO O4  [PRESS OK]");
+
+    for (int r = 0; r < MENU_ROWS; r++) {
+        int ry = my + 30 + r * 20;
+        if (r == cursor) {
+            draw_box(canvas, mx + 8, ry - 3, mw - 16, 17, 0xFF1F2937u, 0xFFF2C94Cu);
+            draw_text(canvas, mx + 14, ry + 2, ">", 0xFFF2C94Cu);
+            draw_text(canvas, mx + 24, ry + 2, lines[r], 0xFFFFFFFFu);
+        } else {
+            draw_text(canvas, mx + 24, ry + 2, lines[r], 0xFF9CA3AFu);
         }
     }
-    int cx = x0 + pad_x;
-    for (int i = 0; i < len && cx + 5 < x0 + bw; i++) {
-        uint8_t g[7];
-        glyph_5x7(text[i], g);
-        for (int gy = 0; gy < 7; gy++) {
-            uint32_t *row = canvas + (uint32_t)(y0 + pad_y + gy) * CANVAS_W;
-            for (int gx = 0; gx < 5; gx++) {
-                if (g[gy] & (0x10u >> gx)) {
-                    row[cx + gx] = 0xFFF0F6FCu;
-                }
-            }
-        }
-        cx += 6;
-    }
+    draw_text(canvas, mx + 12, my + mh - 14, "UP/DN:MOVE  L/R:SET  OK:SELECT  BACK:CLOSE", 0xFF6B7280u);
 }
 
 /* Fast 3x nearest upscale: 640x360 ARGB32 -> 1920x1080 ARGB32 (opaque alpha).
@@ -257,6 +318,9 @@ typedef struct {
     int fds[4];
     int band_idx;
     int ch_idx;
+    int menu_open;
+    int menu_cursor;
+    int show_osd;
     uint64_t back_down_us;
     uint64_t last_back_tap_us;
     const char *cmd_path;
@@ -272,10 +336,24 @@ static void send_analog_cmd(const char *cmd_path, const char *line)
     }
 }
 
-static void input_init(input_ctl_t *ic, const char *cmd_path, int band_idx, int ch_idx)
+static void send_tune(const input_ctl_t *ic)
+{
+    char cmd[96];
+    uint16_t f = k_band_freqs[ic->band_idx][ic->ch_idx];
+    snprintf(cmd, sizeof cmd, "set-mode analog band %c ch %d freq %u\n",
+             k_band_names[ic->band_idx], ic->ch_idx + 1, f);
+    send_analog_cmd(ic->cmd_path, cmd);
+    fprintf(stderr, "n3_analog_disp: 5D tune -> %c%d (%u MHz)\n",
+            k_band_names[ic->band_idx], ic->ch_idx + 1, f);
+}
+
+static void input_init(input_ctl_t *ic, const char *cmd_path, int band_idx, int ch_idx, int show_osd)
 {
     ic->band_idx = band_idx;
     ic->ch_idx = ch_idx;
+    ic->menu_open = 0;
+    ic->menu_cursor = 0;
+    ic->show_osd = show_osd;
     ic->back_down_us = 0;
     ic->last_back_tap_us = 0;
     ic->cmd_path = cmd_path;
@@ -290,7 +368,7 @@ static void input_poll(input_ctl_t *ic)
 {
     struct input_event ev;
     uint64_t now = now_us();
-    if (ic->back_down_us > 0 && (now - ic->back_down_us) >= 1200000ULL) {
+    if (!ic->menu_open && ic->back_down_us > 0 && (now - ic->back_down_us) >= 1200000ULL) {
         fprintf(stderr, "n3_analog_disp: Back held >=1.2s -> exiting Analog to O4\n");
         g_stop = 1;
         return;
@@ -301,6 +379,11 @@ static void input_poll(input_ctl_t *ic)
             if (ev.type != EV_KEY) continue;
             if (ev.code == KEY_BACK || ev.code == KEY_ESC) {
                 if (ev.value == 1) {
+                    if (ic->menu_open) {
+                        ic->menu_open = 0;
+                        ic->back_down_us = 0;
+                        continue;
+                    }
                     if (ic->last_back_tap_us > 0 && (now - ic->last_back_tap_us) < 450000ULL) {
                         fprintf(stderr, "n3_analog_disp: Back double-tap -> exiting Analog to O4\n");
                         g_stop = 1;
@@ -314,31 +397,55 @@ static void input_poll(input_ctl_t *ic)
                 continue;
             }
             if (ev.value != 1) continue; /* key press only */
-            int tuned = 0;
-            if (ev.code == KEY_RIGHT) {
+
+            if (ic->menu_open) {
+                if (ev.code == KEY_UP) {
+                    ic->menu_cursor = (ic->menu_cursor + MENU_ROWS - 1) % MENU_ROWS;
+                } else if (ev.code == KEY_DOWN) {
+                    ic->menu_cursor = (ic->menu_cursor + 1) % MENU_ROWS;
+                } else if (ev.code == KEY_LEFT || ev.code == KEY_RIGHT) {
+                    int delta = (ev.code == KEY_RIGHT) ? 1 : -1;
+                    if (ic->menu_cursor == 0) {
+                        ic->band_idx = (ic->band_idx + 5 + delta) % 5;
+                        send_tune(ic);
+                    } else if (ic->menu_cursor == 1) {
+                        ic->ch_idx = (ic->ch_idx + 8 + delta) % 8;
+                        send_tune(ic);
+                    } else if (ic->menu_cursor == 3) {
+                        ic->show_osd = !ic->show_osd;
+                    }
+                } else if (ev.code == KEY_ENTER || ev.code == KEY_OK) {
+                    if (ic->menu_cursor == 2) {
+                        send_analog_cmd(ic->cmd_path, "search common\n");
+                        ic->menu_open = 0;
+                    } else if (ic->menu_cursor == 3) {
+                        ic->show_osd = !ic->show_osd;
+                    } else if (ic->menu_cursor == 4) {
+                        fprintf(stderr, "n3_analog_disp: menu Exit to O4 selected\n");
+                        g_stop = 1;
+                        return;
+                    } else {
+                        ic->menu_open = 0;
+                    }
+                }
+                continue;
+            }
+
+            /* Direct quick-controls when menu is closed */
+            if (ev.code == KEY_ENTER || ev.code == KEY_OK) {
+                ic->menu_open = 1;
+            } else if (ev.code == KEY_RIGHT) {
                 ic->ch_idx = (ic->ch_idx + 1) % 8;
-                tuned = 1;
+                send_tune(ic);
             } else if (ev.code == KEY_LEFT) {
                 ic->ch_idx = (ic->ch_idx + 7) % 8;
-                tuned = 1;
+                send_tune(ic);
             } else if (ev.code == KEY_UP) {
                 ic->band_idx = (ic->band_idx + 1) % 5;
-                tuned = 1;
+                send_tune(ic);
             } else if (ev.code == KEY_DOWN) {
                 ic->band_idx = (ic->band_idx + 4) % 5;
-                tuned = 1;
-            } else if (ev.code == KEY_ENTER || ev.code == KEY_OK) {
-                send_analog_cmd(ic->cmd_path, "search common\n");
-                fprintf(stderr, "n3_analog_disp: 5D center -> search common\n");
-            }
-            if (tuned) {
-                char cmd[96];
-                uint16_t f = k_band_freqs[ic->band_idx][ic->ch_idx];
-                snprintf(cmd, sizeof cmd, "set-mode analog band %c ch %d freq %u\n",
-                         k_band_names[ic->band_idx], ic->ch_idx + 1, f);
-                send_analog_cmd(ic->cmd_path, cmd);
-                fprintf(stderr, "n3_analog_disp: 5D tune -> %c%d (%u MHz)\n",
-                        k_band_names[ic->band_idx], ic->ch_idx + 1, f);
+                send_tune(ic);
             }
         }
     }
@@ -461,7 +568,7 @@ int main(int argc, char **argv)
             plane, synth_test ? "synth-test" : shm_path);
 
     input_ctl_t ic;
-    input_init(&ic, cmd_path, init_band, init_ch);
+    input_init(&ic, cmd_path, init_band, init_ch, !no_osd);
 
     uint32_t *work_canvas = malloc(CANVAS_W * CANVAS_H * 4);
     uint64_t t_start = now_us();
@@ -542,13 +649,18 @@ int main(int argc, char **argv)
         last_seq = cur_seq;
         if (shm->magic != SDR_SHM_MAGIC) continue;
         uint32_t idx = __atomic_load_n(&shm->active_idx, __ATOMIC_ACQUIRE) & 1u;
-        if (!no_osd) {
+        if (ic.show_osd || ic.menu_open) {
             memcpy(work_canvas, shm->pixels[idx], CANVAS_W * CANVAS_H * 4);
-            char osd[96];
-            snprintf(osd, sizeof osd, "N3 ANALOG %c%d %uMHZ | RSSI %dDB | %.1f FPS",
-                     k_band_names[ic.band_idx], ic.ch_idx + 1,
-                     shm->freq_mhz, shm->signal_db, cur_fps);
-            draw_osd_banner(work_canvas, osd);
+            if (ic.show_osd) {
+                char osd[96];
+                snprintf(osd, sizeof osd, "N3 ANALOG %c%d %uMHZ | RSSI %dDB | %.1f FPS | OK:MENU",
+                         k_band_names[ic.band_idx], ic.ch_idx + 1,
+                         shm->freq_mhz, shm->signal_db, cur_fps);
+                draw_osd_banner(work_canvas, osd);
+            }
+            if (ic.menu_open) {
+                draw_quick_menu(work_canvas, ic.menu_cursor, ic.band_idx, ic.ch_idx, ic.show_osd);
+            }
             upscale_3x(work_canvas, (uint32_t *)ion_va[slot]);
         } else {
             upscale_3x(shm->pixels[idx], (uint32_t *)ion_va[slot]);
