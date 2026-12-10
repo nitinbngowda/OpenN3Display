@@ -144,7 +144,11 @@ class AnalogController:
         """Stop dji_glasses cleanly: setprop 0 FIRST, then graceful SIGTERM, escalate to SIGKILL only if needed."""
         import time
 
-        self.dev.shell("pkill -f n3_menu_supervisor.sh 2>/dev/null; rm -f /data/local/tmp/odji/menu_supervisor.pid")
+        self.dev.shell(
+            "pkill -f n3_menu_supervisor.sh 2>/dev/null; "
+            "rm -f /data/local/tmp/odji/menu_supervisor.pid /data/local/tmp/odji/menu_helper.pid "
+            "/data/local/tmp/odji/glasses_stop /data/local/tmp/odji/glasses_start"
+        )
         self.dev.shell("setprop dji.glasses_service 0")
         for _ in range(25):
             if self.dev.shell("getprop init.svc.dji_glasses").stdout.strip() == "stopped":
@@ -216,9 +220,10 @@ class AnalogController:
             self.dev.restore_stock_ui()
             return False, f"MD5 mismatch on {DEVICE_MENU_SO}: expected {want_md5[:12]}, got {got_md5[:12]}"
 
-        # Start menu supervisor + dji_glasses with LD_PRELOAD inside u:r:dji_services:s0 (two short commands)
+        # Start dji_services helper (owns dji_glasses stop/start) + su supervisor (owns Analog launch)
         self.dev.shell("rm -f /data/local/tmp/odji/n3_menu.log /data/local/tmp/odji/menu_guard /data/local/tmp/odji/menu_trigger")
-        self.dev.run_in_dji_services(f"/system/bin/sh {DEVICE_MENU_SUPERVISOR} >/dev/null 2>&1 &")
+        self.dev.run_in_dji_services(f"/system/bin/sh {DEVICE_MENU_SUPERVISOR} helper >/dev/null 2>&1 &")
+        self.dev.shell(f"nohup /system/bin/sh {DEVICE_MENU_SUPERVISOR} >/dev/null 2>&1 </dev/null &")
         time.sleep(0.4)
         self.dev.run_in_dji_services(
             f"LD_PRELOAD={DEVICE_MENU_SO} /system/bin/dji_glasses -g -f >/data/dji/glasses_menu.log 2>&1 &"

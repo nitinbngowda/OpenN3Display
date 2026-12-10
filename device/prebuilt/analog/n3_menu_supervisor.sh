@@ -2,26 +2,22 @@
 # n3_menu_supervisor.sh — Supervises native Settings > Analog menu trigger
 # and bridges Settings > Analog > Launch Analog <-> 44-46 FPS Sparrow2 Analog FPV.
 #
-# Runs in background (started by /data/dji/on_boot.sh or OpenN3Display).
-# Zero /vendor writes at runtime; automatically falls back to stock DJI UI on error.
+# Two-context SELinux-clean architecture (zero extra /vendor files):
+#   1. `n3_menu_supervisor.sh helper` runs in u:r:dji_services:s0 and ONLY stops/starts
+#      `LD_PRELOAD=/vendor/mod_n3_menu.so /system/bin/dji_glasses -g -f` on request.
+#   2. `n3_menu_supervisor.sh` (default) runs in u:r:su:s0, watches `menu_trigger`,
+#      signals the helper to stop dji_glasses, runs 44-46 FPS Sparrow2 Analog FPV in su,
+#      and signals the helper to restore dji_glasses with Settings > Analog when you exit.
 
 ANALOG_HOME="/data/dji/analog"
 RUN_DIR="/data/local/tmp/odji"
 TRIGGER="$RUN_DIR/menu_trigger"
+CMD_STOP="$RUN_DIR/glasses_stop"
+CMD_START="$RUN_DIR/glasses_start"
 NO_MENU="$RUN_DIR/no_menu"
-PIDFILE="$RUN_DIR/menu_supervisor.pid"
 LOG="$RUN_DIR/menu_supervisor.log"
 
 mkdir -p "$RUN_DIR" 2>/dev/null
-
-# Ensure single instance
-if [ -f "$PIDFILE" ]; then
-    old="$(cat "$PIDFILE" 2>/dev/null)"
-    if [ -n "$old" ] && [ "$old" != "$$" ] && kill -0 "$old" 2>/dev/null; then
-        exit 0
-    fi
-fi
-echo "$$" > "$PIDFILE"
 
 log() {
     echo "[menu-sup] $1" >> "$LOG" 2>/dev/null
@@ -68,6 +64,42 @@ launch_glasses_with_menu() {
     esac
 }
 
+# ---- Role 1: dji_services helper (owns ONLY dji_glasses stop/start) ----
+if [ "$1" = "helper" ]; then
+    PIDFILE="$RUN_DIR/menu_helper.pid"
+    if [ -f "$PIDFILE" ]; then
+        old="$(cat "$PIDFILE" 2>/dev/null)"
+        if [ -n "$old" ] && [ "$old" != "$$" ] && kill -0 "$old" 2>/dev/null; then
+            exit 0
+        fi
+    fi
+    echo "$$" > "$PIDFILE"
+    log "Glasses helper online (pid=$$ ctx=$(cat /proc/self/attr/current 2>/dev/null))"
+    while true; do
+        if [ -f "$CMD_STOP" ]; then
+            rm -f "$CMD_STOP"
+            log "Helper: stopping dji_glasses cleanly..."
+            stop_glasses_clean
+        elif [ -f "$CMD_START" ]; then
+            rm -f "$CMD_START"
+            log "Helper: launching dji_glasses with Settings > Analog menu..."
+            launch_glasses_with_menu
+        fi
+        sleep 0.25
+    done
+    exit 0
+fi
+
+# ---- Role 2: main supervisor (runs in su, owns Analog launch) ----
+PIDFILE="$RUN_DIR/menu_supervisor.pid"
+if [ -f "$PIDFILE" ]; then
+    old="$(cat "$PIDFILE" 2>/dev/null)"
+    if [ -n "$old" ] && [ "$old" != "$$" ] && kill -0 "$old" 2>/dev/null; then
+        exit 0
+    fi
+fi
+echo "$$" > "$PIDFILE"
+
 log "Supervisor online (pid=$$ ctx=$(cat /proc/self/attr/current 2>/dev/null))"
 
 # If started on cold boot inside start_dji_system, wait for stock boot then attach menu
@@ -91,12 +123,24 @@ while true; do
         act="$1"; band="${2:-R}"; ch="${3:-5}"; freq="${4:-5806}"
         if [ "$act" = "start" ]; then
             log "Menu triggered Analog: $band$ch ($freq MHz)"
-            stop_glasses_clean
-            # Run start-menu synchronously (no setprop 1 inside launcher) so only this supervisor restores UI
+            # Ask dji_services helper to stop dji_glasses cleanly (and also setprop 0 directly)
+            setprop dji.glasses_service 0
+            echo 1 > "$CMD_STOP"
+            i=0
+            while [ "$i" -lt 25 ]; do
+                [ "$(grep -c 0x1c00 /proc/net/unix 2>/dev/null)" = "0" ] && break
+                sleep 0.2
+                i=$((i + 1))
+            done
+            # Run start-menu synchronously in su context (full access to die_probe/s2_usb3_ctl/n3_analog_disp)
             /system/bin/sh "$ANALOG_HOME/n3_analog_launcher.sh" start-menu "$band" "$ch" "$freq" >> "$LOG" 2>&1
             log "Analog session ended — restoring UI with Settings > Analog menu"
-            sleep 0.8
-            launch_glasses_with_menu
+            sleep 0.6
+            if [ -f "$RUN_DIR/menu_helper.pid" ]; then
+                echo 1 > "$CMD_START"
+            else
+                setprop dji.glasses_service 1
+            fi
         fi
     fi
     sleep 0.4
