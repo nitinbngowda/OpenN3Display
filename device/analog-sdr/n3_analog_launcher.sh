@@ -96,9 +96,16 @@ ensure_sparrow2_hook() {
 restore_glasses_ui() {
     if [ -f "$RUN_DIR/menu_helper.pid" ] && [ -f /vendor/mod_n3_menu.so ] && [ ! -f "$RUN_DIR/no_menu" ]; then
         echo 1 > "$RUN_DIR/glasses_start"
-    else
-        setprop dji.glasses_service 1
+        # Verify helper actually brought dji_glasses back; if helper PID was stale, fall back to stock UI!
+        i=0
+        while [ "$i" -lt 15 ]; do
+            [ "$(grep -c 0x1c00 /proc/net/unix 2>/dev/null)" != "0" ] && return 0
+            sleep 0.2
+            i=$((i + 1))
+        done
+        rm -f "$RUN_DIR/menu_helper.pid" "$RUN_DIR/glasses_start"
     fi
+    setprop dji.glasses_service 1
 }
 
 do_stop() {
