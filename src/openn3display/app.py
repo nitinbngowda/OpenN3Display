@@ -1869,7 +1869,8 @@ class OpenN3DisplayApp(tk.Tk):
             except tk.TclError:
                 pass
         # Transition to CLOSING, cancel active work, and wait up to 45s for clean goggles UI restoration
-        self._tasks.shutdown(timeout=45.0)
+        if not self._tasks.shutdown(timeout=45.0):
+            print("WARNING: active device task did not finish within 45s shutdown timeout", file=sys.stderr)
         self.destroy()
 
 

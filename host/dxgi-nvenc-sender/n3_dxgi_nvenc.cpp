@@ -1033,8 +1033,34 @@ int main(int argc, char** argv) {
             return 4;
         }
         sock = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
-        if (sock == INVALID_SOCKET || connect(sock, res->ai_addr, static_cast<int>(res->ai_addrlen)) != 0) {
-            std::fprintf(stderr, "TCP connect(%s:%d) failed: %d\n", cfg.host.c_str(), cfg.port, WSAGetLastError());
+        bool connected = false;
+        if (sock != INVALID_SOCKET) {
+            // Non-blocking connect with 5s timeout so dead USB/RNDIS never hangs indefinitely
+            u_long nb = 1;
+            ioctlsocket(sock, FIONBIO, &nb);
+            int crc = connect(sock, res->ai_addr, static_cast<int>(res->ai_addrlen));
+            if (crc == 0) {
+                connected = true;
+            } else if (WSAGetLastError() == WSAEWOULDBLOCK) {
+                fd_set wfds, efds;
+                FD_ZERO(&wfds); FD_ZERO(&efds);
+                FD_SET(sock, &wfds); FD_SET(sock, &efds);
+                timeval tv{};
+                tv.tv_sec = 5;
+                tv.tv_usec = 0;
+                if (select(0, nullptr, &wfds, &efds, &tv) > 0 && FD_ISSET(sock, &wfds)) {
+                    int so_err = 0;
+                    int so_len = sizeof(so_err);
+                    if (getsockopt(sock, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&so_err), &so_len) == 0 && so_err == 0) {
+                        connected = true;
+                    }
+                }
+            }
+            nb = 0;
+            ioctlsocket(sock, FIONBIO, &nb);
+        }
+        if (!connected) {
+            std::fprintf(stderr, "TCP connect(%s:%d) failed or timed out: %d\n", cfg.host.c_str(), cfg.port, WSAGetLastError());
             freeaddrinfo(res);
             if (sock != INVALID_SOCKET) closesocket(sock);
             WSACleanup();
@@ -1043,6 +1069,9 @@ int main(int argc, char** argv) {
         freeaddrinfo(res);
         int one = 1;
         setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&one), sizeof(one));
+        DWORD rw_timeout_ms = 5000;
+        setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&rw_timeout_ms), sizeof(rw_timeout_ms));
+        setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rw_timeout_ms), sizeof(rw_timeout_ms));
     }
 
     using clock = std::chrono::steady_clock;

@@ -16,8 +16,17 @@ TransportMode = Literal["usb-adb", "rndis-tcp"]
 VALID_ENCODER_MODES = ("auto", "dxgi-nvenc", "d3d11-nvenc", "nvenc-cpu", "qsv-zc", "amf-d3d11", "testsrc2")
 VALID_RECEIVER_BACKENDS = ("video0", "omx")
 VALID_TRANSPORT_MODES = ("usb-adb", "rndis-tcp")
-_HOST_RE = re.compile(r"^[A-Za-z0-9._:-]{1,253}$")
+_HOST_RE = re.compile(r"^[A-Za-z0-9._-]{1,253}$")
 _RATE_RE = re.compile(r"^[1-9]\d*[kKmM]$")
+
+
+def _rate_to_bps(rate: str) -> int:
+    s = rate.strip().upper()
+    if s.endswith("M"):
+        return int(s[:-1]) * 1_000_000
+    if s.endswith("K"):
+        return int(s[:-1]) * 1_000
+    return int(s)
 
 
 @dataclass
@@ -115,8 +124,14 @@ class StreamConfig:
             raise ValueError("Height must be an even integer between 240 and 2160")
         if not _RATE_RE.match(self.bitrate):
             raise ValueError(f"Invalid bitrate format: {self.bitrate!r} (expected e.g. '12M' or '6000K')")
+        bps = _rate_to_bps(self.bitrate)
+        if not (500_000 <= bps <= 100_000_000):
+            raise ValueError(f"Bitrate out of range (500K..100M): {self.bitrate!r}")
         if not _RATE_RE.match(self.bufsize):
             raise ValueError(f"Invalid bufsize format: {self.bufsize!r} (expected e.g. '400K')")
+        buf_bps = _rate_to_bps(self.bufsize)
+        if not (50_000 <= buf_bps <= 50_000_000):
+            raise ValueError(f"Bufsize out of range (50K..50M): {self.bufsize!r}")
         if self.gop < 1 or self.gop > 600:
             raise ValueError("GOP must be between 1 and 600")
         if not math.isfinite(self.duration_sec) or self.duration_sec < 0:
