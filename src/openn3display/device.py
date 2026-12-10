@@ -301,6 +301,7 @@ class DeviceController:
             time.sleep(0.25)
 
         if not stopped:
+            self.shell(f"rm -f {DEVICE_LOCK} {DEVICE_ARM}")
             self.shell("setprop dji.glasses_service 1")
             return False, f"Timed out after {timeout_sec:.0f}s waiting for init.svc.dji_glasses==stopped"
 
@@ -365,18 +366,21 @@ class DeviceController:
 
         want = hashlib.sha256(src.read_bytes()).hexdigest()
         manifest = src.parent / "SHA256SUMS.txt"
-        if manifest.is_file():
-            expected_hash = ""
-            for line in manifest.read_text(encoding="utf-8").splitlines():
-                parts = line.strip().split()
-                if len(parts) >= 2 and parts[-1] == src.name:
-                    expected_hash = parts[0].lower()
-                    break
-            if expected_hash and expected_hash != want.lower():
-                return False, (
-                    f"VIDEO0 binary manifest SHA-256 mismatch: "
-                    f"file={want[:12]} manifest={expected_hash[:12]}"
-                )
+        if not manifest.is_file():
+            return False, f"VIDEO0 binary manifest missing: {manifest}"
+        expected_hash = ""
+        for line in manifest.read_text(encoding="utf-8").splitlines():
+            parts = line.strip().split()
+            if len(parts) >= 2 and parts[-1] == src.name:
+                expected_hash = parts[0].lower()
+                break
+        if not expected_hash:
+            return False, f"VIDEO0 binary entry '{src.name}' missing from {manifest}"
+        if expected_hash != want.lower():
+            return False, (
+                f"VIDEO0 binary manifest SHA-256 mismatch: "
+                f"file={want[:12]} manifest={expected_hash[:12]}"
+            )
 
         r_dir = self.shell(f"mkdir -p {DEVICE_SCRATCH}")
         if r_dir.returncode != 0:
@@ -528,7 +532,9 @@ class DeviceController:
     def restore_stock_ui(self, timeout_sec: float = 30.0, stability_sec: float = 4.0) -> tuple[bool, str]:
         """Restore stock goggle UI and verify `dji.glasses_service==1`, `running`, and `0x1c00`."""
         self._log("Restoring stock goggle UI...")
-        self._stop_video0_receiver()
+        v0_stopped = self._stop_video0_receiver()
+        if not v0_stopped:
+            self._log("WARNING: n3_video0_rx did not terminate cleanly after SIGTERM/SIGKILL.")
         if self.cfg.transport_mode == "usb-adb":
             self.remove_usb_forward(self.cfg.port)
         r_set = self.shell("setprop dji.glasses_service 1")
@@ -558,6 +564,8 @@ class DeviceController:
                 if p1 != "1" or p2 != "running" or not mb:
                     return False, f"Stock UI stability check failed (prop={p1}, svc={p2}, mb={mb})"
 
+        if not v0_stopped:
+            return False, "Stock UI running, but n3_video0_rx did not terminate cleanly"
         self._log("Stock goggle UI verified running.")
         return True, "Stock UI running"
 

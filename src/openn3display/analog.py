@@ -250,7 +250,13 @@ class AnalogController:
             self.dev.shell("mount -o remount,ro /vendor")
         if not self._vendor_is_ro():
             self.dev.shell("mount -o remount,ro /vendor")
+        still_there = self.dev.shell(f"[ -e {DEVICE_MENU_SO} ] && echo EXISTS || echo GONE").stdout.strip()
+        ro_ok = self._vendor_is_ro()
         ok, msg = self.dev.restore_stock_ui()
+        if "EXISTS" in still_there:
+            return False, f"Failed to remove {DEVICE_MENU_SO} (file still exists); restore_stock_ui={msg}"
+        if not ro_ok:
+            return False, f"Removed {DEVICE_MENU_SO} but /vendor is not mounted ro; restore_stock_ui={msg}"
         if ok:
             return True, "Removed /vendor/mod_n3_menu.so and restored 100% stock DJI UI."
         return False, f"Removed mod_n3_menu.so, restore_stock_ui: {msg}"
@@ -260,13 +266,17 @@ class AnalogController:
         if not adb_ok:
             return False, adb_msg
         self.on_log("Stopping analog & removing /data/dji/analog/...")
-        self.stop_analog()
-        self.dev.shell(
+        stop_ok, stop_msg = self.stop_analog()
+        if not stop_ok:
+            return False, f"Failed stopping Analog / restoring stock UI before uninstall: {stop_msg}"
+        r = self.dev.shell(
             f"rm -rf {DEVICE_ANALOG_HOME} /data/dji/on_boot.sh "
             "/data/local/tmp/die_probe /data/local/tmp/s2_usb3_ctl "
             "/data/local/tmp/odji/s2_* /data/local/tmp/odji/n3_analog_disp "
             "/data/local/tmp/odji/analog.* /data/local/tmp/odji/sdr-shm.bin"
         )
+        if r.returncode != 0:
+            return False, f"Failed removing Analog bundle: {(r.stderr or r.stdout).strip()}"
         return True, "Analog bundle removed cleanly. Goggles restored to stock Digital O4."
 
     def is_installed(self) -> bool:

@@ -1621,8 +1621,8 @@ class OpenN3DisplayApp(tk.Tk):
                 self.update_idletasks()
             except tk.TclError:
                 pass
-            # Allow full restore_stock_ui() (30s timeout + 4s stability) to finish cleanly
-            self._stream_thread.join(timeout=38.0)
+            # Allow full restore_stock_ui() (30s timeout + 4s stability + receiver teardown) to finish cleanly
+            self._stream_thread.join(timeout=45.0)
         self.destroy()
 
 

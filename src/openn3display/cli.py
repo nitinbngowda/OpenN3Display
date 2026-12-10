@@ -25,11 +25,11 @@ def main(argv: list[str] | None = None) -> int:
     p_stream.add_argument("--transport", choices=VALID_TRANSPORT_MODES, default=None, help="Transport: usb-adb (driverless USB bulk, no static IP) or rndis-tcp")
     p_stream.add_argument("--mode", choices=VALID_ENCODER_MODES, default=None, help="Encoder pipeline (default: saved setting or auto)")
     p_stream.add_argument("--backend", choices=("video0", "omx"), default=None, help="Goggles receiver backend (video0=zero /vendor writes, omx=/vendor mod; defaults to saved setting)")
-    p_stream.add_argument("--fps", type=int, default=60)
+    p_stream.add_argument("--fps", type=int, default=None, help="Target FPS (default: saved setting)")
     p_stream.add_argument("--output", type=int, default=None, help="Monitor index to capture (0=primary, 1=secondary, ...)")
-    p_stream.add_argument("--bitrate", default="12M")
-    p_stream.add_argument("--bufsize", default="400K")
-    p_stream.add_argument("--duration", type=float, default=0.0, help="Seconds (0 = until Ctrl+C)")
+    p_stream.add_argument("--bitrate", default=None, help="Target bitrate e.g. 12M (default: saved setting)")
+    p_stream.add_argument("--bufsize", default=None, help="VBV buffer size e.g. 400K (default: saved setting)")
+    p_stream.add_argument("--duration", type=float, default=None, help="Seconds (0 = until Ctrl+C; default: saved setting)")
     p_stream.add_argument("--no-device-launch", action="store_true", help="Connect to already-listening port 5572")
     p_stream.add_argument("--no-auto-adb", action="store_true", help="Do not auto-trigger boot-adb.sh if ADB is absent")
     p_stream.add_argument("--dry-run-enc", action="store_true", help="Encode locally without opening TCP socket")
@@ -184,12 +184,16 @@ def main(argv: list[str] | None = None) -> int:
             cfg.encoder_mode = args.mode
         if args.backend is not None:
             cfg.receiver_backend = args.backend
-        cfg.fps = args.fps
+        if args.fps is not None:
+            cfg.fps = args.fps
         if args.output is not None:
             cfg.output_idx = args.output
-        cfg.bitrate = args.bitrate
-        cfg.bufsize = args.bufsize
-        cfg.duration_sec = args.duration
+        if args.bitrate is not None:
+            cfg.bitrate = args.bitrate
+        if args.bufsize is not None:
+            cfg.bufsize = args.bufsize
+        if args.duration is not None:
+            cfg.duration_sec = args.duration
         cfg.csv_log_path = args.csv
         cfg.auto_start_device = not args.no_device_launch
         cfg.auto_enable_adb = not args.no_auto_adb

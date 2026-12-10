@@ -19,11 +19,13 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -466,6 +468,10 @@ struct DxgiNvenc {
                         vctx->VideoProcessorSetOutputColorSpace(vproc, &out_cs);
                     }
                 }
+                if (enc_fmt == DXGI_FORMAT_NV12 && !vp_out_view) {
+                    std::fprintf(stderr, "Failed recreating VideoProcessor for NV12 after resolution change\n");
+                    return false;
+                }
             }
         }
         ptr_shape.clear();
@@ -818,10 +824,34 @@ struct DxgiNvenc {
             }
             return true;
         }
+        if (enc_fmt == DXGI_FORMAT_NV12) {
+            return false;
+        }
         ctx->CopyResource(enc_tex, nv_src);
         return true;
     }
 };
+
+bool parse_strict_int(const std::string& s, int& out) {
+    if (s.empty()) return false;
+    char* end = nullptr;
+    errno = 0;
+    long v = std::strtol(s.c_str(), &end, 10);
+    if (errno != 0 || end == s.c_str() || *end != '\0') return false;
+    if (v < (std::numeric_limits<int>::min)() || v > (std::numeric_limits<int>::max)()) return false;
+    out = static_cast<int>(v);
+    return true;
+}
+
+bool parse_strict_double(const std::string& s, double& out) {
+    if (s.empty()) return false;
+    char* end = nullptr;
+    errno = 0;
+    double v = std::strtod(s.c_str(), &end);
+    if (errno != 0 || end == s.c_str() || *end != '\0' || !std::isfinite(v)) return false;
+    out = v;
+    return true;
+}
 
 bool parse_args(int argc, char** argv, Config& cfg) {
     for (int i = 1; i < argc; ++i) {
@@ -841,27 +871,34 @@ bool parse_args(int argc, char** argv, Config& cfg) {
         } else if (a == "--host" && next(v)) {
             cfg.host = v;
         } else if (a == "--port" && next(v)) {
-            cfg.port = std::atoi(v.c_str());
+            if (!parse_strict_int(v, cfg.port)) return false;
         } else if (a == "--width" && next(v)) {
-            cfg.width = std::atoi(v.c_str());
+            if (!parse_strict_int(v, cfg.width)) return false;
         } else if (a == "--height" && next(v)) {
-            cfg.height = std::atoi(v.c_str());
+            if (!parse_strict_int(v, cfg.height)) return false;
         } else if (a == "--fps" && next(v)) {
-            cfg.fps = std::atoi(v.c_str());
+            if (!parse_strict_int(v, cfg.fps)) return false;
         } else if (a == "--bitrate" && next(v)) {
-            cfg.bitrate = std::atoi(v.c_str());
+            if (!parse_strict_int(v, cfg.bitrate)) return false;
         } else if (a == "--gop" && next(v)) {
-            cfg.gop = std::atoi(v.c_str());
+            if (!parse_strict_int(v, cfg.gop)) return false;
         } else if (a == "--output" && next(v)) {
-            cfg.output_idx = std::atoi(v.c_str());
+            if (!parse_strict_int(v, cfg.output_idx)) return false;
         } else if (a == "--duration" && next(v)) {
-            cfg.duration_sec = std::atof(v.c_str());
+            if (!parse_strict_double(v, cfg.duration_sec)) return false;
         } else {
             std::fprintf(stderr, "Unknown or incomplete argument: %s\n", a.c_str());
             return false;
         }
     }
-    return cfg.port >= 1 && cfg.port <= 65535 && cfg.width >= 320 && cfg.height >= 240 && cfg.fps >= 15;
+    return cfg.port >= 1 && cfg.port <= 65535 &&
+           cfg.width >= 320 && cfg.width <= 7680 && (cfg.width % 2) == 0 &&
+           cfg.height >= 240 && cfg.height <= 4320 && (cfg.height % 2) == 0 &&
+           cfg.fps >= 15 && cfg.fps <= 240 &&
+           cfg.bitrate >= 500000 && cfg.bitrate <= 100000000 &&
+           cfg.gop >= 1 && cfg.gop <= 600 &&
+           cfg.output_idx >= 0 && cfg.output_idx <= 16 &&
+           cfg.duration_sec >= 0.0;
 }
 
 } // namespace
