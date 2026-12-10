@@ -16,7 +16,7 @@ from typing import Callable
 
 from .config import StreamConfig
 from .elf_validate import ElfValidationError, validate_executable
-from .paths import bundled_launcher_sh, bundled_video0_rx, find_adb, find_opendji_root
+from .paths import bundled_launcher_sh, bundled_video0_rx, find_adb, find_opendji_root, find_zadig
 
 DEVICE_SCRATCH = "/data/local/tmp/odji"
 DEVICE_LAUNCHER = f"{DEVICE_SCRATCH}/run_pcd_exp.sh"
@@ -635,6 +635,73 @@ class DeviceController:
         if r.returncode != 0:
             return False, (r.stderr or r.stdout or f"Run as Administrator to assign static IP on '{target}'").strip()
         return True, f"Assigned {ip}/24 to '{target}'"
+
+    def check_mi04_driver(self) -> tuple[str, str]:
+        """Check whether DJI Goggles N3 USB interface MI_04 has WinUSB bound on Windows."""
+        if sys.platform != "win32":
+            return "unsupported", "Windows only"
+        ps_cmd = (
+            "$d = Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | "
+            "Where-Object { $_.InstanceId -match 'VID_2CA3&PID_0020&MI_04' } | Select-Object -First 1; "
+            "if (-not $d) { Write-Output 'DISCONNECTED'; exit 0 }; "
+            "$svc = (Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName 'DEVPKEY_Device_Service' -ErrorAction SilentlyContinue).Data; "
+            "$prv = (Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName 'DEVPKEY_Device_DriverProvider' -ErrorAction SilentlyContinue).Data; "
+            "Write-Output \"FOUND|$svc|$prv|$($d.Status)\""
+        )
+        try:
+            r = self._run(["powershell", "-NoProfile", "-Command", ps_cmd], timeout=8.0)
+        except Exception as exc:
+            return "needs_driver", f"Check failed: {exc}"
+        out = (r.stdout or "").strip()
+        if not out or out == "DISCONNECTED":
+            return "disconnected", "N3 not connected over USB (ensure OTG Wired Connection is OFF)"
+        if out.startswith("FOUND|"):
+            parts = out.split("|")
+            svc = parts[1] if len(parts) > 1 else ""
+            prv = parts[2] if len(parts) > 2 else ""
+            if svc.lower() == "winusb":
+                return "ok", f"WinUSB ready (provider={prv or 'Windows'})"
+            return "needs_driver", f"MI_04 bound to '{svc or 'none'}' (needs WinUSB for session ADB trigger)"
+        return "needs_driver", out
+
+    def launch_mi04_driver_installer(self) -> tuple[bool, str]:
+        """Verify MI_04 WinUSB status or launch verified Zadig 2.9 elevated for MI_04 setup."""
+        state, detail = self.check_mi04_driver()
+        if state == "ok":
+            return True, f"Already configured: {detail}"
+        if state == "disconnected":
+            return False, detail
+        if state == "unsupported":
+            return False, detail
+
+        zadig_exe = find_zadig()
+        if not zadig_exe:
+            import urllib.request
+
+            expected_sha = "4ecaa95df3da3621486a043aef8b3050b8bafe7c901402871e816229ef82039b"
+            dst = Path(tempfile.gettempdir()) / "zadig-2.9.exe"
+            if not dst.is_file() or hashlib.sha256(dst.read_bytes()).hexdigest().lower() != expected_sha:
+                self._log("Downloading official Zadig 2.9 (pbatard/libwdi v1.5.1)...")
+                url = "https://github.com/pbatard/libwdi/releases/download/v1.5.1/zadig-2.9.exe"
+                urllib.request.urlretrieve(url, dst)
+                got_sha = hashlib.sha256(dst.read_bytes()).hexdigest().lower()
+                if got_sha != expected_sha:
+                    dst.unlink(missing_ok=True)
+                    return False, f"Zadig SHA-256 mismatch: expected {expected_sha[:12]}, got {got_sha[:12]}"
+            zadig_exe = str(dst)
+
+        import ctypes
+
+        ret = ctypes.windll.shell32.ShellExecuteW(None, "runas", zadig_exe, None, None, 1)
+        if ret <= 32:
+            return False, f"Failed to launch Zadig elevated (ShellExecute code {ret})"
+        return True, (
+            "Launched Zadig 2.9.\n\n"
+            "1. Click Options -> List All Devices\n"
+            "2. Select ONLY 'Interface 4' / 'BULK Interface (Interface 4)' (VID 2CA3, PID 0020, MI_04)\n"
+            "3. Choose 'WinUSB' and click Install / Replace Driver\n\n"
+            "Do NOT modify MI_00 (RNDIS) or MI_08 (ADB)."
+        )
 
     def check_persistent_root(self) -> tuple[bool, str]:
         """Check whether `/cache/upgrade_test/persist.sh` boot persistence is armed."""

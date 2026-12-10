@@ -115,6 +115,17 @@ def find_dxgi_nvenc(preferred: str = "") -> str:
     return ""
 
 
+def find_zadig() -> str:
+    """Locate bundled `zadig-2.9.exe` for one-click MI_04 WinUSB driver setup."""
+    for cand in _portable_bin_candidates("zadig-2.9.exe"):
+        if cand.is_file():
+            return str(cand)
+    repo_cand = resource_root() / "host" / "tools" / "zadig-2.9.exe"
+    if repo_cand.is_file():
+        return str(repo_cand)
+    return ""
+
+
 def find_opendji_root(preferred: str = "") -> str:
     """Locate OpenDJI root containing `tools/root/vendor_push.py` (bundled portable folder first)."""
     if preferred and (Path(preferred) / "tools" / "root" / "vendor_push.py").is_file():

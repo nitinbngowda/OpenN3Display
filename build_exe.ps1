@@ -69,6 +69,12 @@ try {
             Copy-Item $DxgiSrc (Join-Path $BinDir "n3_dxgi_nvenc.exe") -Force
         }
 
+        $ZadigSrc = Join-Path $Root "host\tools\zadig-2.9.exe"
+        if (Test-Path $ZadigSrc) {
+            Write-Host "Bundling Zadig 2.9 (MI_04 WinUSB helper) from $ZadigSrc..."
+            Copy-Item $ZadigSrc (Join-Path $BinDir "zadig-2.9.exe") -Force
+        }
+
         $AdbDir = Split-Path -Parent $adbPath
         Write-Host "Bundling ADB + DLLs from $AdbDir..."
         foreach ($f in @("adb.exe", "AdbWinApi.dll", "AdbWinUsbApi.dll", "libwinpthread-1.dll")) {

@@ -388,6 +388,7 @@ class OpenN3DisplayApp(tk.Tk):
         self._device_action_buttons.append(self.btn_enable_adb)
 
         self._mk_button(top, text="Auto-Setup RNDIS", command=self._on_assign_rndis).pack(side="left", padx=5, pady=10)
+        self._mk_button(top, text="USB Driver (MI_04)", command=self._on_install_usb_driver).pack(side="left", padx=5, pady=10)
         self._mk_button(top, text="Detect GPU", command=self._probe_gpu_async).pack(side="left", padx=5, pady=10)
         self._mk_button(top, text="Device Logs", command=self._on_pull_device_logs).pack(side="left", padx=5, pady=10)
 
@@ -824,19 +825,26 @@ class OpenN3DisplayApp(tk.Tk):
         def work() -> None:
             dev = DeviceController(cfg)
             st = dev.query_status()
+            _, mi04_str = dev.check_mi04_driver()
             persist_str = "unknown"
             if st.adb_ok:
                 _, persist_str = dev.check_persistent_root()
-            text = self._format_status(st, cfg, persist_str)
+            text = self._format_status(st, cfg, persist_str, mi04_str)
             self._safe_after(0, lambda t=text: self._set_textbox(self.txt_status, t))
 
         threading.Thread(target=work, daemon=True).start()
 
     @staticmethod
-    def _format_status(st: DeviceStatus, cfg: StreamConfig, persist_str: str = "unknown") -> str:
+    def _format_status(
+        st: DeviceStatus,
+        cfg: StreamConfig,
+        persist_str: str = "unknown",
+        mi04_str: str = "unknown",
+    ) -> str:
         bat = f"{st.battery_percent}%" if st.battery_percent is not None else "unknown (check goggle OSD)"
         lines = [
             f"ADB Connected       : {'YES' if st.adb_ok else 'NO'}",
+            f"USB Bulk (MI_04)    : {mi04_str}",
             f"RNDIS ({cfg.host}) : {'PING OK' if st.rndis_ok else 'UNREACHABLE (use Auto-Setup RNDIS or USB Plug-and-Play)'}",
             f"Stock Goggle UI     : {'RUNNING' if st.stock_ui_up else 'STOPPED'} "
             f"(prop={st.glasses_service_prop or '?'}, svc={st.init_svc_state or '?'}, 0x1c00={st.mailbox_0x1c00})",
@@ -848,6 +856,19 @@ class OpenN3DisplayApp(tk.Tk):
         if st.error:
             lines.append(f"Error               : {st.error}")
         return "\n".join(lines)
+
+    def _on_install_usb_driver(self) -> None:
+        cfg = self.cfg
+
+        def work() -> None:
+            ok, msg = DeviceController(cfg, on_log=self._log).launch_mi04_driver_installer()
+            if ok:
+                self._safe_after(0, lambda m=msg: messagebox.showinfo("USB Driver (MI_04 WinUSB)", m))
+            else:
+                self._safe_after(0, lambda m=msg: messagebox.showwarning("USB Driver (MI_04 WinUSB)", m))
+            self._safe_after(0, self._refresh_status_async)
+
+        self._run_serialized_device_op("USB DRIVER...", work)
 
     def _on_assign_rndis(self) -> None:
         cfg = self.cfg
