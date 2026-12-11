@@ -87,6 +87,22 @@ python -m openn3display
 # Output: dist\OpenN3Display.exe
 ```
 
+### Upgrading from a Previous Version (e.g., `v0.1.x` / `v0.2.x` → `v0.3.0`)
+1. **Replace the PC App:** Download and unzip the new `OpenN3Display-Portable-Windows-x64.zip` (your saved settings in `%USERPROFILE%\.openn3display\settings.json` are preserved automatically).
+2. **Connect your Goggles N3** over USB-C and open the new `OpenN3Display.exe`:
+   - **Persistent Root:** No action needed — stays intact across upgrades.
+   - **PC Streaming (`VIDEO0 Zero-Copy`):** Auto-updates automatically the next time you click **`▶ Start Streaming`**.
+   - **5.8 GHz Analog Bundle (Required for `v0.3.0` AnalG3N v10 Color CVBS upgrade):** Open the **Analog** tab → click **`Uninstall`** → then click **`Install Bundle`** to push the new `s2_sdr_daemon` (v10 comb filter) and `n3_analog_disp` (SHM v3 + 9-row menu) to `/data/dji/analog/`.
+   - **Native DJI `Settings → Analog` Menu (if installed):** On the **Analog** tab → click **`Remove Menu`** → then click **`Install Settings Menu`** so `/vendor/odji_*` helper binaries match the new `v0.3.0` binaries for cold-boot standalone launch.
+3. **Reboot the goggles** once after updating the Native Menu.
+
+### Full Uninstall (Restore 100% Stock)
+Connect goggles over USB-C and run in order:
+1. **Analog tab → `Remove Menu`** (removes `/vendor/mod_n3_menu.so` & `/vendor/odji_*` and restores stock UI).
+2. **Analog tab → `Uninstall`** (removes `/data/dji/analog/` & `/data/dji/on_boot.sh`).
+3. **Device tab → Persistent Root → `Uninstall`** (removes `/cache/upgrade_test/persist.sh`).
+4. Reboot goggles (optionally delete `%USERPROFILE%\.openn3display` on PC).
+
 ---
 
 ## Documentation
