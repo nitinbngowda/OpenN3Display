@@ -1,4 +1,4 @@
 """OpenN3Display — Low-latency Windows desktop-to-DJI Goggles N3 streamer."""
 
-__version__ = "0.2.1"
+__version__ = "0.3.0"
 __app_name__ = "OpenN3Display"

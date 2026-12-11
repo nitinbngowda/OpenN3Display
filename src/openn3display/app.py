@@ -11,6 +11,7 @@ import ctypes
 from dataclasses import replace
 from datetime import datetime
 import queue
+import subprocess
 import sys
 import threading
 import time
@@ -21,6 +22,7 @@ from . import __app_name__, __version__
 from .analog import FPV_BANDS, AnalogController, channel_freq_mhz
 from .config import StreamConfig, load_settings, save_settings
 from .device import DeviceController, DeviceStatus
+from .diagnostics import RotatingLogWriter, export_support_bundle, log_file_path
 from .gpu_probe import detect_best_encoder
 from .state import AppState, DeviceTaskRunner, StateMachine
 from .streamer import StreamStats, StreamWorker
@@ -62,6 +64,8 @@ class OpenN3DisplayApp(tk.Tk):
         self.cfg.receiver_backend = "video0"
 
         self._log_queue: queue.Queue[str] = queue.Queue(maxsize=500)
+        self._file_logger = RotatingLogWriter()
+        self._file_logger.write(f"=== {__app_name__} v{__version__} session started ===")
         self._stats_queue: queue.Queue[StreamStats] = queue.Queue(maxsize=16)
         self._stream_worker: StreamWorker | None = None
         self._started_device = False
@@ -764,9 +768,29 @@ class OpenN3DisplayApp(tk.Tk):
         tk.Label(bar, text="LIVE SESSION LOGS", bg=BG_ROOT, fg=FG_MUTED, font=("Segoe UI", 8, "bold")).pack(
             side="left", pady=4
         )
+        tk.Label(
+            bar,
+            text=f"Auto-saved: {log_file_path()}",
+            bg=BG_ROOT,
+            fg=FG_MUTED,
+            font=("Segoe UI", 8),
+        ).pack(side="left", padx=(12, 0), pady=4)
         self._mk_button(bar, text="Clear", padx=12, pady=4, command=lambda: self.txt_logs.delete("1.0", "end")).pack(
             side="right"
         )
+        self._mk_button(
+            bar, text="Open Log Folder", padx=12, pady=4, command=self._on_open_log_folder
+        ).pack(side="right", padx=(0, 6))
+        self.btn_export_support = self._mk_button(
+            bar,
+            text="Export Support Bundle (.zip)",
+            bg=ACCENT_BLUE,
+            hover=ACCENT_BLUE_H,
+            padx=12,
+            pady=4,
+            command=self._on_export_support_bundle,
+        )
+        self.btn_export_support.pack(side="right", padx=(0, 6))
         self.txt_logs = self._make_textbox(self.tab_logs, height_lines=20, font_size=9, expand=True)
 
     # ------------------------------------------------- Checklist & Loader --
@@ -1108,6 +1132,7 @@ class OpenN3DisplayApp(tk.Tk):
         self.badge_status.configure(text=f"●  {text}", bg=bg, fg=fg)
 
     def _log(self, msg: str) -> None:
+        self._file_logger.write(msg)
         ts = datetime.now().strftime("%H:%M:%S")
         line = f"[{ts}] {msg}"
         try:
@@ -1121,6 +1146,56 @@ class OpenN3DisplayApp(tk.Tk):
                 self._log_queue.put_nowait(line)
             except queue.Full:
                 pass
+
+    def _on_open_log_folder(self) -> None:
+        folder = log_file_path().parent
+        folder.mkdir(parents=True, exist_ok=True)
+        try:
+            if sys.platform == "win32":
+                subprocess.Popen(["explorer", str(folder)])
+            else:
+                subprocess.Popen(["xdg-open", str(folder)])
+        except Exception as exc:
+            self._log(f"Could not open log folder {folder}: {exc}")
+
+    def _on_export_support_bundle(self) -> None:
+        token = self._begin_busy("Exporting support bundle...")
+        status_snapshot = ""
+        try:
+            status_snapshot = self.txt_status.get("1.0", "end").strip()
+        except Exception:
+            pass
+
+        def _work() -> None:
+            try:
+                dev = DeviceController(self.cfg, on_log=self._log)
+                zip_path, included = export_support_bundle(dev, status_text=status_snapshot)
+                self._log(f"Support bundle exported ({len(included)} files): {zip_path}")
+
+                def _done() -> None:
+                    self._end_busy(token)
+                    try:
+                        if sys.platform == "win32":
+                            subprocess.Popen(["explorer", f"/select,{zip_path}"])
+                    except Exception:
+                        pass
+                    messagebox.showinfo(
+                        "Support Bundle Exported",
+                        f"Saved {len(included)} diagnostic files to:\n\n{zip_path}\n\n"
+                        "Attach this ZIP when reporting an issue on GitHub or Reddit.",
+                    )
+
+                self._safe_after(0, _done)
+            except Exception as exc:
+                self._log(f"Support bundle export failed: {exc}")
+
+                def _fail(err: str = str(exc)) -> None:
+                    self._end_busy(token)
+                    messagebox.showerror("Support Bundle Error", f"Failed to export support bundle:\n{err}")
+
+                self._safe_after(0, _fail)
+
+        self._tasks.submit_background("export-support-bundle", _work)
 
     def _push_stats(self, stats: StreamStats) -> None:
         try:

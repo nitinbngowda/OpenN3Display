@@ -160,3 +160,20 @@ All critical milestones for native 5.8 GHz Analog FPV on DJI Goggles N3 (`e3t_zv
 - **OpenGoggles** (`morrob955/OpenGoggles`, commit `42fcb01`): `analog_bundle/bringup_on.sh`, `app/analog_feature.py`, `THIRD-PARTY.md`.
 - **OpenG3** (`LeZed97/OpenG3`, commit `d2660cd`): `docs/ANALOG.md` (PC-side USB analog grabber approach).
 - **tinkerglass** (`tinkerglass-org/tinkerglass`, commit `0134fcd`): confirmed no Sparrow2/analog code.
+
+---
+
+## 9. v0.3.0 Field Report & AnalG3N v10 CVBS Upgrade
+
+Following the first live analog Betaflight quadcopter field test on DJI Goggles N3 (`R8 5917 MHz`, `RSSI -21 dB`, `~36 FPS`, Betaflight OSD visible but monochrome with diagonal chroma-carrier dot crawl), OpenN3Display `v0.3.0` upgraded the analog SDR stack to **AnalG3N v10 (`a6c8616`, MIT)**:
+
+1. **Rebuilt `s2_sdr_daemon` (`335,088 B`, AArch64 NDK 26) with `sdr/cvbs/`:**
+   - Least-squares H-sync line-lock (`cvbs_sync.c`) and windowed-sinc 640-px resampling (`cvbs_line.c`).
+   - **3-line adaptive comb filter with burst-referenced chroma** (`cvbs_field.c`) to separate luma and color subcarrier cleanly (eliminating B/W diagonal scanlines).
+   - Temporal noise reduction, scene-cut-aware concealment, and FP16 NEON acceleration (`HWCAP_ASIMDHP` with float fallback).
+   - Expanded NTSC 15.36 MSPS capture window (`FM_FIELD_NTSC_B = 278528 B`) to recover the bottom ~11.7 picture lines.
+   - Patched N3 SELinux-writable IPC paths (`/data/local/tmp/odji/sdr-shm.bin`, `/data/local/tmp/odji/sdr-canvas.bin`).
+2. **Upgraded `n3_analog_disp` (`24,440 B`) to SHM v3 (`sdr_shm3_t`, magic `"3MHS"`):**
+   - Lock-free 3-slot seqlock reader supporting `640×480` NTSC, `640×576` PAL, field-height (`240`/`288`), and `4:3` / `16:9` display scaling into the 1080p `/dev/dji_display` surface.
+   - Moved status OSD pill to bottom-left so it never overlaps Betaflight's top-row OSD.
+   - Expanded the 2-button on-screen **ANALOG SETTINGS** menu to 9 rows, adding live `STANDARD` (`AUTO / NTSC / PAL`), `VIDEO MODE` (`QUALITY COLOR / FAST B/W`), and `ASPECT` (`4:3 / 16:9`) toggles sent directly to `/data/local/tmp/odji/analog.cmd`.

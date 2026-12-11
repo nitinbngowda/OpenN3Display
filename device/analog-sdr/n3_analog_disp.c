@@ -32,7 +32,13 @@
 #define DISP_STRIDE       (DISP_W * 4)  /* 7680 bytes (256-byte aligned!) */
 #define CANVAS_W          640u
 #define CANVAS_H          360u
-#define SDR_SHM_MAGIC     0x53484d32u   /* "2MHS" */
+#define SDR_SHM3_MAGIC    0x53484d33u   /* "3MHS" (AnalG3N v10 SHM v3) */
+#define SHM3_MAX_W        640u
+#define SHM3_MAX_H        576u
+#define SHM3_NSLOTS       3u
+#define SHM3_OVL_W        640u
+#define SHM3_OVL_H        16u
+#define SHM3_FMT_UI       8u
 #define PLANE_GFX0        5
 #define ACQUIRE_MODE_DISP 1
 #define DUSS_FMT_ARGB8888 20015u
@@ -54,24 +60,46 @@ static const uint16_t k_band_freqs[5][8] = {
     { 5865, 5845, 5825, 5805, 5785, 5765, 5745, 5725 }, /* A (Boscam A) */
 };
 
-struct sdr_shm_buf {
-    uint32_t magic;
-    uint32_t w;
-    uint32_t h;
-    volatile uint32_t seq;
-    volatile uint32_t active_idx;
+typedef struct {
+    volatile uint32_t gen;
+    uint32_t w, h, stride;
+    uint32_t frame_h;
+    uint32_t fmt;
+    volatile uint32_t rows_ready;
+    uint32_t reserved0;
+    uint64_t ts_us;
+    uint32_t reserved[6];
+} sdr_shm3_slot_t;
+
+typedef struct {
+    uint32_t magic, version, hdr_size, nslots;
+    uint32_t max_w, max_h, ovl_w, ovl_h;
+    volatile uint32_t pub_seq;
+    volatile uint32_t commit_seq;
+    volatile uint32_t active_slot;
+    volatile uint32_t build_slot;
     uint32_t mode;
     uint32_t freq_mhz;
     int32_t  signal_db;
     uint32_t ant_sel;
     uint32_t hsync_score;
-    uint64_t frame_ts_us;
-    uint32_t dirty_y0;
-    uint32_t dirty_y1;
     uint32_t flags;
-    uint32_t reserved3;
-    uint32_t pixels[2][CANVAS_W * CANVAS_H];
-};
+    uint32_t hud_meta;
+    uint32_t present_mode;
+    uint32_t scaler_mode;
+    volatile uint32_t ovl_gen;
+    uint64_t frame_ts_us;
+    uint32_t reserved[8];
+    sdr_shm3_slot_t slot[SHM3_NSLOTS];
+    uint32_t reserved2[48];
+    uint32_t ovl[SHM3_OVL_W * SHM3_OVL_H];
+    uint32_t pixels[SHM3_NSLOTS][SHM3_MAX_W * SHM3_MAX_H];
+} sdr_shm3_t;
+
+_Static_assert(sizeof(sdr_shm3_slot_t) == 64, "sdr_shm3_slot_t != 64 B");
+_Static_assert(__builtin_offsetof(sdr_shm3_t, slot) == 0x80, "sdr_shm3_t.slot offset");
+_Static_assert(__builtin_offsetof(sdr_shm3_t, ovl) == 0x200, "sdr_shm3_t.ovl offset");
+_Static_assert(__builtin_offsetof(sdr_shm3_t, pixels) == 0xa200, "sdr_shm3_t.pixels offset");
 
 typedef struct {
     const char *name;
@@ -220,14 +248,14 @@ static void draw_box(uint32_t *canvas, int x0, int y0, int w, int h, uint32_t fi
     }
 }
 
-/* Draw compact top OSD pill onto cached 640x360 scratch before 3x upscale (zero ION reads!) */
+/* Draw compact bottom-left OSD pill onto cached 640x360 scratch (never overlaps Betaflight top OSD!) */
 static void draw_osd_banner(uint32_t *canvas, const char *text)
 {
     int len = (int)strlen(text);
-    int pad_x = 8, pad_y = 5;
+    int pad_x = 8, pad_y = 4;
     int bw = len * 6 + pad_x * 2;
     int bh = 7 + pad_y * 2;
-    int x0 = 12, y0 = 10;
+    int x0 = 10, y0 = (int)CANVAS_H - bh - 8;
     if (x0 + bw >= (int)CANVAS_W) bw = (int)CANVAS_W - x0 - 4;
     draw_box(canvas, x0, y0, bw, bh, 0xFF0D1117u, 0xFF262C36u);
     draw_text(canvas, x0 + pad_x, y0 + pad_y, text, 0xFFF0F6FCu);
@@ -236,26 +264,31 @@ static void draw_osd_banner(uint32_t *canvas, const char *text)
 static const char *k_band_full[5] = {
     "R (RACEBAND)", "F (FATSHARK)", "E (BOSCAM E)", "B (BOSCAM B)", "A (BOSCAM A)"
 };
+static const char *k_std_names[3] = { "AUTO", "NTSC", "PAL" };
 
-/* Centered DJI-styled Analog Quick Menu (6 rows — works with 5D Center + Back GPIO keys!) */
-#define MENU_ROWS 6
-static void draw_quick_menu(uint32_t *canvas, int cursor, int band_idx, int ch_idx, int show_osd)
+/* Centered DJI-styled Analog Quick Menu (9 rows — works with 5D Center + Back GPIO keys!) */
+#define MENU_ROWS 9
+static void draw_quick_menu(uint32_t *canvas, int cursor, int band_idx, int ch_idx,
+                            int std_mode, int fast_bw, int aspect_16_9, int show_osd)
 {
-    int mw = 316, mh = 176;
+    int mw = 328, mh = 236;
     int mx = ((int)CANVAS_W - mw) / 2;
     int my = ((int)CANVAS_H - mh) / 2;
     draw_box(canvas, mx, my, mw, mh, 0xFF0D1117u, 0xFFF2C94Cu);
     draw_box(canvas, mx + 1, my + 1, mw - 2, 22, 0xFF161B22u, 0xFF262C36u);
-    draw_text(canvas, mx + 12, my + 8, "ANALOG SETTINGS", 0xFFF2C94Cu);
+    draw_text(canvas, mx + 12, my + 8, "ANALOG SETTINGS  (V10 COMB)", 0xFFF2C94Cu);
 
     char lines[MENU_ROWS][48];
     snprintf(lines[0], sizeof lines[0], "BAND        < %s >", k_band_full[band_idx]);
     snprintf(lines[1], sizeof lines[1], "CHANNEL     < CH %d (%u MHZ) >",
              ch_idx + 1, k_band_freqs[band_idx][ch_idx]);
-    snprintf(lines[2], sizeof lines[2], "AUTO SCAN   [PRESS OK]");
-    snprintf(lines[3], sizeof lines[3], "OSD BANNER  < %s >", show_osd ? "ON" : "OFF");
-    snprintf(lines[4], sizeof lines[4], "EXIT TO O4  [PRESS OK]");
-    snprintf(lines[5], sizeof lines[5], "CLOSE MENU  [PRESS OK]");
+    snprintf(lines[2], sizeof lines[2], "STANDARD    < %s >", k_std_names[std_mode]);
+    snprintf(lines[3], sizeof lines[3], "VIDEO MODE  < %s >", fast_bw ? "FAST B/W (55FPS)" : "QUALITY COLOR");
+    snprintf(lines[4], sizeof lines[4], "ASPECT      < %s >", aspect_16_9 ? "16:9 FULL" : "4:3 FPV");
+    snprintf(lines[5], sizeof lines[5], "AUTO SCAN   [PRESS OK]");
+    snprintf(lines[6], sizeof lines[6], "OSD BANNER  < %s >", show_osd ? "ON" : "OFF");
+    snprintf(lines[7], sizeof lines[7], "EXIT TO O4  [PRESS OK]");
+    snprintf(lines[8], sizeof lines[8], "CLOSE MENU  [PRESS OK]");
 
     for (int r = 0; r < MENU_ROWS; r++) {
         int ry = my + 30 + r * 20;
@@ -268,6 +301,54 @@ static void draw_quick_menu(uint32_t *canvas, int cursor, int band_idx, int ch_i
         }
     }
     draw_text(canvas, mx + 12, my + mh - 14, "BACK:NEXT  OK:CHANGE/SELECT  HOLD BACK:EXIT", 0xFF6B7280u);
+}
+
+/* Downsample/resample arbitrary native SHM3 frame (640 x src_h, e.g. 480 NTSC / 576 PAL / 240 FIELD / 360 UI)
+ * into our 640x360 cached work canvas + blend top 640x16 overlay, so upscale_3x always runs at 59+ FPS! */
+static void resample_shm3_to_640x360(const uint32_t *src, uint32_t src_w, uint32_t src_h, uint32_t stride,
+                                     const uint32_t *ovl, int aspect_16_9, uint32_t is_ui, uint32_t *dst)
+{
+    if (src_w == 0 || src_h == 0) return;
+    if (stride < src_w) stride = src_w;
+    if (is_ui || (src_w == CANVAS_W && src_h == CANVAS_H && stride == CANVAS_W)) {
+        memcpy(dst, src, CANVAS_W * CANVAS_H * 4);
+    } else if (aspect_16_9) {
+        for (uint32_t y = 0; y < CANVAS_H; y++) {
+            uint32_t sy = (y * src_h) / CANVAS_H;
+            const uint32_t *srow = src + sy * stride;
+            uint32_t *drow = dst + y * CANVAS_W;
+            if (src_w == CANVAS_W) {
+                memcpy(drow, srow, CANVAS_W * 4);
+            } else {
+                for (uint32_t x = 0; x < CANVAS_W; x++) {
+                    drow[x] = srow[(x * src_w) / CANVAS_W];
+                }
+            }
+        }
+    } else {
+        /* 4:3 centered (480x360 inside 640x360 with 80px black pillars) */
+        for (uint32_t y = 0; y < CANVAS_H; y++) {
+            uint32_t sy = (y * src_h) / CANVAS_H;
+            const uint32_t *srow = src + sy * stride;
+            uint32_t *drow = dst + y * CANVAS_W;
+            memset(drow, 0, 80 * 4);
+            for (uint32_t x = 0; x < 480; x++) {
+                drow[80 + x] = srow[(x * src_w) / 480u];
+            }
+            memset(drow + 560, 0, 80 * 4);
+        }
+    }
+    /* Composite daemon's 640x16 top overlay (only non-zero alpha pixels) */
+    if (ovl) {
+        for (uint32_t y = 0; y < SHM3_OVL_H; y++) {
+            const uint32_t *orow = ovl + y * SHM3_OVL_W;
+            uint32_t *drow = dst + y * CANVAS_W;
+            for (uint32_t x = 0; x < SHM3_OVL_W; x++) {
+                uint32_t p = orow[x];
+                if (p >> 24) drow[x] = p;
+            }
+        }
+    }
 }
 
 /* Fast 3x nearest upscale: 640x360 ARGB32 -> 1920x1080 ARGB32 (opaque alpha).
@@ -319,6 +400,9 @@ typedef struct {
     int fds[4];
     int band_idx;
     int ch_idx;
+    int std_mode;     /* 0=AUTO, 1=NTSC, 2=PAL */
+    int fast_bw;      /* 0=QUALITY COLOR, 1=FAST B/W */
+    int aspect_16_9;  /* 0=4:3, 1=16:9 */
     int menu_open;
     int menu_cursor;
     int show_osd;
@@ -352,6 +436,9 @@ static void input_init(input_ctl_t *ic, const char *cmd_path, int band_idx, int 
 {
     ic->band_idx = band_idx;
     ic->ch_idx = ch_idx;
+    ic->std_mode = 0;     /* AUTO */
+    ic->fast_bw = 0;      /* QUALITY COLOR */
+    ic->aspect_16_9 = 1;  /* 16:9 FULL */
     ic->menu_open = 0;
     ic->menu_cursor = 0;
     ic->show_osd = show_osd;
@@ -362,6 +449,30 @@ static void input_init(input_ctl_t *ic, const char *cmd_path, int band_idx, int 
         char path[32];
         snprintf(path, sizeof path, "/dev/input/event%d", i);
         ic->fds[i] = open(path, O_RDONLY | O_NONBLOCK);
+    }
+}
+
+static void apply_menu_change(input_ctl_t *ic, int delta)
+{
+    char cmd[64];
+    if (ic->menu_cursor == 0) {
+        ic->band_idx = (ic->band_idx + 5 + delta) % 5;
+        send_tune(ic);
+    } else if (ic->menu_cursor == 1) {
+        ic->ch_idx = (ic->ch_idx + 8 + delta) % 8;
+        send_tune(ic);
+    } else if (ic->menu_cursor == 2) {
+        ic->std_mode = (ic->std_mode + 3 + delta) % 3;
+        snprintf(cmd, sizeof cmd, "set-standard %d\n", ic->std_mode);
+        send_analog_cmd(ic->cmd_path, cmd);
+    } else if (ic->menu_cursor == 3) {
+        ic->fast_bw = !ic->fast_bw;
+        send_analog_cmd(ic->cmd_path, ic->fast_bw ? "set-vmode fast\n" : "set-vmode quality\n");
+    } else if (ic->menu_cursor == 4) {
+        ic->aspect_16_9 = !ic->aspect_16_9;
+        send_analog_cmd(ic->cmd_path, ic->aspect_16_9 ? "set-aspect 16:9\n" : "set-aspect 4:3\n");
+    } else if (ic->menu_cursor == 6) {
+        ic->show_osd = !ic->show_osd;
     }
 }
 
@@ -405,29 +516,14 @@ static void input_poll(input_ctl_t *ic)
                 } else if (ev.code == KEY_DOWN) {
                     ic->menu_cursor = (ic->menu_cursor + 1) % MENU_ROWS;
                 } else if (ev.code == KEY_LEFT || ev.code == KEY_RIGHT) {
-                    int delta = (ev.code == KEY_RIGHT) ? 1 : -1;
-                    if (ic->menu_cursor == 0) {
-                        ic->band_idx = (ic->band_idx + 5 + delta) % 5;
-                        send_tune(ic);
-                    } else if (ic->menu_cursor == 1) {
-                        ic->ch_idx = (ic->ch_idx + 8 + delta) % 8;
-                        send_tune(ic);
-                    } else if (ic->menu_cursor == 3) {
-                        ic->show_osd = !ic->show_osd;
-                    }
+                    apply_menu_change(ic, (ev.code == KEY_RIGHT) ? 1 : -1);
                 } else if (ev.code == KEY_ENTER || ev.code == KEY_OK) {
-                    if (ic->menu_cursor == 0) {
-                        ic->band_idx = (ic->band_idx + 1) % 5;
-                        send_tune(ic);
-                    } else if (ic->menu_cursor == 1) {
-                        ic->ch_idx = (ic->ch_idx + 1) % 8;
-                        send_tune(ic);
-                    } else if (ic->menu_cursor == 2) {
+                    if (ic->menu_cursor <= 4 || ic->menu_cursor == 6) {
+                        apply_menu_change(ic, 1);
+                    } else if (ic->menu_cursor == 5) {
                         send_analog_cmd(ic->cmd_path, "search common\n");
                         ic->menu_open = 0;
-                    } else if (ic->menu_cursor == 3) {
-                        ic->show_osd = !ic->show_osd;
-                    } else if (ic->menu_cursor == 4) {
+                    } else if (ic->menu_cursor == 7) {
                         fprintf(stderr, "n3_analog_disp: menu Exit to O4 selected\n");
                         g_stop = 1;
                         return;
@@ -628,50 +724,59 @@ int main(int argc, char **argv)
     struct stat st;
     while (!g_stop) {
         input_poll(&ic);
-        if (fstat(fd, &st) == 0 && (size_t)st.st_size >= sizeof(struct sdr_shm_buf)) break;
+        if (fstat(fd, &st) == 0 && (size_t)st.st_size >= sizeof(sdr_shm3_t)) break;
         if (duration_sec > 0 && (now_us() - t_start) >= (uint64_t)duration_sec * 1000000ULL) {
-            fprintf(stderr, "n3_analog_disp: timed out waiting for SHM size\n");
+            fprintf(stderr, "n3_analog_disp: timed out waiting for SHM3 size\n");
             _exit(0);
         }
         usleep(50000);
     }
-    struct sdr_shm_buf *shm = mmap(NULL, sizeof(struct sdr_shm_buf), PROT_READ, MAP_SHARED, fd, 0);
+    sdr_shm3_t *shm = mmap(NULL, sizeof(sdr_shm3_t), PROT_READ, MAP_SHARED, fd, 0);
     if (shm == MAP_FAILED) {
         fprintf(stderr, "mmap %s failed: %s\n", shm_path, strerror(errno));
         _exit(1);
     }
-    fprintf(stderr, "n3_analog_disp: mapped %s (magic=0x%08x seq=%u)\n", shm_path, shm->magic, shm->seq);
+    fprintf(stderr, "n3_analog_disp: mapped SHM3 %s (magic=0x%08x commit=%u)\n",
+            shm_path, shm->magic, shm->commit_seq);
 
-    uint32_t last_seq = 0;
+    uint32_t last_commit = 0;
     while (!g_stop) {
         input_poll(&ic);
-        uint32_t cur_seq = __atomic_load_n(&shm->seq, __ATOMIC_ACQUIRE);
-        if (cur_seq == last_seq) {
+        uint32_t cur_commit = __atomic_load_n(&shm->commit_seq, __ATOMIC_ACQUIRE);
+        if (cur_commit == last_commit) {
+            uint32_t cur_pub = __atomic_load_n(&shm->pub_seq, __ATOMIC_ACQUIRE);
             struct timespec ts = { 0, 40000000 }; /* 40 ms */
-            syscall(SYS_futex, (uint32_t *)&shm->seq, FUTEX_WAIT, cur_seq, &ts, NULL, 0);
+            syscall(SYS_futex, (uint32_t *)&shm->pub_seq, FUTEX_WAIT, cur_pub, &ts, NULL, 0);
             uint64_t now = now_us();
             if (duration_sec > 0 && (now - t_start) >= (uint64_t)duration_sec * 1000000ULL) break;
             continue;
         }
-        last_seq = cur_seq;
-        if (shm->magic != SDR_SHM_MAGIC) continue;
-        uint32_t idx = __atomic_load_n(&shm->active_idx, __ATOMIC_ACQUIRE) & 1u;
-        if (ic.show_osd || ic.menu_open) {
-            memcpy(work_canvas, shm->pixels[idx], CANVAS_W * CANVAS_H * 4);
-            if (ic.show_osd) {
-                char osd[96];
-                snprintf(osd, sizeof osd, "N3 ANALOG %c%d %uMHZ | RSSI %dDB | %.1f FPS | OK:MENU",
-                         k_band_names[ic.band_idx], ic.ch_idx + 1,
-                         shm->freq_mhz, shm->signal_db, cur_fps);
-                draw_osd_banner(work_canvas, osd);
-            }
-            if (ic.menu_open) {
-                draw_quick_menu(work_canvas, ic.menu_cursor, ic.band_idx, ic.ch_idx, ic.show_osd);
-            }
-            upscale_3x(work_canvas, (uint32_t *)ion_va[slot]);
-        } else {
-            upscale_3x(shm->pixels[idx], (uint32_t *)ion_va[slot]);
+        last_commit = cur_commit;
+        if (shm->magic != SDR_SHM3_MAGIC) continue;
+        uint32_t sidx = __atomic_load_n(&shm->active_slot, __ATOMIC_ACQUIRE) % SHM3_NSLOTS;
+        const sdr_shm3_slot_t *sl = &shm->slot[sidx];
+        uint32_t gen0 = __atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE);
+        uint32_t sw = sl->w, sh = sl->h, sstride = sl->stride, sfmt = sl->fmt;
+        if (sw == 0 || sh == 0 || sw > SHM3_MAX_W || sh > SHM3_MAX_H) continue;
+
+        resample_shm3_to_640x360(shm->pixels[sidx], sw, sh, sstride, shm->ovl,
+                                 ic.aspect_16_9, (sfmt & SHM3_FMT_UI), work_canvas);
+        uint32_t gen1 = __atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE);
+        if (gen1 != gen0) continue; /* slot recycled under us */
+
+        if (ic.show_osd) {
+            char osd[96];
+            snprintf(osd, sizeof osd, "N3 %c%d %uMHZ | RSSI %dDB | %.1f FPS | %s | OK:MENU",
+                     k_band_names[ic.band_idx], ic.ch_idx + 1,
+                     shm->freq_mhz, shm->signal_db, cur_fps,
+                     ic.fast_bw ? "BW" : "CLR");
+            draw_osd_banner(work_canvas, osd);
         }
+        if (ic.menu_open) {
+            draw_quick_menu(work_canvas, ic.menu_cursor, ic.band_idx, ic.ch_idx,
+                            ic.std_mode, ic.fast_bw, ic.aspect_16_9, ic.show_osd);
+        }
+        upscale_3x(work_canvas, (uint32_t *)ion_va[slot]);
         disp_push(disp_inst, plane, desc[slot]);
         slot ^= 1;
         frames++;
@@ -680,8 +785,8 @@ int main(int argc, char **argv)
         if (duration_sec > 0 && (now - t_start) >= (uint64_t)duration_sec * 1000000ULL) break;
         if (now - t_report >= 2000000ULL) {
             cur_fps = (double)frames * 1e6 / (double)(now - t_start);
-            fprintf(stderr, "shm: frames=%u fps=%.1f freq=%uMHz rssi=%ddB hsync=%u%% mode=%u\n",
-                    frames, cur_fps, shm->freq_mhz, shm->signal_db, shm->hsync_score, shm->mode);
+            fprintf(stderr, "shm3: frames=%u fps=%.1f %ux%u freq=%uMHz rssi=%ddB hsync=%u%% mode=%u\n",
+                    frames, cur_fps, sw, sh, shm->freq_mhz, shm->signal_db, shm->hsync_score, shm->mode);
             t_report = now;
         }
     }

@@ -2,6 +2,24 @@
 
 All notable changes to **OpenN3Display** are documented in this file.
 
+## [0.3.0] — AnalG3N v10 Color CVBS Comb-Filter Upgrade, Expanded On-Screen Menu & Support Bundle Export
+
+### Added & Upgraded
+- **AnalG3N v10 (`a6c8616`, MIT) CVBS Decoder (`device/prebuilt/analog/s2_sdr_daemon`):**
+  - Rebuilt `s2_sdr_daemon` with the new `sdr/cvbs/` pipeline: **3-line adaptive comb filter with burst-referenced chroma** (eliminating diagonal chroma-carrier scanlines on live NTSC/PAL Betaflight VTX feeds), least-squares H-sync line-lock, windowed-sinc 640-px resampling, temporal noise reduction, scene-cut-aware concealment, and FP16 NEON acceleration.
+  - Expanded NTSC 15.36 MSPS decode window (`FM_FIELD_NTSC_B = 278528 B`) to recover the bottom ~11.7 picture lines.
+  - Upgraded IPC to **SHM v3 (`sdr_shm3_t`, magic `"3MHS"`, 3 rotating slots)** in `device/analog-sdr/n3_analog_disp.c` with native `640×480` NTSC / `640×576` PAL / `4:3` vs `16:9` resampling and bottom-left OSD placement (no overlap with top Betaflight OSD).
+- **Expanded 9-Row 2-Button On-Screen Analog Settings Menu (`n3_analog_disp.c`):**
+  - Added live toggles for **`STANDARD`** (`AUTO / NTSC / PAL`), **`VIDEO MODE`** (`QUALITY COLOR / FAST B/W`), and **`ASPECT`** (`4:3 / 16:9`) alongside `BAND`, `CHANNEL`, `AUTO SCAN`, `OSD BANNER`, `EXIT TO O4`, and `CLOSE MENU`.
+- **Auto-Saved Rotating PC Logs & 1-Click `Export Support Bundle (.zip)` (`src/openn3display/diagnostics.py`):**
+  - Every GUI session log line is automatically appended to `~/.openn3display/openn3display.log` (size-rotated at 2 MiB to `.1`).
+  - Added **`Export Support Bundle (.zip)`** and **`Open Log Folder`** buttons on the **Logs** tab — bundles PC logs, `settings.json`, system snapshot, and (if goggles are connected) all on-goggles `/data/local/tmp/odji/*.log` & `/data/dji/glasses_menu.log` into one ZIP for easy issue reporting.
+
+### Fixed
+- Fixed SELinux `Permission denied` on `/vendor/odji_die_probe` when launching Analog from the PC app (`u:r:su:s0` now runs `/data/dji/analog/*` while cold-boot `start_dji_system` / `dji_services` runs `/vendor/odji_*`).
+
+---
+
 ## [0.2.1] — Cold-Boot PC Streaming & Analog Menu Coexistence Fix
 
 ### Fixed
