@@ -2,6 +2,13 @@
 
 All notable changes to **OpenN3Display** are documented in this file.
 
+## [0.2.1] — Cold-Boot PC Streaming & Analog Menu Coexistence Fix
+
+### Fixed
+- Fixed `Timed out after 15s waiting for init.svc.dji_glasses==stopped` when starting PC Streaming after a cold boot with the persistent `Settings → Analog` menu active (`n3_menu_supervisor.sh` now handles `glasses_stop`/`glasses_start` directly in cold-boot mode, and `DeviceController.stop_stock_ui()` escalates cleanly via `dji_services` if a custom `dji_glasses` still holds `0x1c00`).
+
+---
+
 ## [0.2.0] — Native 5.8 GHz Sparrow2 Analog FPV, DJI `Settings → Analog` Menu & Architecture Hardening
 
 ### Added
