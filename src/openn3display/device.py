@@ -284,17 +284,19 @@ class DeviceController:
         return True, f"Synced {DEVICE_LAUNCHER} ({want[:12]})"
 
     def stop_stock_ui(self, timeout_sec: float = 15.0) -> tuple[bool, str]:
-        """Sequencing fix: setprop 0 (+ signal menu helper if active) -> poll stopped & 0x1c00==0 -> sleep 1s -> clear lock/arm."""
+        """Sequencing fix: setprop 0 (+ signal menu helper/supervisor if active) -> poll stopped & 0x1c00==0 -> sleep 1s -> clear lock/arm."""
         self._log("Stopping stock goggle UI (setprop dji.glasses_service 0)...")
         r = self.shell(
             "setprop dji.glasses_service 0; "
-            "[ -f /data/local/tmp/odji/menu_helper.pid ] && echo 1 > /data/local/tmp/odji/glasses_stop; true"
+            "([ -f /data/local/tmp/odji/menu_helper.pid ] || [ -f /data/local/tmp/odji/menu_supervisor.pid ]) && "
+            "echo 1 > /data/local/tmp/odji/glasses_stop; true"
         )
         if r.returncode != 0:
             return False, f"setprop 0 failed: {r.stderr or r.stdout}"
 
         t0 = time.monotonic()
         stopped = False
+        escalated_dji = False
         while time.monotonic() - t0 < timeout_sec:
             st = self.shell("getprop init.svc.dji_glasses").stdout.strip()
             mb = self.shell("grep -c 0x1c00 /proc/net/unix 2>/dev/null").stdout.strip()
@@ -302,6 +304,11 @@ class DeviceController:
                 stopped = True
                 self._log(f"init.svc.dji_glasses=stopped in {time.monotonic() - t0:.2f}s")
                 break
+            # If init stopped but a custom LD_PRELOAD dji_glasses still holds 0x1c00 after 2.5s, stop it via dji_services
+            if st == "stopped" and not escalated_dji and (time.monotonic() - t0) >= 2.5:
+                escalated_dji = True
+                self._log("Stopping custom menu dji_glasses instance via dji_services...")
+                self.run_in_dji_services("pkill -x dji_glasses 2>/dev/null; killall dji_glasses 2>/dev/null")
             time.sleep(0.25)
 
         if not stopped:

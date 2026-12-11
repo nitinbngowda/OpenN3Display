@@ -81,8 +81,8 @@ stop_daemons() {
 
 wait_glasses_stopped() {
     setprop dji.glasses_service 0
-    # If custom LD_PRELOAD dji_glasses is running in u:r:dji_services:s0, signal helper to stop it cleanly
-    if [ -f "$RUN_DIR/menu_helper.pid" ]; then
+    # If custom LD_PRELOAD dji_glasses is running (via helper or cold-boot supervisor), signal stop!
+    if [ -f "$RUN_DIR/menu_helper.pid" ] || [ -f "$RUN_DIR/menu_supervisor.pid" ]; then
         echo 1 > "$RUN_DIR/glasses_stop"
     fi
     pkill -x dji_glasses 2>/dev/null || true
@@ -108,9 +108,9 @@ ensure_sparrow2_hook() {
 }
 
 restore_glasses_ui() {
-    if [ -f "$RUN_DIR/menu_helper.pid" ] && [ -f /vendor/mod_n3_menu.so ] && [ ! -f "$RUN_DIR/no_menu" ]; then
+    if ([ -f "$RUN_DIR/menu_helper.pid" ] || [ -f "$RUN_DIR/menu_supervisor.pid" ]) && [ -f /vendor/mod_n3_menu.so ] && [ ! -f "$RUN_DIR/no_menu" ]; then
         echo 1 > "$RUN_DIR/glasses_start"
-        # Verify helper actually brought dji_glasses back; if helper PID was stale, fall back to stock UI!
+        # Verify helper/supervisor actually brought dji_glasses back; if PID was stale, fall back to stock UI!
         i=0
         while [ "$i" -lt 15 ]; do
             [ "$(grep -c 0x1c00 /proc/net/unix 2>/dev/null)" != "0" ] && return 0

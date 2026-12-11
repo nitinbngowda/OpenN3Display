@@ -116,6 +116,18 @@ esac
 
 # Main trigger watch loop (~0% CPU)
 while true; do
+    # When running in start_dji_system (cold boot, no separate helper), handle glasses_stop/start directly!
+    if [ ! -f "$RUN_DIR/menu_helper.pid" ]; then
+        if [ -f "$CMD_STOP" ]; then
+            rm -f "$CMD_STOP"
+            log "Cold-boot supervisor: stopping dji_glasses cleanly..."
+            stop_glasses_clean
+        elif [ -f "$CMD_START" ]; then
+            rm -f "$CMD_START"
+            log "Cold-boot supervisor: launching dji_glasses with Settings > Analog menu..."
+            launch_glasses_with_menu
+        fi
+    fi
     if [ -f "$TRIGGER" ]; then
         line="$(cat "$TRIGGER" 2>/dev/null)"
         rm -f "$TRIGGER"
