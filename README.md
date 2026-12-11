@@ -67,7 +67,7 @@ flowchart LR
 
 ### Option B — Run from Source
 ```powershell
-git clone https://github.com/<your-username>/OpenN3Display.git
+git clone https://github.com/nitinbngowda/OpenN3Display.git
 cd OpenN3Display
 python -m pip install -r requirements.txt
 python -m pip install -e .
