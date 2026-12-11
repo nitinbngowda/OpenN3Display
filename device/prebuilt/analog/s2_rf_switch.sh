@@ -18,24 +18,42 @@
 ODJI_DIR="/data/local/tmp/odji"
 ANALOG_HOME="/data/dji/analog"
 VENDOR_ODJI="/vendor/odji"
-if [ -x "/vendor/odji_die_probe" ]; then
-    DIE_PROBE="/vendor/odji_die_probe"
-elif [ -x "$VENDOR_ODJI/die_probe" ]; then
-    DIE_PROBE="$VENDOR_ODJI/die_probe"
-elif [ -x "$ANALOG_HOME/die_probe" ]; then
-    DIE_PROBE="$ANALOG_HOME/die_probe"
-else
-    DIE_PROBE="/data/local/tmp/die_probe"
-fi
-if [ -x "/vendor/odji_s2_usb3_ctl" ]; then
-    USB3_CTL="/vendor/odji_s2_usb3_ctl"
-elif [ -x "$VENDOR_ODJI/s2_usb3_ctl" ]; then
-    USB3_CTL="$VENDOR_ODJI/s2_usb3_ctl"
-elif [ -x "$ANALOG_HOME/s2_usb3_ctl" ]; then
-    USB3_CTL="$ANALOG_HOME/s2_usb3_ctl"
-else
-    USB3_CTL="/data/local/tmp/s2_usb3_ctl"
-fi
+CUR_CTX="$(cat /proc/self/attr/current 2>/dev/null || true)"
+case "$CUR_CTX" in
+    *":su:"*)
+        # In u:r:su:s0 (PC App / ADB shell), execute from /data/dji/analog (su is denied execute_no_trans on vendor_file)
+        if [ -x "$ANALOG_HOME/die_probe" ]; then
+            DIE_PROBE="$ANALOG_HOME/die_probe"
+        else
+            DIE_PROBE="/data/local/tmp/die_probe"
+        fi
+        if [ -x "$ANALOG_HOME/s2_usb3_ctl" ]; then
+            USB3_CTL="$ANALOG_HOME/s2_usb3_ctl"
+        else
+            USB3_CTL="/data/local/tmp/s2_usb3_ctl"
+        fi
+        ;;
+    *)
+        if [ -x "/vendor/odji_die_probe" ]; then
+            DIE_PROBE="/vendor/odji_die_probe"
+        elif [ -x "$VENDOR_ODJI/die_probe" ]; then
+            DIE_PROBE="$VENDOR_ODJI/die_probe"
+        elif [ -x "$ANALOG_HOME/die_probe" ]; then
+            DIE_PROBE="$ANALOG_HOME/die_probe"
+        else
+            DIE_PROBE="/data/local/tmp/die_probe"
+        fi
+        if [ -x "/vendor/odji_s2_usb3_ctl" ]; then
+            USB3_CTL="/vendor/odji_s2_usb3_ctl"
+        elif [ -x "$VENDOR_ODJI/s2_usb3_ctl" ]; then
+            USB3_CTL="$VENDOR_ODJI/s2_usb3_ctl"
+        elif [ -x "$ANALOG_HOME/s2_usb3_ctl" ]; then
+            USB3_CTL="$ANALOG_HOME/s2_usb3_ctl"
+        else
+            USB3_CTL="/data/local/tmp/s2_usb3_ctl"
+        fi
+        ;;
+esac
 POPUP_FILE="/data/local/tmp/odji/rf-popup.txt"
 POPUP_TMP="/data/local/tmp/odji/rf-popup.tmp"
 UART_LOG="/data/local/tmp/odji/lk-uart.log"

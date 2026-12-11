@@ -16,25 +16,39 @@ ANALOG_HOME="/data/dji/analog"
 RUN_DIR="/data/local/tmp/odji"
 mkdir -p "$RUN_DIR" 2>/dev/null
 
-# Prefer flat /vendor/odji_* (vendor_file SELinux label, executable by start_dji_system on cold boot)
-# and fall back to /data/dji/analog (zero-/vendor-write PC-tethered su mode).
-if [ -x "/vendor/odji_n3_analog_disp" ]; then
-    DISP_BIN="/vendor/odji_n3_analog_disp"
-else
-    DISP_BIN="$ANALOG_HOME/n3_analog_disp"
-fi
-if [ -x "/vendor/odji_s2_sdr_daemon" ]; then
-    DAEMON_BIN="/vendor/odji_s2_sdr_daemon"
-else
-    DAEMON_BIN="$ANALOG_HOME/s2_sdr_daemon"
-fi
-if [ -x "/vendor/odji_s2_usb3_ctl" ]; then
-    USB3_CTL="/vendor/odji_s2_usb3_ctl"
-elif [ -x "$ANALOG_HOME/s2_usb3_ctl" ]; then
-    USB3_CTL="$ANALOG_HOME/s2_usb3_ctl"
-else
-    USB3_CTL="/data/local/tmp/s2_usb3_ctl"
-fi
+# In u:r:su:s0 (PC App / ADB shell), execute from /data/dji/analog (su is denied execute_no_trans on vendor_file).
+# In u:r:start_dji_system:s0 / u:r:dji_services:s0 (cold boot), prefer flat /vendor/odji_* (vendor_file).
+CUR_CTX="$(cat /proc/self/attr/current 2>/dev/null || true)"
+case "$CUR_CTX" in
+    *":su:"*)
+        DISP_BIN="$ANALOG_HOME/n3_analog_disp"
+        DAEMON_BIN="$ANALOG_HOME/s2_sdr_daemon"
+        if [ -x "$ANALOG_HOME/s2_usb3_ctl" ]; then
+            USB3_CTL="$ANALOG_HOME/s2_usb3_ctl"
+        else
+            USB3_CTL="/data/local/tmp/s2_usb3_ctl"
+        fi
+        ;;
+    *)
+        if [ -x "/vendor/odji_n3_analog_disp" ]; then
+            DISP_BIN="/vendor/odji_n3_analog_disp"
+        else
+            DISP_BIN="$ANALOG_HOME/n3_analog_disp"
+        fi
+        if [ -x "/vendor/odji_s2_sdr_daemon" ]; then
+            DAEMON_BIN="/vendor/odji_s2_sdr_daemon"
+        else
+            DAEMON_BIN="$ANALOG_HOME/s2_sdr_daemon"
+        fi
+        if [ -x "/vendor/odji_s2_usb3_ctl" ]; then
+            USB3_CTL="/vendor/odji_s2_usb3_ctl"
+        elif [ -x "$ANALOG_HOME/s2_usb3_ctl" ]; then
+            USB3_CTL="$ANALOG_HOME/s2_usb3_ctl"
+        else
+            USB3_CTL="/data/local/tmp/s2_usb3_ctl"
+        fi
+        ;;
+esac
 
 # Always keep runtime copies in sync with /data/dji/analog (overwrites stale upgrades)
 sync_runtime() {
