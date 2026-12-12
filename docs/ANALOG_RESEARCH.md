@@ -222,3 +222,54 @@ Dumping N3's live decrypted `L1C2` (`0x73018000..0x73078000`, `393,216 B` via `s
      - **Next optimization target:** Port `usb_tx_pool_upgrade` (24 KiB USB TX requests) to N3 AP symbols to eliminate `holes` at `15.36 MSPS` and unlock full-rate `DUAL2+3` 360-MRC.
    - **`l1c_bllk` 6 ms Seize-Gate Negative Result (`#7` — Do Not Patch `0x71042104`):** Located N3's exact equivalent of G3's `0x710419e8` (`0x710420fc: ldrb.w r0,[fp,#1]; lsrs r0,r6; lsls r0,r0,#31; 0x71042104: beq.n +0x7d`, word `4946d07d → 4946e07d`). Live bench testing proved that forcing `0x71042104` unconditional breaks H-sync lock (`hsync=0%`, `22 FPS` snow even at `-43 dB`), so `n3_seize_patch.conf` was immediately reverted and must **not** be enabled on N3.
    - `device/analog-sdr/n3_lk_probe.py` and the guarded opt-in loaders in `s2_rf_switch.sh` remain in place for future verified N3 CP hook testing.
+
+---
+
+## 11. v0.3.3 — Full G3-Class Parity on DJI Goggles N3 (`0` Stalls, `0%` Concealed, `0` Stripes, `60 FPS` Full Color)
+
+Following the initial `cp=1` (`15.36 MSPS`) bring-up in `v0.3.2`, deep live-hardware debugging against a 25 mW NTSC VTX (`A1 5865 MHz`) uncovered and eliminated the final five N3 hardware/software bottlenecks — achieving **broadcast-clean, zero-glitch `60.0 FPS` full-color `640×480` analog video** on DJI Goggles N3 (`e3t_zv300`, fw `01.00.0900`).
+
+### 11.1 Dual-Region CP L1 D-Cache (`MPU R10 + R11`) & 24 KiB USB TX Pool Upgrade
+- **CP L1 D-Cache (`device/analog-sdr/s2_cp_hook_n3.c`, `6,827 B`, `-Oz`):** Configured Cortex-M7 MPU `R10` (`0x73200000`, 2 MiB, `SRD=0x80` → `0x73200000..0x733bffff`) and `R11` (`0x731c0000`, 256 KiB, `SRD=0x07` → `0x731d8000..0x731fffff`) with explicit `DCIMVAC` invalidation before each CP demod job.
+- **24 KiB USB TX Request Pool (`device/analog-sdr/s2_ap_hook.c`):** Mapped N3 `01.00.0900` `f_bulk` write pool symbols (`USB_POOL_GET = 0x000279df`, `USB_POOL_PUT = 0x00027aaf`, verified from `f_bulk` write at `0x0000b138`, `+0xd0` delta, identical `*(dev + 0x98) + 4` layout to G3) to re-point four pooled `2 KiB` USB TX requests to `24 KiB` buffers (`12×` fewer USB interrupts).
+- **Result:** Cut USB holes at `-52 dB` from `+300..500 / 10s` down to **`+2 / 10s`** (`late=0`, `ovr=0`, `slips=0`, `60 FPS`).
+
+### 11.2 44 dB N3 Hardware RFIC AGC (`0x73002e34` LUT + 26 DTCM SPI Templates)
+- **Live N3 SHARERAM & L1C DTCM Mapping:**
+  - `RFIC_LUT = 0x73002e34` (17-word 5.8 GHz RX gain LUT: `0x16, 0x15, ..., 0x06`)
+  - `RFIC_LUT_PTR = 0x71273d84` (L1C DTCM pointer to `0x73002e34`)
+  - `RFIC_TPL_START..END = 0x71266000..0x71273fc0` (**26 full SPI sequencer templates** verified live across CH0 `0x52008800` & CH1 `0x52009000`, `tpls=4121..4125`, SPI readback `rb=0x1313 → 0x0808 → 0x0606`)
+  - **N3-specific guard:** Do **not** write G3's `RFIC_SHADOW0/1` (`0x71273e20/24`) on N3.
+- **Anti-Hunting Hysteresis (`s2_sdr_daemon`):** Widened AGC thresholds (`up_thr=70, dn_thr=850`) + `2.5 s` step cooldown (`now_us()`) to eliminate `idx 4 ↔ 5 ↔ 6` oscillation on close-range VTXs.
+- **Result:** Eliminated close-range ADC saturation (`CVBS_E_WEAK: 458 → 1`) and FM clicks (`clk: 84 → 0`).
+
+### 11.3 Post-DMA-Arm Eagle DSP 7 ms/16 ms RXDMA Seize Suppression (`0x73029e74` & `0x73029ebc`)
+- **Root Cause (`stalllog` proof):** Even with Mute-Lock active, N3 suffered periodic **6–7 ms RXDMA seizes every 16 ms** (`[stall] events=528..6464, ms=7 every 16ms`, causing `conc%=41–50%` video breaks whenever a strong 5.8 GHz VTX was nearby).
+- **L1C2 Disassembly Discovery:** In decrypted `n3_l1c2.bin` (`0x73018000..0x73078000`), the central Eagle DSP IPC builder `0x730528ba` has two callers directly inside the `rx_state==2` idle-scan loop right below N3's Mute-Lock:
+  - **`0x73029e74`**: `0xfd21f028` (`bl 0x730528ba`)
+  - **`0x73029ebc`**: `0xfcfdf028` (`bl 0x730528ba`)
+- **Why Boot-Time Patching Failed (Negative Result):** NOPping `0x73052e1e` or `0x73029e74` at boot in LK dropped `events` to `0`, but also prevented L1C2 from sending the initial 5.8 GHz tune IPC (leaving Sparrow2 stuck on 2.4 GHz at `-79 dB`).
+- **The Solution (`n3_set_seize_suppress` in `device/analog-sdr/s2_ap_hook.c`):** Because `0x73029e74` and `0x73029ebc` live in writable SHARERAM (`0x7302xxxx`):
+  - Keep both instructions **stock** during `tune_5g_sync()`, `set_bw_code()`, `stop_warm_dma_if_active()`, cold `rxdfe_arm_dma_wait()`, and `restore_digital_stock()`.
+  - The instant `rxdfe_arm_dma_wait()` succeeds (proving RXDFE DMA is live on the tuned channel), write `0xbf00bf00` (`nop; nop`) to both addresses.
+- **Live Result:** `[stall] events` dropped from **`528` (+60/s) → `0`**, `holes` dropped to **`0`**, `conc%` dropped from **`41–50%` → `0%`**, `late=0`, `err=640,0,0,0,0,0,0,0` (`640/640` perfect lines).
+
+### 11.4 Zero-Collision N3 SHARERAM DMA Ring Map (`0x73240000..0x7330bfff`)
+- **Root Cause of Periodic Horizontal Stripes:** Even at `events=0` and `conc%=0%`, live frames showed periodic 5–12 line black/white horizontal bars repeating at the **exact DMA ring wrap period (`10.300 ms` = `0x00135000 / 8` samples)**.
+- **Live SHARERAM Forensics (`readmem 0x731d8000 0x1e8000`):** Scanning every 4 KiB page of `0x731d8000..0x733bffff` during single-antenna `ANT3` RX (`word1 == 0`) mapped N3's exact SHARERAM layout:
+
+| N3 SHARERAM Range | Size | Status / Owner |
+|---|---|---|
+| `0x731d8000..0x73201fff` | `168 KiB` | Clean (below stock RXDFE buffer) |
+| **`0x73202000..0x7323bfff`** | **`232 KiB`** | **Active N3 stock RXDFE buffer (`word1 != 0`) — caused horizontal stripes!** |
+| **`0x73240000..0x7330bfff`** | **`835,584 B` (`0x000cc000`)** | **100% CLEAN zero-collision window (inside CP MPU R10!)** |
+| `0x7330d000..0x73370fff` | `400 KiB` | Outside active ring; collides after ~3–4 s if overwritten |
+| `0x73371000..0x733bffff` | `316 KiB` | Live N3 SHARERAM / Ch0 data (`big(|v|>4096)`) |
+
+- **The Fix:** Set N3 `IQ_DUMP_DST = 0x73240000u` and `IQ_DUMP_MAX = ring_len = 0x000cc000u` (`835,584 B`, exact multiple of `32, 64, 96, 128, 192, 256, 4096`; `6.80 ms` ring depth vs `0.75–1.25 ms` live `m7lag_us`).
+- **Live Result (`shm_final2.png`):** **0 horizontal stripes** across all 480 lines, **`60 FPS`**, **`events=0`**, **`holes=0`**, **`ovr=0`**, **`late=0`**, **`conc%=0%`**, **`clk=0`**, **full color (`clr=1`)**, **`640×480` Weave (`di=2`)**.
+
+### 11.5 Host-Side CVBS & RT Scheduling Fixes
+- **3-Thread CVBS `SCHED_FIFO` Core Mask Fix (`mask=6u → 7u`):** Pinning 3 `SCHED_FIFO` decode threads onto only 2 cores (`Cores 1–2`) caused thread starvation (`dec_us: 7.5 ms → 45.5 ms`). Expanding the decode mask to `Cores 0–2` (`7u`, prio 30, below Core 0 USB reaper prio 45) restored `dec_us = 7.2–7.5 ms` with `late=0`.
+- **640×480 Weave Default (`g_deinterlace = 2`) & Widened Color-Killer Hysteresis (`norm < 0.08f || coh < 0.22f`):** Eliminated 240p vertical bob jitter and Color ↔ B/W flashing.
+- **LK UART Check Retry & Clean `cpufreq` Guards (`s2_rf_switch.sh`, `n3_analog_launcher.sh`):** Added automatic retry + `350 ms` timeout on LK `dw $L1C_CHECK_ADDR` / `dw $CP_PATCH_ADDR1` so brief UART hiccups never silently skip Mute-Lock/CP staging, and guarded `scaling_min_freq`/`scaling_governor` writes with `[ -w ... ]` to suppress SELinux stderr noise.

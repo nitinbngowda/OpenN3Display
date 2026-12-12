@@ -394,7 +394,11 @@ cmd_setup() {
 
     # Expand L1C calibrated Band 4 in volatile RAM to 5470.5-5969.5 MHz (RX only)
     popup_set "SETUP" "80" "SETTING UP ANALOG RF..." "EXPANDING 5.8 GHZ ANALOG RX BAND"
-    pre_l1c="$(lk_send_cmd "dw $L1C_CHECK_ADDR 4" 250000)"
+    pre_l1c="$(lk_send_cmd "dw $L1C_CHECK_ADDR 4" 350000)"
+    if ! printf '%s' "$pre_l1c" | grep -qi "0a8009eb"; then
+        lk_sync_prompt >/dev/null 2>&1 || true
+        pre_l1c="$(lk_send_cmd "dw $L1C_CHECK_ADDR 4" 350000)"
+    fi
     if printf '%s' "$pre_l1c" | grep -qi "0a8009eb"; then
         if [ "$prod" = "e3t_zv902" ]; then
             lk_send_cmd "mw 0x71047078 0x00000000" 60000 >/dev/null
@@ -454,7 +458,11 @@ cmd_setup() {
                 . "$ANALOG_HOME/n3_cp_offsets.conf"
                 cp_sz="$(stat -c %s "$N3_CP_BIN" 2>/dev/null || echo 0)"
                 if [ -n "$CP_HOOK_LOAD" ] && [ -n "$CP_PATCH_ADDR1" ] && [ -n "$CP_ORIG_WORD1" ] && [ -n "$CP_PATCH_WORD1" ] && [ "$cp_sz" -ge 128 ] && [ "$cp_sz" -le 6912 ]; then
-                    pre_cp="$(lk_send_cmd "dw $CP_PATCH_ADDR1 8" 200000)"
+                    pre_cp="$(lk_send_cmd "dw $CP_PATCH_ADDR1 8" 300000)"
+                    if ! printf '%s' "$pre_cp" | grep -qi "$CP_ORIG_WORD1"; then
+                        lk_sync_prompt >/dev/null 2>&1 || true
+                        pre_cp="$(lk_send_cmd "dw $CP_PATCH_ADDR1 8" 300000)"
+                    fi
                     cp_ok=0
                     if printf '%s' "$pre_cp" | grep -qi "$CP_ORIG_WORD1"; then
                         if [ -z "$CP_PATCH_ADDR2" ] || printf '%s' "$pre_cp" | grep -qi "$CP_ORIG_WORD2"; then

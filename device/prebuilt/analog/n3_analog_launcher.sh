@@ -97,18 +97,24 @@ boost_cpu_dvfs() {
         printf '%s %s\n' "$ogov" "$omin" > "$RUN_DIR/cpu_dvfs.saved" 2>/dev/null || true
     fi
     omax="$(cat "$CPUFREQ_DIR/scaling_max_freq" 2>/dev/null || true)"
-    if [ -n "$omax" ]; then
-        echo "$omax" > "$CPUFREQ_DIR/scaling_min_freq" 2>/dev/null || true
+    if [ -n "$omax" ] && [ -w "$CPUFREQ_DIR/scaling_min_freq" ]; then
+        (echo "$omax" > "$CPUFREQ_DIR/scaling_min_freq") 2>/dev/null || true
     fi
-    echo "performance" > "$CPUFREQ_DIR/scaling_governor" 2>/dev/null || true
+    if [ -w "$CPUFREQ_DIR/scaling_governor" ]; then
+        (echo "performance" > "$CPUFREQ_DIR/scaling_governor") 2>/dev/null || true
+    fi
 }
 
 restore_cpu_dvfs() {
     [ -d "$CPUFREQ_DIR" ] || return 0
     if [ -f "$RUN_DIR/cpu_dvfs.saved" ]; then
         read ogov omin < "$RUN_DIR/cpu_dvfs.saved" 2>/dev/null || true
-        [ -n "$ogov" ] && echo "$ogov" > "$CPUFREQ_DIR/scaling_governor" 2>/dev/null || true
-        [ -n "$omin" ] && echo "$omin" > "$CPUFREQ_DIR/scaling_min_freq" 2>/dev/null || true
+        if [ -n "$ogov" ] && [ -w "$CPUFREQ_DIR/scaling_governor" ]; then
+            (echo "$ogov" > "$CPUFREQ_DIR/scaling_governor") 2>/dev/null || true
+        fi
+        if [ -n "$omin" ] && [ -w "$CPUFREQ_DIR/scaling_min_freq" ]; then
+            (echo "$omin" > "$CPUFREQ_DIR/scaling_min_freq") 2>/dev/null || true
+        fi
         rm -f "$RUN_DIR/cpu_dvfs.saved"
     fi
 }

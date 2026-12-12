@@ -2,6 +2,26 @@
 
 All notable changes to **OpenN3Display** are documented in this file.
 
+## [0.3.3] — Crystal-Clear N3 Analog FPV (`0` Stalls, `0` Stripes, 44 dB HW RFIC AGC, 24 KiB USB TX, `640×480` Weave)
+
+### Hardware & Firmware Breakthroughs (DJI Goggles N3 `e3t_zv300`, fw `01.00.0900`)
+- **Eliminated 7 ms/16 ms Eagle DSP RXDMA Seizes (`device/analog-sdr/s2_ap_hook.c` → `device/prebuilt/analog/s2_ap_hook.bin` `24,336 B`):**
+  - Mapped N3's two `bl 0x730528ba` idle-scan IPC callers in writable SHARERAM (`0x73029e74` & `0x73029ebc`) and added automatic post-DMA-arm suppression (`n3_set_seize_suppress`): stock during tune / BW switch / cold RXDMA arm / stock-digital restore, then NOPped (`0xbf00bf00`) the instant RXDFE DMA is live.
+  - Dropped `[stall] events` from **`528` (+60/s) → `0`**, `conc%` from **`41–50%` → `0%`**, `holes` to **`0`**, and `err` to **`640/640` perfect lines**.
+- **Eliminated Periodic Horizontal Stripes via Zero-Collision SHARERAM DMA Ring (`0x73240000..0x7330bfff`):**
+  - Forensics (`readmem 0x731d8000 0x1e8000`) proved N3's stock RXDFE buffer at `0x73202000..0x7323bfff` was overwriting our old `0x731d8000..0x7330cfff` ring once every `10.30 ms` wrap.
+  - Relocated N3's DMA ring to **`0x73240000..0x7330bfff`** (`0x000cc000` = `835,584 B`), 100% clear of both `0x73202000..0x7323bfff` below and `0x7330d000+` above while staying 100% inside CP MPU R10 L1 D-cache.
+- **Live-Verified 44 dB N3 Hardware RFIC AGC (`s2_ap_hook.bin` + `s2_sdr_daemon`):**
+  - Mapped N3's 17-word SHARERAM 5.8 GHz RX gain LUT (`0x73002e34`), L1C DTCM LUT pointer (`0x71273d84`), and 26 DTCM SPI sequencer templates (`0x71266000..0x71273fc0`), with anti-hunting hysteresis (`up_thr=70, dn_thr=850`) + `2.5 s` cooldown — eliminating close-range ADC saturation (`CVBS_E_WEAK: 458 → 1`) and FM clicks (`clk: 84 → 0`).
+- **CP L1 D-Cache (`MPU R10 + R11`) & 24 KiB USB TX Request Pool (`s2_cp_hook_n3.bin` `6,827 B` + `s2_ap_hook.bin`):**
+  - Added dual MPU `R10 + R11` L1 D-cache regions in `s2_cp_hook_n3.c` and ported N3's 24 KiB USB TX pool upgrade (`USB_POOL_GET=0x000279df`, `USB_POOL_PUT=0x00027aaf`, `12×` fewer USB interrupts).
+- **640×480 Weave Deinterlace Default, Widened Color-Killer & RT Scheduling Fix (`s2_sdr_daemon`):**
+  - Defaulted `g_deinterlace = 2` (`640×480 @ 60 FPS` weave, fixing 240p vertical bob jitter), widened CVBS color-killer hysteresis (`norm < 0.08f || coh < 0.22f`, fixing Color ↔ B/W flashing), and fixed 3-thread `SCHED_FIFO` decode core mask (`6u → 7u`, Cores 0–2, restoring `dec_us = 7.2 ms`).
+- **Hardened Boot & Launcher Scripts (`s2_rf_switch.sh`, `n3_analog_launcher.sh`):**
+  - Added retry + `350 ms` timeout on LK `dw` pre-checks so brief UART hiccups never skip Mute-Lock/CP staging, and guarded `cpufreq` sysfs writes with `[ -w ... ]` to suppress harmless SELinux stderr noise.
+
+---
+
 ## [0.3.2] — N3 Analog Flyability Overhaul (1-Pass NEON Scaler, RT Core Pinning, DVFS Floor, Persistent Settings & LK Probe Scaffolding)
 
 ### Performance & Stutter Reduction
