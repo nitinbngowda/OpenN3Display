@@ -97,6 +97,9 @@ def decode_thumb2_bw(src_addr: int, word: int) -> int:
     return src_addr + 4 + imm25
 
 
+MAX_LK_DUMP_SPAN_BYTES = 16 * 1024 * 1024  # 16 MiB cap (Sparrow2 CP ITCM is 512 KiB, L1C < 1 MiB)
+
+
 def parse_lk_dw_text(text: str) -> tuple[int, bytes]:
     """Parse an LK ``dw <addr> <count>`` text dump into ``(base_addr, bytes)``."""
     words: dict[int, int] = {}
@@ -113,7 +116,13 @@ def parse_lk_dw_text(text: str) -> tuple[int, bytes]:
 
     base = min(words)
     end = max(words) + 4
-    buf = bytearray(end - base)
+    span = end - base
+    if span <= 0 or span > MAX_LK_DUMP_SPAN_BYTES:
+        raise ValueError(
+            f"LK dump address span {span:#x} bytes exceeds safety limit "
+            f"({MAX_LK_DUMP_SPAN_BYTES:#x} bytes; base={base:#010x}, end={end:#010x})"
+        )
+    buf = bytearray(span)
     for addr, val in words.items():
         struct.pack_into("<I", buf, addr - base, val)
     return base, bytes(buf)

@@ -56,6 +56,8 @@ def verify_vendor_backups(backup_dir: str) -> tuple[bool, str]:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     except Exception as exc:
         return False, f"Failed reading manifest.json: {exc}"
+    if not isinstance(manifest, dict):
+        return False, f"Invalid manifest.json: expected JSON object, got {type(manifest).__name__}"
 
     parts = manifest.get("partitions", manifest)
     checked: list[str] = []
@@ -72,8 +74,9 @@ def verify_vendor_backups(backup_dir: str) -> tuple[bool, str]:
                 if isinstance(entry, dict) and entry.get("name") == name:
                     expected = entry.get("sha256")
                     break
-        if not expected:
-            return False, f"No sha256 for '{name}' in manifest.json"
+        if not isinstance(expected, str) or not expected.strip():
+            return False, f"Invalid or missing sha256 for '{name}' in manifest.json"
+        expected = expected.strip()
         actual = file_sha256(img)
         if actual.lower() != expected.lower():
             return False, f"SHA-256 mismatch for {img.name}: expected {expected[:12]} got {actual[:12]}"
@@ -183,8 +186,11 @@ class ModManager:
             self._log(f"Streaming {dev_node} -> {tmp_img.name} (zero writes to goggles)...")
             flags = 0x08000000 if sys.platform == "win32" else 0  # CREATE_NO_WINDOW
             import subprocess
+            import threading
 
             proc: subprocess.Popen | None = None
+            watchdog: threading.Timer | None = None
+            timed_out = threading.Event()
             h = hashlib.sha256()
             total = 0
             err_b = b""
@@ -195,6 +201,18 @@ class ModManager:
                     stderr=subprocess.PIPE,
                     creationflags=flags,
                 )
+
+                def _abort_stalled(p: subprocess.Popen = proc) -> None:
+                    timed_out.set()
+                    try:
+                        p.kill()
+                    except Exception:
+                        pass
+
+                watchdog = threading.Timer(180.0, _abort_stalled)
+                watchdog.daemon = True
+                watchdog.start()
+
                 assert proc.stdout is not None
                 with tmp_img.open("wb") as f:
                     while True:
@@ -206,6 +224,8 @@ class ModManager:
                         total += len(chunk)
                     f.flush()
                 _, err_b = proc.communicate(timeout=30.0)
+                if timed_out.is_set():
+                    raise TimeoutError("dd stream timed out after 180s")
             except Exception as exc:
                 if proc is not None:
                     try:
@@ -219,6 +239,9 @@ class ModManager:
                 except OSError:
                     pass
                 return False, f"Backup stream interrupted for {name}: {exc}"
+            finally:
+                if watchdog is not None:
+                    watchdog.cancel()
 
             if proc.returncode != 0 or total == 0:
                 try:

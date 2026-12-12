@@ -88,6 +88,10 @@ def export_support_bundle(
     target_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     zip_path = target_dir / f"openn3display-support-{stamp}.zip"
+    suffix = 1
+    while zip_path.exists():
+        zip_path = target_dir / f"openn3display-support-{stamp}-{suffix}.zip"
+        suffix += 1
 
     pc_log = log_path or log_file_path()
     pc_log_bak = pc_log.with_name(pc_log.name + ".1")

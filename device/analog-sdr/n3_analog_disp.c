@@ -826,6 +826,10 @@ int main(int argc, char **argv)
             return 1;
         }
         desc[i] = calloc(1, FRM_DESC_SZ);
+        if (!desc[i]) {
+            fprintf(stderr, "calloc(FRM_DESC_SZ) [%d] failed\n", i);
+            return 1;
+        }
         PUT_PTR(desc[i], 0x20, ion_mem[i]);
         PUT_U32(desc[i], 0x28, DUSS_FMT_ARGB8888);
         PUT_U32(desc[i], 0x38, DISP_W);
@@ -846,6 +850,10 @@ int main(int argc, char **argv)
     }
 
     uint32_t *work_canvas = malloc(CANVAS_W * CANVAS_H * 4);
+    if (!work_canvas) {
+        fprintf(stderr, "malloc(work_canvas) failed\n");
+        return 1;
+    }
     uint64_t t_start = now_us();
     uint64_t t_report = t_start;
     uint32_t frames = 0;
@@ -930,6 +938,8 @@ int main(int argc, char **argv)
         const sdr_shm3_slot_t *sl = &shm->slot[sidx];
         uint32_t sw = sl->w, sh = sl->h, sstride = sl->stride, sfmt = sl->fmt;
         if (sw == 0 || sh == 0 || sw > SHM3_MAX_W || sh > SHM3_MAX_H) continue;
+        if (sstride < sw || sstride > SHM3_MAX_W) continue;
+        if ((uint64_t)sh * (uint64_t)sstride > (uint64_t)SHM3_MAX_W * (uint64_t)SHM3_MAX_H) continue;
 
         char osd[96];
         osd[0] = '\0';

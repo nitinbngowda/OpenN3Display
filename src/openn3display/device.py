@@ -693,21 +693,42 @@ class DeviceController:
         if state == "unsupported":
             return False, detail
 
+        expected_sha = "4ecaa95df3da3621486a043aef8b3050b8bafe7c901402871e816229ef82039b"
         zadig_exe = find_zadig()
-        if not zadig_exe:
+        if zadig_exe:
+            z_path = Path(zadig_exe)
+            got_sha = hashlib.sha256(z_path.read_bytes()).hexdigest().lower()
+            if got_sha != expected_sha:
+                return False, (
+                    f"Bundled Zadig SHA-256 mismatch at {z_path}: "
+                    f"expected {expected_sha[:12]}, got {got_sha[:12]}"
+                )
+        else:
             import urllib.request
 
-            expected_sha = "4ecaa95df3da3621486a043aef8b3050b8bafe7c901402871e816229ef82039b"
-            dst = Path(tempfile.gettempdir()) / "zadig-2.9.exe"
+            tools_dir = Path.home() / ".openn3display" / "tools"
+            tools_dir.mkdir(parents=True, exist_ok=True)
+            dst = tools_dir / "zadig-2.9.exe"
             if not dst.is_file() or hashlib.sha256(dst.read_bytes()).hexdigest().lower() != expected_sha:
                 self._log("Downloading official Zadig 2.9 (pbatard/libwdi v1.5.1)...")
                 url = "https://github.com/pbatard/libwdi/releases/download/v1.5.1/zadig-2.9.exe"
-                urllib.request.urlretrieve(url, dst)
-                got_sha = hashlib.sha256(dst.read_bytes()).hexdigest().lower()
-                if got_sha != expected_sha:
-                    dst.unlink(missing_ok=True)
-                    return False, f"Zadig SHA-256 mismatch: expected {expected_sha[:12]}, got {got_sha[:12]}"
+                tmp_dst = tools_dir / f".zadig-2.9.{os.getpid()}.tmp"
+                try:
+                    urllib.request.urlretrieve(url, tmp_dst)
+                    got_sha = hashlib.sha256(tmp_dst.read_bytes()).hexdigest().lower()
+                    if got_sha != expected_sha:
+                        tmp_dst.unlink(missing_ok=True)
+                        return False, f"Zadig SHA-256 mismatch: expected {expected_sha[:12]}, got {got_sha[:12]}"
+                    tmp_dst.replace(dst)
+                except Exception:
+                    tmp_dst.unlink(missing_ok=True)
+                    raise
             zadig_exe = str(dst)
+
+        # Re-verify SHA-256 immediately before elevated launch to minimize TOCTOU window
+        final_sha = hashlib.sha256(Path(zadig_exe).read_bytes()).hexdigest().lower()
+        if final_sha != expected_sha:
+            return False, f"Zadig SHA-256 verification failed right before launch: got {final_sha[:12]}"
 
         import ctypes
 

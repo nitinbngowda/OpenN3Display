@@ -12,6 +12,7 @@ The prebuilt **Portable Windows ZIP (`OpenN3Display-Portable-Windows-x64.zip`)**
 | **NVIDIA Video Codec SDK Header (`host/dxgi-nvenc-sender/nvEncodeAPI.h`)** | MIT | https://developer.nvidia.com/nvidia-video-codec-sdk |
 | **Khronos OpenMAX IL 1.1.2 Headers (`device/pc-display/include/OMX_*.h`)** | MIT / Khronos | https://www.khronos.org/openmax/ |
 | **OpenDJI portions (`device/pc-display/`, `device/api.h`, optional `opendji/`)** | MIT | https://github.com/open-dji/OpenDJI |
+| **Analog SDR ecosystem binaries (`device/prebuilt/analog/s2_sdr_daemon`, `s2_ap_hook.bin`, `s2_cp_hook_n3.bin`)** | GPL-3.0 (derived from `AnalG3N` / `OpenDJI` Sparrow2 SDR research; source in `device/analog-sdr/`) | https://github.com/open-dji/OpenDJI · https://github.com/AnalG3N |
 | **PyUSB & `libusb-package` / `libusb-1.0.dll`** | BSD-3-Clause / LGPL-2.1 | https://github.com/pyusb/pyusb · https://libusb.info |
 
 For full research citations and prior-art attributions, see `docs/REFERENCES.md`.

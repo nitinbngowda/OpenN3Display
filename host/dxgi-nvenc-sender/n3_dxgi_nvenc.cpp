@@ -912,8 +912,8 @@ bool parse_args(int argc, char** argv, Config& cfg) {
         }
     }
     return cfg.port >= 1 && cfg.port <= 65535 &&
-           cfg.width >= 320 && cfg.width <= 7680 && (cfg.width % 2) == 0 &&
-           cfg.height >= 240 && cfg.height <= 4320 && (cfg.height % 2) == 0 &&
+           cfg.width >= 320 && cfg.width <= 3840 && (cfg.width % 2) == 0 &&
+           cfg.height >= 240 && cfg.height <= 2160 && (cfg.height % 2) == 0 &&
            cfg.fps >= 15 && cfg.fps <= 240 &&
            cfg.bitrate >= 500000 && cfg.bitrate <= 100000000 &&
            cfg.gop >= 1 && cfg.gop <= 600 &&
@@ -1119,14 +1119,16 @@ int main(int argc, char** argv) {
             break;
         } else {
             pipe.update_pointer(fi);
-            ID3D11Texture2D* desk_tex = nullptr;
-            if (SUCCEEDED(desk_res->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&desk_tex))) && desk_tex) {
-                if (pipe.convert_to_enc_tex(desk_tex)) {
-                    have_frame = true;
+            if (desk_res) {
+                ID3D11Texture2D* desk_tex = nullptr;
+                if (SUCCEEDED(desk_res->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&desk_tex))) && desk_tex) {
+                    if (pipe.convert_to_enc_tex(desk_tex)) {
+                        have_frame = true;
+                    }
+                    desk_tex->Release();
                 }
-                desk_tex->Release();
+                desk_res->Release();
             }
-            desk_res->Release();
             pipe.dupl->ReleaseFrame();
             if (!have_frame) continue;
         }

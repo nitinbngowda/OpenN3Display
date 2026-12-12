@@ -203,22 +203,34 @@ class AnalogController:
             return False, f"Failed to stage mod_n3_menu.so: {(r_push.stderr or r_push.stdout).strip()}"
         self.dev.shell("chmod 755 /data/dji/.n3_menu_stage")
 
+        helper_bins = ("die_probe", "s2_usb3_ctl", "s2_sdr_daemon", "n3_analog_disp")
+        helper_md5s = {
+            b: hashlib.md5((bundled_analog_dir() / b).read_bytes()).hexdigest()
+            for b in helper_bins
+        }
+        copy_err = ""
         try:
             rw = self.dev.shell("mount -o remount,rw /vendor")
             if rw.returncode != 0:
                 self.dev.restore_stock_ui()
                 return False, f"Failed to remount /vendor rw: {(rw.stderr or rw.stdout).strip()}"
-            self.dev.run_in_dji_services(
+            rc_so, err_so = self.dev.run_in_dji_services(
                 "cp /data/dji/.n3_menu_stage /vendor/.mod_n3_menu.so.tmp && sync && "
                 f"mv -f /vendor/.mod_n3_menu.so.tmp {DEVICE_MENU_SO} && "
                 f"chmod 755 {DEVICE_MENU_SO} && sync"
             )
-            # Also stage the 4 tiny analog helper binaries flat in /vendor/odji_* (~395 KB, vendor_file label)
-            # using short (<120B) dji_mb_ctrl commands so cold-boot u:r:start_dji_system:s0 can execute them!
-            for b in ("die_probe", "s2_usb3_ctl", "s2_sdr_daemon", "n3_analog_disp"):
-                self.dev.run_in_dji_services(
-                    f"cp {DEVICE_ANALOG_HOME}/{b} /vendor/odji_{b} && chmod 755 /vendor/odji_{b} && sync"
-                )
+            if rc_so != 0:
+                copy_err = f"Failed staging {DEVICE_MENU_SO} (rc={rc_so}): {err_so}"
+            else:
+                # Also stage the 4 tiny analog helper binaries flat in /vendor/odji_* (~395 KB, vendor_file label)
+                # using short (<120B) dji_mb_ctrl commands so cold-boot u:r:start_dji_system:s0 can execute them!
+                for b in helper_bins:
+                    rc_b, err_b = self.dev.run_in_dji_services(
+                        f"cp {DEVICE_ANALOG_HOME}/{b} /vendor/odji_{b} && chmod 755 /vendor/odji_{b} && sync"
+                    )
+                    if rc_b != 0:
+                        copy_err = f"Failed staging /vendor/odji_{b} (rc={rc_b}): {err_b}"
+                        break
         finally:
             self.dev.shell("mount -o remount,ro /vendor")
             self.dev.shell("rm -f /data/dji/.n3_menu_stage")
@@ -227,11 +239,22 @@ class AnalogController:
             self.on_log("WARNING: /vendor did not immediately report ro; retrying remount,ro...")
             self.dev.shell("mount -o remount,ro /vendor")
 
+        if copy_err:
+            self.dev.restore_stock_ui()
+            return False, copy_err
+
         got_md5_out = self.dev.shell(f"md5sum {DEVICE_MENU_SO} 2>/dev/null").stdout.strip().split()
         got_md5 = got_md5_out[0] if got_md5_out else ""
         if got_md5 != want_md5:
             self.dev.restore_stock_ui()
             return False, f"MD5 mismatch on {DEVICE_MENU_SO}: expected {want_md5[:12]}, got {got_md5[:12]}"
+
+        for b in helper_bins:
+            h_out = self.dev.shell(f"md5sum /vendor/odji_{b} 2>/dev/null").stdout.strip().split()
+            h_got = h_out[0] if h_out else ""
+            if h_got != helper_md5s[b]:
+                self.dev.restore_stock_ui()
+                return False, f"MD5 mismatch on /vendor/odji_{b}: expected {helper_md5s[b][:12]}, got {h_got[:12]}"
 
         # Start dji_services helper (owns dji_glasses stop/start) + su supervisor (owns Analog launch)
         self.dev.shell("rm -f /data/local/tmp/odji/n3_menu.log /data/local/tmp/odji/menu_guard /data/local/tmp/odji/menu_trigger")

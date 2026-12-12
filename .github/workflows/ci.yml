@@ -19,8 +19,33 @@ jobs:
           CFLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" bash device/pc-display/test_host.sh
           CFLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" bash device/pc-display/test_pc_omx.sh
 
+  python-matrix-tests:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install dependencies and build wheel
+        run: |
+          python -m pip install --upgrade pip build
+          pip install -r requirements.txt
+          pip install -e .
+          python -m build --wheel
+
+      - name: Run Python unit tests
+        run: pytest -v
+
   test-and-build:
     runs-on: windows-latest
+    needs: [c-unit-tests, python-matrix-tests]
     steps:
       - uses: actions/checkout@v4
 
@@ -49,6 +74,8 @@ jobs:
           if ((Get-Item "dist\OpenN3Display.exe").Length -lt 5MB) { throw "Unexpectedly small exe" }
           python -c "from openn3display.paths import bundled_mod_so, bundled_video0_rx, find_dxgi_nvenc; assert bundled_mod_so().is_file(); assert bundled_video0_rx().is_file(); assert find_dxgi_nvenc()"
           python -m openn3display --help | Out-Null
+          $p = Start-Process -FilePath "dist\OpenN3Display.exe" -ArgumentList "--help" -Wait -PassThru -NoNewWindow
+          if ($p.ExitCode -ne 0) { throw "OpenN3Display.exe --help exited with $($p.ExitCode)" }
 
       - name: Upload Windows Executable Artifact
         uses: actions/upload-artifact@v4

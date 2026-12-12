@@ -64,12 +64,22 @@ launch_glasses_with_menu() {
     esac
 }
 
+pid_is_menu_sup() {
+    p="$1"
+    [ -n "$p" ] && [ "$p" != "$$" ] && kill -0 "$p" 2>/dev/null || return 1
+    if [ -r "/proc/$p/cmdline" ]; then
+        tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null | grep -q 'n3_menu_supervisor' && return 0
+        return 1
+    fi
+    return 0
+}
+
 # ---- Role 1: dji_services helper (owns ONLY dji_glasses stop/start) ----
 if [ "$1" = "helper" ]; then
     PIDFILE="$RUN_DIR/menu_helper.pid"
     if [ -f "$PIDFILE" ]; then
         old="$(cat "$PIDFILE" 2>/dev/null)"
-        if [ -n "$old" ] && [ "$old" != "$$" ] && kill -0 "$old" 2>/dev/null; then
+        if pid_is_menu_sup "$old"; then
             exit 0
         fi
     fi
@@ -94,7 +104,7 @@ fi
 PIDFILE="$RUN_DIR/menu_supervisor.pid"
 if [ -f "$PIDFILE" ]; then
     old="$(cat "$PIDFILE" 2>/dev/null)"
-    if [ -n "$old" ] && [ "$old" != "$$" ] && kill -0 "$old" 2>/dev/null; then
+    if pid_is_menu_sup "$old"; then
         exit 0
     fi
 fi

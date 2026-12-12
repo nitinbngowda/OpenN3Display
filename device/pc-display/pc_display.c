@@ -289,6 +289,11 @@ static int mod_init(void)
     if (pthread_create(&g_thread, NULL, worker, NULL) != 0) {
         logline("pthread_create failed");
         __atomic_store_n(&g_run, 0, __ATOMIC_RELEASE);
+        if (g_lock_fd >= 0) {
+            close(g_lock_fd);
+            g_lock_fd = -1;
+        }
+        unlink("/data/local/tmp/odji/pc-display.lock");
         return 1;
     }
     __atomic_store_n(&g_thread_started, 1, __ATOMIC_RELEASE);

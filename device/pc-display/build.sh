@@ -7,7 +7,7 @@ mkdir -p "$OUT"
 if command -v aarch64-linux-android28-clang >/dev/null 2>&1; then
     aarch64-linux-android28-clang -O2 -Wall -Wextra -Wno-cpp -fPIC \
         -fvisibility=hidden -I.. -Iinclude -DODJI_PC_DISPLAY_OMX \
-        -shared -o "$OUT/mod_pc_display_exp.so" pc_display.c pc_omx.c
+        -shared -o "$OUT/mod_pc_display.so" pc_display.c pc_omx.c
 elif docker image inspect opendji-mods-builder >/dev/null 2>&1; then
     MODS_DIR="$(cd ../.. && pwd)"
     OUT_DIR="$(cd "$OUT" && pwd)"

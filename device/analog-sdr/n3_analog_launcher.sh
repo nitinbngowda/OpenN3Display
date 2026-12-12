@@ -174,7 +174,17 @@ ensure_sparrow2_hook() {
     if "$USB3_CTL" ping >/dev/null 2>&1; then
         return 0
     fi
-    rm -rf "$RUN_DIR/rf-switch.lock" 2>/dev/null
+    # Wait up to 15s if another s2_rf_switch.sh (e.g. an in-flight revert) holds the lock
+    w=0
+    while [ -d "$RUN_DIR/rf-switch.lock" ] && [ "$w" -lt 30 ]; do
+        lpid="$(cat "$RUN_DIR/rf-switch.lock/pid" 2>/dev/null || true)"
+        if [ -z "$lpid" ] || ! kill -0 "$lpid" 2>/dev/null; then
+            rm -rf "$RUN_DIR/rf-switch.lock" 2>/dev/null
+            break
+        fi
+        sleep 0.5
+        w=$((w + 1))
+    done
     /system/bin/sh "$ANALOG_HOME/s2_rf_switch.sh" setup
 }
 
@@ -220,7 +230,9 @@ case "$cmd" in
         sleep 0.8
         echo "set-mode analog band $BAND ch $CH freq $FREQ" >> "$RUN_DIR/analog.cmd"
         if [ "$DUR" -gt 0 ] 2>/dev/null; then
+            trap 'trap "" INT TERM; do_stop; exit 130' INT TERM
             "$DISP_BIN" --shm "$RUN_DIR/sdr-shm.bin" --band "$BAND" --ch "$CH" --duration "$DUR" >"$RUN_DIR/analog_disp.log" 2>&1
+            trap - INT TERM
             do_stop
         else
             # Supervised background session with all stdio detached so `adb shell` returns immediately!
@@ -264,11 +276,13 @@ case "$cmd" in
         wait_glasses_stopped || { echo "ERROR: dji_glasses did not stop in time"; exit 1; }
         rm -f "$RUN_DIR/sdr-shm.bin" "$RUN_DIR/analog.cmd" "$RUN_DIR/analog.status"
         boost_cpu_dvfs
+        trap 'trap "" INT TERM; stop_daemons; "$USB3_CTL" restore >/dev/null 2>&1; exit 130' INT TERM
         "$DAEMON_BIN" >"$RUN_DIR/sdr_daemon.log" 2>&1 &
         echo "$!" > "$RUN_DIR/sdr_daemon.pid"
         sleep 0.8
         echo "set-mode analog band $BAND ch $CH freq $FREQ" >> "$RUN_DIR/analog.cmd"
         "$DISP_BIN" --shm "$RUN_DIR/sdr-shm.bin" --band "$BAND" --ch "$CH" >"$RUN_DIR/analog_disp.log" 2>&1
+        trap - INT TERM
         stop_daemons
         "$USB3_CTL" restore >/dev/null 2>&1
         echo "ANALOG_MENU_SESSION_ENDED"
@@ -291,10 +305,9 @@ case "$cmd" in
         DUR="${1:-6}"
         sync_runtime
         stop_daemons
-        trap 'restore_glasses_ui' EXIT INT TERM
+        trap 'trap "" EXIT INT TERM; restore_glasses_ui' EXIT INT TERM
         wait_glasses_stopped || { echo "ERROR: dji_glasses did not stop in time"; exit 1; }
         "$DISP_BIN" --synth-test --duration "$DUR" 2>&1
-        restore_glasses_ui
         echo "SYNTH_DONE"
         ;;
     synth-menu)

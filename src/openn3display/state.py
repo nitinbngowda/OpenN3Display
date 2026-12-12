@@ -178,7 +178,13 @@ class DeviceTaskRunner:
 
             t = threading.Thread(target=_runner, name=f"odji-{target_state.name.lower()}", daemon=True)
             self._active_thread = t
-            t.start()
+            try:
+                t.start()
+            except Exception:
+                self._active_thread = None
+                if not self.fsm.is_closing:
+                    self.fsm.transition(AppState.IDLE, label=AppState.IDLE.value)
+                raise
             return True
 
     def submit_background(self, name: str, work: Callable[[], None]) -> bool:
@@ -195,7 +201,12 @@ class DeviceTaskRunner:
                 with self._lock:
                     self._bg_running.discard(name)
 
-        threading.Thread(target=_bg, name=f"odji-bg-{name}", daemon=True).start()
+        try:
+            threading.Thread(target=_bg, name=f"odji-bg-{name}", daemon=True).start()
+        except Exception:
+            with self._lock:
+                self._bg_running.discard(name)
+            raise
         return True
 
     def cancel_active(self) -> None:

@@ -39,6 +39,7 @@ ACCENT_BLUE = "#2f81f7"
 ACCENT_BLUE_H = "#1f6feb"
 ACCENT_GREEN = "#238636"
 ACCENT_GREEN_H = "#2ea043"
+ACCENT_AMBER = "#d29922"
 ACCENT_RED = "#da3633"
 ACCENT_RED_H = "#b62324"
 BTN_GHOST = "#21262d"
@@ -60,12 +61,16 @@ class OpenN3DisplayApp(tk.Tk):
         self.configure(bg=BG_ROOT)
         self._apply_dark_theme()
 
-        self.cfg = load_settings()
+        settings_warnings: list[str] = []
+        self.cfg = load_settings(on_warn=settings_warnings.append)
         self.cfg.receiver_backend = "video0"
 
+        self._destroyed = False
         self._log_queue: queue.Queue[str] = queue.Queue(maxsize=500)
         self._file_logger = RotatingLogWriter()
         self._file_logger.write(f"=== {__app_name__} v{__version__} session started ===")
+        for warn in settings_warnings:
+            self._log(f"WARNING: {warn}")
         self._stats_queue: queue.Queue[StreamStats] = queue.Queue(maxsize=16)
         self._stream_worker: StreamWorker | None = None
         self._started_device = False
@@ -1211,14 +1216,18 @@ class OpenN3DisplayApp(tk.Tk):
                 pass
 
     def _safe_after(self, ms: int, fn) -> None:
-        if self._closing:
+        if self._closing or self._destroyed:
             return
         try:
             def _wrapped() -> None:
-                if not self._closing:
+                if self._closing or self._destroyed:
+                    return
+                try:
                     fn()
+                except (tk.TclError, RuntimeError):
+                    pass
             self.after(ms, _wrapped)
-        except tk.TclError:
+        except (tk.TclError, RuntimeError):
             pass
 
     def _sync_install_button_states(self) -> None:
@@ -1428,9 +1437,19 @@ class OpenN3DisplayApp(tk.Tk):
                     restore_holder: list[int] = []
                     self._fsm.transition(AppState.RESTORING_STOCK, label="RESTORING...")
                     self._safe_after(0, lambda: restore_holder.append(self._begin_busy("Restoring stock goggle UI...")))
-                    dev.restore_stock_ui()
-                    self._started_device = False
-                    self._safe_after(0, lambda: [self._end_busy(t) for t in restore_holder])
+                    try:
+                        r_ok, r_msg = dev.restore_stock_ui()
+                        if not r_ok:
+                            self._log(f"Stock UI restore failed: {r_msg}")
+                            if not err_holder[0]:
+                                err_holder[0] = f"Failed to restore stock goggle UI: {r_msg}"
+                    except Exception as r_exc:
+                        self._log(f"Stock UI restore exception: {r_exc}")
+                        if not err_holder[0]:
+                            err_holder[0] = f"Stock UI restore error: {r_exc}"
+                    finally:
+                        self._started_device = False
+                        self._safe_after(0, lambda: [self._end_busy(t) for t in restore_holder])
 
         started = self._tasks.submit_exclusive(
             AppState.PREPARING_RECEIVER,
@@ -1476,9 +1495,6 @@ class OpenN3DisplayApp(tk.Tk):
             messagebox.showwarning("Device Busy", "Wait for the current stream or device operation to finish.")
 
     def _on_force_restore(self) -> None:
-        self._tasks.cancel_active()
-        if self._stream_worker:
-            self._stream_worker.stop()
         try:
             cfg = self._collect_cfg_from_ui()
         except Exception as exc:
@@ -1488,7 +1504,29 @@ class OpenN3DisplayApp(tk.Tk):
         def work() -> None:
             ok, msg = DeviceController(cfg, on_log=self._log).restore_stock_ui()
             self._log(f"Restore result: {ok} ({msg})")
+            if not ok:
+                self._safe_after(0, lambda m=msg: messagebox.showwarning("Restore Stock UI", m))
             self._safe_after(0, self._refresh_status_async)
+
+        if self._tasks.has_active_exclusive:
+            self._log("Force Restore requested — cancelling active task before restoring stock UI...")
+            self._tasks.cancel_active()
+            if self._stream_worker:
+                self._stream_worker.stop()
+            wait_tok = self._begin_busy("Waiting for active task to stop before restoring...")
+
+            def _wait_and_restore() -> None:
+                deadline = time.monotonic() + 10.0
+                while self._tasks.has_active_exclusive and time.monotonic() < deadline:
+                    time.sleep(0.1)
+                self._safe_after(0, lambda t=wait_tok: self._end_busy(t))
+                self._safe_after(
+                    0,
+                    lambda: self._run_serialized_device_op("RESTORING...", work, "Restoring stock goggle UI..."),
+                )
+
+            self._tasks.submit_background("force-restore-wait", _wait_and_restore)
+            return
 
         self._run_serialized_device_op("RESTORING...", work, "Restoring stock goggle UI...")
 
@@ -1946,6 +1984,7 @@ class OpenN3DisplayApp(tk.Tk):
         # Transition to CLOSING, cancel active work, and wait up to 45s for clean goggles UI restoration
         if not self._tasks.shutdown(timeout=45.0):
             print("WARNING: active device task did not finish within 45s shutdown timeout", file=sys.stderr)
+        self._destroyed = True
         self.destroy()
 
 

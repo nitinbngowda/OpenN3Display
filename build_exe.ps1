@@ -97,7 +97,12 @@ try {
 
         $ZadigSrc = Join-Path $Root "host\tools\zadig-2.9.exe"
         if (Test-Path $ZadigSrc) {
-            Write-Host "Bundling Zadig 2.9 (MI_04 WinUSB helper) from $ZadigSrc..."
+            $ExpectedZadigSha = "4ECAA95DF3DA3621486A043AEF8B3050B8BAFE7C901402871E816229EF82039B"
+            $GotZadigSha = (Get-FileHash -Path $ZadigSrc -Algorithm SHA256).Hash.ToUpperInvariant()
+            if ($GotZadigSha -ne $ExpectedZadigSha) {
+                throw "Zadig SHA-256 mismatch at $ZadigSrc (expected $ExpectedZadigSha, got $GotZadigSha)"
+            }
+            Write-Host "Bundling SHA-256-verified Zadig 2.9 (MI_04 WinUSB helper) from $ZadigSrc..."
             Copy-Item $ZadigSrc (Join-Path $BinDir "zadig-2.9.exe") -Force
         }
 

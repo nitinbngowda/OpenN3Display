@@ -7,7 +7,8 @@ import json
 import math
 from pathlib import Path
 import re
-from typing import Literal
+import sys
+from typing import Callable, Literal
 
 EncoderMode = Literal["auto", "dxgi-nvenc", "d3d11-nvenc", "nvenc-cpu", "qsv-zc", "amf-d3d11", "testsrc2"]
 TimestampMode = Literal["real", "zero", "synthetic"]
@@ -16,8 +17,8 @@ TransportMode = Literal["usb-adb", "rndis-tcp"]
 VALID_ENCODER_MODES = ("auto", "dxgi-nvenc", "d3d11-nvenc", "nvenc-cpu", "qsv-zc", "amf-d3d11", "testsrc2")
 VALID_RECEIVER_BACKENDS = ("video0", "omx")
 VALID_TRANSPORT_MODES = ("usb-adb", "rndis-tcp")
-_HOST_RE = re.compile(r"^[A-Za-z0-9._-]{1,253}$")
-_RATE_RE = re.compile(r"^[1-9]\d*[kKmM]$")
+_HOST_RE = re.compile(r"\A[A-Za-z0-9._-]{1,253}\Z")
+_RATE_RE = re.compile(r"\A[1-9]\d*[kKmM]\Z")
 
 
 def _rate_to_bps(rate: str) -> int:
@@ -102,7 +103,7 @@ class StreamConfig:
         return "127.0.0.1" if self.transport_mode == "usb-adb" else self.host
 
     def validate(self) -> None:
-        if not _HOST_RE.match(self.host):
+        if not _HOST_RE.fullmatch(self.host):
             raise ValueError(f"Invalid host: {self.host!r}")
         if not (1 <= self.port <= 65535):
             raise ValueError(f"Invalid port: {self.port}")
@@ -122,12 +123,12 @@ class StreamConfig:
             raise ValueError("Width must be an even integer between 320 and 3840")
         if not (240 <= self.height <= 2160) or (self.height % 2):
             raise ValueError("Height must be an even integer between 240 and 2160")
-        if not _RATE_RE.match(self.bitrate):
+        if not _RATE_RE.fullmatch(self.bitrate):
             raise ValueError(f"Invalid bitrate format: {self.bitrate!r} (expected e.g. '12M' or '6000K')")
         bps = _rate_to_bps(self.bitrate)
         if not (500_000 <= bps <= 100_000_000):
             raise ValueError(f"Bitrate out of range (500K..100M): {self.bitrate!r}")
-        if not _RATE_RE.match(self.bufsize):
+        if not _RATE_RE.fullmatch(self.bufsize):
             raise ValueError(f"Invalid bufsize format: {self.bufsize!r} (expected e.g. '400K')")
         buf_bps = _rate_to_bps(self.bufsize)
         if not (50_000 <= buf_bps <= 50_000_000):
@@ -274,14 +275,24 @@ def save_settings(cfg: StreamConfig, path: Path | None = None) -> Path:
     return target
 
 
-def load_settings(path: Path | None = None) -> StreamConfig:
+def load_settings(
+    path: Path | None = None,
+    on_warn: Callable[[str], None] | None = None,
+) -> StreamConfig:
     target = path or settings_file_path()
     if not target.is_file():
         return StreamConfig()
     try:
         data = json.loads(target.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError(f"Expected JSON object in {target}, got {type(data).__name__}")
         cfg = StreamConfig.from_dict(data)
         cfg.validate()
         return cfg
-    except Exception:
+    except Exception as exc:
+        msg = f"Failed to load settings from {target} ({exc}); falling back to defaults."
+        if on_warn is not None:
+            on_warn(msg)
+        else:
+            print(f"WARNING: {msg}", file=sys.stderr)
         return StreamConfig()

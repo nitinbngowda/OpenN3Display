@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "openn3display"
-version = "0.3.1"
+version = "0.3.3"
 description = "25-30 ms Windows-to-DJI Goggles N3 PC streamer + native 5.8 GHz Sparrow2 Analog FPV (44-46 FPS) & DJI Settings > Analog menu."
 readme = "README.md"
 license = { text = "MIT" }

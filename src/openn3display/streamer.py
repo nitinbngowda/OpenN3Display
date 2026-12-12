@@ -80,8 +80,9 @@ def split_aus(buf: bytearray, flush: bool = False) -> list[bytes]:
             break
         aus.append(bytes(buf[p0:p1]))
         p0 = p1
-    if flush and len(buf) > p0 + 5:
-        aus.append(bytes(buf[p0:]))
+    if flush:
+        if len(buf) > p0 + 5:
+            aus.append(bytes(buf[p0:]))
         buf.clear()
     elif p0 > 0:
         del buf[:p0]
