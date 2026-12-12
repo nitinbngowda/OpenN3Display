@@ -5,9 +5,9 @@ All notable changes to **OpenN3Display** are documented in this file.
 ## [0.3.3] — Crystal-Clear N3 Analog FPV (`0` Stalls, `0` Stripes, 44 dB HW RFIC AGC, 24 KiB USB TX, `640×480` Weave)
 
 ### Hardware & Firmware Breakthroughs (DJI Goggles N3 `e3t_zv300`, fw `01.00.0900`)
-- **Eliminated 7 ms/16 ms Eagle DSP RXDMA Seizes (`device/analog-sdr/s2_ap_hook.c` → `device/prebuilt/analog/s2_ap_hook.bin` `24,336 B`):**
-  - Mapped N3's two `bl 0x730528ba` idle-scan IPC callers in writable SHARERAM (`0x73029e74` & `0x73029ebc`) and added automatic post-DMA-arm suppression (`n3_set_seize_suppress`): stock during tune / BW switch / cold RXDMA arm / stock-digital restore, then NOPped (`0xbf00bf00`) the instant RXDFE DMA is live.
-  - Dropped `[stall] events` from **`528` (+60/s) → `0`**, `conc%` from **`41–50%` → `0%`**, `holes` to **`0`**, and `err` to **`640/640` perfect lines**.
+- **Eliminated 7 ms/16 ms Eagle DSP RXDMA Seizes (`device/analog-sdr/s2_rf_switch.sh` + `device/analog-sdr/s2_ap_hook.c` → `device/prebuilt/analog/s2_ap_hook.bin` `24,272 B`):**
+  - Mapped N3's `rx_state==2` idle-scan IPC gate at `0x73029e54` and self-clearing slot doorbell bytes `[r4+0xe]` (`0x7124c502` / `0x7124c5a2`) in writable L1C DTCM.
+  - Applied a 1-word LK boot-time steady-state seize bypass (`0x73029e54 → 0x7800e092`, `b.n 0x73029f7c`) paired with `n3_kick_l1c2_doorbell()` in `tune_5g_sync()`, `restore_digital_stock()`, and `rxdfe_arm_dma_wait()` so steady-state RX suffers zero 7 ms seizes while channel tunes trigger cleanly with zero runtime instruction patching (`events: 528 → 0`, `conc%: 41–50% → 0%`, `holes=0`, `640/640` clean lines verified).
 - **Eliminated Periodic Horizontal Stripes via Zero-Collision SHARERAM DMA Ring (`0x73240000..0x7330bfff`):**
   - Forensics (`readmem 0x731d8000 0x1e8000`) proved N3's stock RXDFE buffer at `0x73202000..0x7323bfff` was overwriting our old `0x731d8000..0x7330cfff` ring once every `10.30 ms` wrap.
   - Relocated N3's DMA ring to **`0x73240000..0x7330bfff`** (`0x000cc000` = `835,584 B`), 100% clear of both `0x73202000..0x7323bfff` below and `0x7330d000+` above while staying 100% inside CP MPU R10 L1 D-cache.

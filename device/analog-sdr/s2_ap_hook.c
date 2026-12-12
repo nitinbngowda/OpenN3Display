@@ -280,12 +280,29 @@ static __attribute__((noinline)) uint32_t rxdfe_arm_dma_nowait(
     return old_wr;
 }
 
+#ifndef TARGET_G3_1400
+/* Kick N3 L1C2's self-clearing slot doorbell ([r4+#0xe] = 0x7124c502 / 0x7124c5a2)
+ * so L1C2 executes its one-shot tune / RX-start Eagle DSP IPC even with 0x73029e54
+ * steady-state seize bypass active. */
+static inline void n3_kick_l1c2_doorbell(void)
+{
+    *(volatile uint8_t *)0x7124c502u = 0xffu;
+    *(volatile uint8_t *)0x7124c5a2u = 0xffu;
+    __asm__ volatile("dsb sy\n\t" ::: "memory");
+}
+#endif
+
 static __attribute__((noinline)) int rxdfe_arm_dma_wait(
     uint32_t base, uint32_t ring_base, uint32_t ring_len,
     uint32_t dma_cfg, uint32_t expected_ctl, uint32_t wait_span, uint32_t *out_start_wr)
 {
     uint32_t old_wr = rxdfe_arm_dma_nowait(base, ring_base, ring_len, dma_cfg, 0xffffu, expected_ctl);
     for (uint32_t w = 0u; w < 200u; w++) {
+#ifndef TARGET_G3_1400
+        if (w == 4u || w == 40u) {
+            n3_kick_l1c2_doorbell();
+        }
+#endif
         uint32_t cur = REG32(base + 0x5cu);
         uint32_t dsf = (REG32(L1C_RXDFE_DUMP_CTL + 0x10u) >> 16) & 0xffffu;
         int ok_lo = (wait_span < ring_len) ? (cur > ring_base) : (cur >= ring_base);
@@ -298,9 +315,6 @@ static __attribute__((noinline)) int rxdfe_arm_dma_wait(
     return 0;
 }
 
-#ifndef TARGET_G3_1400
-static void n3_set_seize_suppress(int suppress);
-#endif
 static void stop_warm_dma_if_active(void)
 {
     if (g_warm_ctl != 0u) {
@@ -309,8 +323,6 @@ static void stop_warm_dma_if_active(void)
     }
 #ifdef TARGET_G3_1400
     cp_idle_hint();
-#else
-    n3_set_seize_suppress(0);
 #endif
 }
 
@@ -683,33 +695,6 @@ static void __attribute__((unused)) g3_set_rx_gain_restore(void) {}
 
 static uint32_t tune_5g_sync(uint32_t nf, uint32_t *out_ms);
 
-#ifndef TARGET_G3_1400
-/* N3 (01.00.0900) L1C2 post-tune Eagle DSP preamble-search seize suppression (0x73029e74, 0x73029ebc).
- * Both sites are `bl 0x730528ba` inside the rx_state==2 idle-scan loop in writable SHARERAM.
- * Must be stock (0xfd21f028 / 0xfcfdf028) during CMD_TUNE_5G so L1C2 sends the 5.8 GHz tune IPC,
- * then NOPped (0xbf00bf00) immediately after CUR_NF locks to drop 7ms/16ms RXDMA seizes to ZERO!
- * Always restored to stock in restore_digital_stock() for clean O4 digital recovery. */
-#define N3_SEIZE_CALL0_ADDR  0x73029e74u
-#define N3_SEIZE_CALL0_ORIG  0xfd21f028u
-#define N3_SEIZE_CALL1_ADDR  0x73029ebcu
-#define N3_SEIZE_CALL1_ORIG  0xfcfdf028u
-#define N3_THUMB_NOP2        0xbf00bf00u
-
-static __attribute__((noinline)) void n3_set_seize_suppress(int suppress)
-{
-    uint32_t w0 = REG32(N3_SEIZE_CALL0_ADDR);
-    uint32_t w1 = REG32(N3_SEIZE_CALL1_ADDR);
-    if (suppress) {
-        if (w0 == N3_SEIZE_CALL0_ORIG) REG32(N3_SEIZE_CALL0_ADDR) = N3_THUMB_NOP2;
-        if (w1 == N3_SEIZE_CALL1_ORIG) REG32(N3_SEIZE_CALL1_ADDR) = N3_THUMB_NOP2;
-    } else {
-        if (w0 == N3_THUMB_NOP2) REG32(N3_SEIZE_CALL0_ADDR) = N3_SEIZE_CALL0_ORIG;
-        if (w1 == N3_THUMB_NOP2) REG32(N3_SEIZE_CALL1_ADDR) = N3_SEIZE_CALL1_ORIG;
-    }
-    __asm__ volatile("dsb sy\n\tisb sy\n\t" ::: "memory");
-}
-#endif
-
 /* G3 (01.00.1400) L1C2 continuous-RX SHARERAM patch (0x73018000, MPU R12 RW).
  * Forces rx_state=2 (live 5.8 GHz RX, eliminates the 320 ms / 480 ms idle mute).
  * hold_slot=1 holds the locked channel slot indefinitely (eliminates even the 5 ms
@@ -794,7 +779,6 @@ static uint32_t set_bw_code(uint32_t bw)
     }
     return REG32(L1C_RF_CUR_NF);
 #else
-    n3_set_seize_suppress(0);
     uint32_t cur = REG32(L1C_SCAN_BW);
     REG32(L1C_SCAN_BW) = (cur & 0x0000ffffu) | (bw << 16);
     __asm__ volatile("dsb sy\n\t" ::: "memory");
@@ -814,10 +798,10 @@ static void restore_digital_stock(void)
     REG32(G3_SCAN_SLOT0_B)  = 0x00040a00u;
     REG32(G3_SCAN_SLOT1_B)  = 0x00050856u;
 #else
-    n3_set_seize_suppress(0);
     set_bw_code(5u);
     REG32(L1C_SCAN_SLOT0) = 0x0a000200u;
     REG32(L1C_SCAN_SLOT1) = 0x00010856u;
+    n3_kick_l1c2_doorbell();
 #endif
     __asm__ volatile("dsb sy\n\t" ::: "memory");
 }
@@ -846,11 +830,11 @@ static uint32_t tune_5g_sync(uint32_t nf, uint32_t *out_ms)
     REG32(G3_SCAN_SLOT0_B) = bw0 | nf;
     REG32(G3_SCAN_SLOT1_B) = bw1 | nf;
 #else
-    n3_set_seize_suppress(0);
     uint32_t w0 = (REG32(L1C_SCAN_SLOT0) & 0x0000ffffu) | (nf << 16);
     uint32_t w1 = (REG32(L1C_SCAN_SLOT1) & 0xffff0000u) | nf;
     REG32(L1C_SCAN_SLOT0) = w0;
     REG32(L1C_SCAN_SLOT1) = w1;
+    n3_kick_l1c2_doorbell();
 #endif
     __asm__ volatile("dsb sy\n\t" ::: "memory");
     uint32_t cur = 0u;
@@ -2033,9 +2017,6 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
             }
         }
         g_warm_ctl = 0u;
-#ifndef TARGET_G3_1400
-        n3_set_seize_suppress(0);
-#endif
         uint32_t start_wr = 0u;
         if (!rxdfe_arm_dma_wait(base, ring_base, ring_len, 0x00103100u,
                                 expected_ctl, 0x00040000u, &start_wr)) {
@@ -2043,10 +2024,6 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
             send_rsp(dev, CMD_IQ_FIELD_FM, 0xe0000005u, NULL, 0u);
             return;
         }
-#ifndef TARGET_G3_1400
-        /* RXDFE DMA is proven live on this channel: freeze L1C2 -> Eagle DSP 7ms/16ms seizes! */
-        n3_set_seize_suppress(1);
-#endif
         /* Wait 2 ms on dual_mrc cold start so L1C's 1 ms ISR latches the 0x0c mux into HW
          * before probing dup2 (otherwise ring[0..64K] can still contain a 0x04 subframe!). */
         if (dual_mrc) {

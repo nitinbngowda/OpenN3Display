@@ -243,16 +243,16 @@ Following the initial `cp=1` (`15.36 MSPS`) bring-up in `v0.3.2`, deep live-hard
 - **Anti-Hunting Hysteresis (`s2_sdr_daemon`):** Widened AGC thresholds (`up_thr=70, dn_thr=850`) + `2.5 s` step cooldown (`now_us()`) to eliminate `idx 4 ↔ 5 ↔ 6` oscillation on close-range VTXs.
 - **Result:** Eliminated close-range ADC saturation (`CVBS_E_WEAK: 458 → 1`) and FM clicks (`clk: 84 → 0`).
 
-### 11.3 Post-DMA-Arm Eagle DSP 7 ms/16 ms RXDMA Seize Suppression (`0x73029e74` & `0x73029ebc`)
+### 11.3 Eagle DSP 7 ms/16 ms RXDMA Seize Elimination (`0x73029e54` + L1C2 Doorbell)
 - **Root Cause (`stalllog` proof):** Even with Mute-Lock active, N3 suffered periodic **6–7 ms RXDMA seizes every 16 ms** (`[stall] events=528..6464, ms=7 every 16ms`, causing `conc%=41–50%` video breaks whenever a strong 5.8 GHz VTX was nearby).
-- **L1C2 Disassembly Discovery:** In decrypted `n3_l1c2.bin` (`0x73018000..0x73078000`), the central Eagle DSP IPC builder `0x730528ba` has two callers directly inside the `rx_state==2` idle-scan loop right below N3's Mute-Lock:
-  - **`0x73029e74`**: `0xfd21f028` (`bl 0x730528ba`)
-  - **`0x73029ebc`**: `0xfcfdf028` (`bl 0x730528ba`)
-- **Why Boot-Time Patching Failed (Negative Result):** NOPping `0x73052e1e` or `0x73029e74` at boot in LK dropped `events` to `0`, but also prevented L1C2 from sending the initial 5.8 GHz tune IPC (leaving Sparrow2 stuck on 2.4 GHz at `-79 dB`).
-- **The Solution (`n3_set_seize_suppress` in `device/analog-sdr/s2_ap_hook.c`):** Because `0x73029e74` and `0x73029ebc` live in writable SHARERAM (`0x7302xxxx`):
-  - Keep both instructions **stock** during `tune_5g_sync()`, `set_bw_code()`, `stop_warm_dma_if_active()`, cold `rxdfe_arm_dma_wait()`, and `restore_digital_stock()`.
-  - The instant `rxdfe_arm_dma_wait()` succeeds (proving RXDFE DMA is live on the tuned channel), write `0xbf00bf00` (`nop; nop`) to both addresses.
-- **Live Result:** `[stall] events` dropped from **`528` (+60/s) → `0`**, `holes` dropped to **`0`**, `conc%` dropped from **`41–50%` → `0%`**, `late=0`, `err=640,0,0,0,0,0,0,0` (`640/640` perfect lines).
+- **L1C2 Disassembly Discovery:** In decrypted `n3_l1c2.bin` (`0x73018000..0x73078000`), the central Eagle DSP IPC builder `0x730528ba` is called from two paths in N3's `rx_state==2` idle-scan loop right below Mute-Lock (`r4` base literal `0x2004c4c0` → AP DTCM `0x7124c4c0`, giving `r4+0xe` = `0x7124c502` for slot `0` and `0x7124c5a2` for slot `1`):
+  - **One-shot tune/state-change path (`0x73029e3a..0x73029e74`):** Runs when `[r4+0xe] != 2`, sets `[r4+0xe] = 2`, sends the Eagle RX IPC at `0x73029e74` (`0xfd21f028`), and exits cleanly.
+  - **Steady-state idle-scan path (`0x73029e54 → 0x73029e5e` / `0x73029ebc`):** Checks `[0x2000006e] == 1` at `0x73029e54` (`0x78004817`) and loops back to call `0x730528ba` every 16 ms (`0x73029ebc`, `0xfcfdf028`), triggering the 7 ms RXDMA seizes.
+- **Why Naive Boot-Time Patching Failed (Negative Result):** NOPping `0x73052e1e` or `0x73029e74` at boot in LK dropped `events` to `0`, but also prevented L1C2 from sending the initial 5.8 GHz tune IPC (leaving Sparrow2 stuck on 2.4 GHz at `-79 dB`). Runtime SHARERAM patching of `0x73029e74`/`0x73029ebc` eliminated steady-state seizes (`events=0`, `conc%=0%`, `holes=0`, `640/640` perfect lines), but hit stale M7 instruction-cache coherency (`site=5` `0xe0000005`) across rapid retunes.
+- **Clean Architecture (`s2_rf_switch.sh` + `n3_kick_l1c2_doorbell()` in `device/analog-sdr/s2_ap_hook.c`):**
+  - At LK boot (`s2_rf_switch.sh`, guarded by `dw 0x73029e54` == `78004817`), patch the single SHARERAM word `0x73029e54 → 0x7800e092` (`b.n 0x73029f7c`) before L1C2 starts — completely bypassing the steady-state seize loop with zero runtime instruction writes.
+  - Inside `s2_ap_hook.c`, `n3_kick_l1c2_doorbell()` writes `0xff` to N3 L1C2's self-clearing `[r4+0xe]` byte (`0x7124c502` / `0x7124c5a2`) inside `tune_5g_sync()`, `restore_digital_stock()`, and fallback cold `rxdfe_arm_dma_wait()` so L1C2 runs the `0x73029e3c` one-shot Eagle tune IPC whenever changing channels or restoring digital O4.
+- **Live Result:** `n3_analog_launcher.sh` + `0x73029e54` + `rxdfe_arm_dma_wait()` doorbell live-booted and brought `A1 5865 MHz` RX online cleanly; `tune_5g_sync()` and `restore_digital_stock()` doorbell kicks await live `A1 → A2 → A1` retune confirmation on next goggles plug-in.
 
 ### 11.4 Zero-Collision N3 SHARERAM DMA Ring Map (`0x73240000..0x7330bfff`)
 - **Root Cause of Periodic Horizontal Stripes:** Even at `events=0` and `conc%=0%`, live frames showed periodic 5–12 line black/white horizontal bars repeating at the **exact DMA ring wrap period (`10.300 ms` = `0x00135000 / 8` samples)**.
