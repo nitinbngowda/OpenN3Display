@@ -86,7 +86,35 @@ disp_running() {
     pgrep -f 'n3_analog_disp' >/dev/null 2>&1
 }
 
+# Lock CPU DVFS floor high during live Analog decode to prevent 15-20ms frequency-dip stutters;
+# always restored cleanly in stop_daemons() on exit.
+CPUFREQ_DIR="/sys/devices/system/cpu/cpu0/cpufreq"
+boost_cpu_dvfs() {
+    [ -d "$CPUFREQ_DIR" ] || return 0
+    if [ ! -f "$RUN_DIR/cpu_dvfs.saved" ]; then
+        ogov="$(cat "$CPUFREQ_DIR/scaling_governor" 2>/dev/null || true)"
+        omin="$(cat "$CPUFREQ_DIR/scaling_min_freq" 2>/dev/null || true)"
+        printf '%s %s\n' "$ogov" "$omin" > "$RUN_DIR/cpu_dvfs.saved" 2>/dev/null || true
+    fi
+    omax="$(cat "$CPUFREQ_DIR/scaling_max_freq" 2>/dev/null || true)"
+    if [ -n "$omax" ]; then
+        echo "$omax" > "$CPUFREQ_DIR/scaling_min_freq" 2>/dev/null || true
+    fi
+    echo "performance" > "$CPUFREQ_DIR/scaling_governor" 2>/dev/null || true
+}
+
+restore_cpu_dvfs() {
+    [ -d "$CPUFREQ_DIR" ] || return 0
+    if [ -f "$RUN_DIR/cpu_dvfs.saved" ]; then
+        read ogov omin < "$RUN_DIR/cpu_dvfs.saved" 2>/dev/null || true
+        [ -n "$ogov" ] && echo "$ogov" > "$CPUFREQ_DIR/scaling_governor" 2>/dev/null || true
+        [ -n "$omin" ] && echo "$omin" > "$CPUFREQ_DIR/scaling_min_freq" 2>/dev/null || true
+        rm -f "$RUN_DIR/cpu_dvfs.saved"
+    fi
+}
+
 stop_daemons() {
+    restore_cpu_dvfs
     pkill -f 'n3_analog_disp' 2>/dev/null
     if [ -f "$RUN_DIR/analog.cmd" ] && daemon_running; then
         echo "set-mode digital" >> "$RUN_DIR/analog.cmd" 2>/dev/null
@@ -180,6 +208,7 @@ case "$cmd" in
         ensure_sparrow2_hook || { echo "ERROR: Sparrow2 volatile bring-up failed"; exit 1; }
         wait_glasses_stopped || { echo "ERROR: dji_glasses did not stop in time"; setprop dji.glasses_service 1; exit 1; }
         rm -f "$RUN_DIR/sdr-shm.bin" "$RUN_DIR/analog.cmd" "$RUN_DIR/analog.status"
+        boost_cpu_dvfs
         nohup "$DAEMON_BIN" </dev/null >"$RUN_DIR/sdr_daemon.log" 2>&1 &
         echo "$!" > "$RUN_DIR/sdr_daemon.pid"
         sleep 0.8
@@ -228,6 +257,7 @@ case "$cmd" in
         ensure_sparrow2_hook || { echo "ERROR: Sparrow2 volatile bring-up failed"; exit 1; }
         wait_glasses_stopped || { echo "ERROR: dji_glasses did not stop in time"; exit 1; }
         rm -f "$RUN_DIR/sdr-shm.bin" "$RUN_DIR/analog.cmd" "$RUN_DIR/analog.status"
+        boost_cpu_dvfs
         "$DAEMON_BIN" >"$RUN_DIR/sdr_daemon.log" 2>&1 &
         echo "$!" > "$RUN_DIR/sdr_daemon.pid"
         sleep 0.8

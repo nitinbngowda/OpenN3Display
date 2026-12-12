@@ -2,6 +2,26 @@
 
 All notable changes to **OpenN3Display** are documented in this file.
 
+## [0.3.2] — N3 Analog Flyability Overhaul (1-Pass NEON Scaler, RT Core Pinning, DVFS Floor, Persistent Settings & LK Probe Scaffolding)
+
+### Performance & Stutter Reduction
+- **1-Pass AArch64 NEON Direct Scaler (`device/analog-sdr/n3_analog_disp.c`):** Added `expand_640_to_1920_neon()` (`vld1q_u32` + `vorrq_u32` + `vst3q_u32`) and `upscale_shm3_direct_1pass_neon()` to scale `SHM3 → ION` directly in one pass with an L1-cached 24-row bottom-left OSD strip, eliminating the intermediate `work_canvas` pass during live flight.
+- **CPU Core Pinning + `SCHED_FIFO` Priority Ladder (`s2_sdr_daemon` & `n3_analog_disp`):**
+  - USB3 bulk reaper pinned to **Core 0** (`SCHED_FIFO` prio 45).
+  - CVBS demodulator + worker threads pinned to **Cores 1–2** (`SCHED_FIFO` prio 30).
+  - `n3_analog_disp` pinned to **Core 3** (`SCHED_FIFO` prio 20).
+- **CPU DVFS Floor & Clean Restore (`device/analog-sdr/n3_analog_launcher.sh`):** Saves original `scaling_governor` and `scaling_min_freq` per CPU policy, locks `scaling_min_freq` to `scaling_max_freq` (`performance` governor) during live analog flight to prevent frequency-dip frame drops, and restores stock DVFS settings on exit.
+
+### Usability & Diversity
+- **Persistent On-Goggles Analog Settings (`/data/dji/analog/analog.conf`):** `n3_analog_disp` now atomically persists and auto-restores `band`, `ch`, `std`, `fast_bw`, `ant`, `vsign`, `aspect169`, and `osd` across launches.
+- **Instant Post-Scan Antenna Lock (`s2_sdr_daemon`):** Automatically triggers a single 4 ms antenna probe immediately after `SCAN DONE` to lock onto the stronger antenna without interrupting 60 FPS video.
+
+### N3 Firmware Research Scaffolding (Opt-In, Guarded)
+- **Offline N3 LK Dump Analyzer (`device/analog-sdr/n3_lk_probe.py` + `tests/test_n3_lk_probe.py`):** Parses raw `.bin` or LK `dw` text dumps of N3's decrypted `CP` ITCM (`0x70000000`) and `l1c_bllk` (`0x71000000`) to locate the unique `wfi; b .-2` idle loop (`30bffde7`), free ITCM tail, verified Thumb-2 `b.w` branch word, and 1-halfword `l1c_bllk` 6 ms seize gate (`beq.n → b.n`), generating `n3_cp_offsets.conf` and `n3_seize_patch.conf`.
+- **Guarded Opt-In Loaders (`device/analog-sdr/s2_rf_switch.sh`):** Automatically applies `n3_seize_patch.conf` and `s2_cp_hook_n3.bin` + `n3_cp_offsets.conf` on N3 **only** when present and exact LK `dw` pre-checks pass.
+
+---
+
 ## [0.3.1] — N3 Analog Stability, L1C2 Mute-Lock, OpenGoggles Guards & 11-Row Menu
 
 ### Fixed

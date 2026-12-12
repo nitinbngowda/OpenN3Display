@@ -10,12 +10,14 @@
  * MIT License — OpenN3Display Contributors.
  */
 #define _GNU_SOURCE
+#include <arm_neon.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/futex.h>
 #include <linux/input.h>
 #include <poll.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -46,6 +48,7 @@
 
 #define DEFAULT_SHM_PATH  "/data/local/tmp/odji/sdr-shm.bin"
 #define DEFAULT_CMD_PATH  "/data/local/tmp/odji/analog.cmd"
+#define ANALOG_CONF_PATH  "/data/dji/analog/analog.conf"
 
 #define PUT_U32(p, off, val) (*(uint32_t *)((uint8_t *)(p) + (off)) = (uint32_t)(val))
 #define PUT_PTR(p, off, val) (*(void **)((uint8_t *)(p) + (off)) = (void *)(val))
@@ -356,18 +359,92 @@ static void resample_shm3_to_640x360(const uint32_t *src, uint32_t src_w, uint32
     }
 }
 
-/* Fast 3x nearest upscale: 640x360 ARGB32 -> 1920x1080 ARGB32 (opaque alpha).
+/* NEON 3x horizontal expansion: 640 ARGB32 pixels -> 1920 opaque ARGB32 pixels in L1 row_buf.
+ * vst3q_u32 interleaves {v, v, v} to emit 12 output pixels (48 B) per single NEON store! */
+static inline void expand_640_to_1920_neon(const uint32_t *srow, uint32_t *row_buf)
+{
+    const uint32x4_t alpha = vdupq_n_u32(0xFF000000u);
+    for (uint32_t x = 0; x < CANVAS_W; x += 4) {
+        uint32x4_t v = vorrq_u32(vld1q_u32(srow + x), alpha);
+        uint32x4x3_t tri = { { v, v, v } };
+        vst3q_u32(row_buf + x * 3, tri);
+    }
+}
+
+/* Fast NEON 3x nearest upscale: 640x360 ARGB32 -> 1920x1080 ARGB32 (opaque alpha).
  * Uses a 7.5 KiB L1-cached row buffer so we NEVER read back from uncached ION memory! */
 static void upscale_3x(const uint32_t *src, uint32_t *dst)
 {
-    uint32_t row_buf[DISP_W];
+    uint32_t row_buf[DISP_W] __attribute__((aligned(64)));
     for (uint32_t y = 0; y < CANVAS_H; y++) {
-        const uint32_t *srow = src + y * CANVAS_W;
-        for (uint32_t x = 0; x < CANVAS_W; x++) {
-            uint32_t p = srow[x] | 0xFF000000u;
-            uint32_t dx = x * 3;
-            row_buf[dx] = p; row_buf[dx + 1] = p; row_buf[dx + 2] = p;
+        expand_640_to_1920_neon(src + y * CANVAS_W, row_buf);
+        uint32_t *d0 = dst + (y * 3 + 0) * DISP_W;
+        memcpy(d0,               row_buf, DISP_STRIDE);
+        memcpy(d0 + DISP_W,      row_buf, DISP_STRIDE);
+        memcpy(d0 + DISP_W * 2,  row_buf, DISP_STRIDE);
+    }
+}
+
+/* Zero-copy 1-pass NEON scaler: scales native SHM3 (640 x src_h, e.g. 240/480/576) directly
+ * into 1920x1080 ION DMA-BUF without touching work_canvas! Eliminates 1.8 MB/frame of RAM traffic.
+ * Bottom-left OSD pill (last 24 canvas rows) is composited only into those 24 rows in L1 cache. */
+static void upscale_shm3_direct_1pass_neon(const uint32_t *src, uint32_t src_h, uint32_t stride,
+                                           const uint32_t *ovl, const char *osd_text, uint32_t *dst)
+{
+    uint32_t row_buf[DISP_W] __attribute__((aligned(64)));
+    uint32_t tmp_row[CANVAS_W] __attribute__((aligned(64)));
+    uint32_t osd_strip[CANVAS_W * 24] __attribute__((aligned(64)));
+    const uint32_t osd_y0 = CANVAS_H - 24u;
+    int has_osd = (osd_text != NULL && osd_text[0] != '\0');
+    if (stride < CANVAS_W) stride = CANVAS_W;
+
+    if (has_osd) {
+        for (uint32_t ly = 0; ly < 24u; ly++) {
+            uint32_t sy = ((osd_y0 + ly) * src_h) / CANVAS_H;
+            memcpy(osd_strip + ly * CANVAS_W, src + sy * stride, CANVAS_W * 4);
         }
+        /* Draw bottom-left OSD pill inside the 24-row strip (y offset = 24 - bh - 8 = 1) */
+        int len = (int)strlen(osd_text);
+        int bw = len * 6 + 16;
+        if (10 + bw >= (int)CANVAS_W) bw = (int)CANVAS_W - 14;
+        for (int yy = 1; yy < 16; yy++) {
+            uint32_t *r = osd_strip + (uint32_t)yy * CANVAS_W;
+            for (int xx = 10; xx < 10 + bw; xx++) {
+                r[xx] = (yy == 1 || yy == 15 || xx == 10 || xx == 10 + bw - 1) ? 0xFF262C36u : 0xFF0D1117u;
+            }
+        }
+        /* Render 5x7 text directly into osd_strip at (18, 5) */
+        int tx = 18;
+        for (const char *p = osd_text; *p && tx + 6 < (int)CANVAS_W; p++, tx += 6) {
+            uint8_t g[7];
+            glyph_5x7(*p, g);
+            for (int gy = 0; gy < 7; gy++) {
+                uint32_t *r = osd_strip + (uint32_t)(5 + gy) * CANVAS_W;
+                for (int gx = 0; gx < 5; gx++) {
+                    if (g[gy] & (1u << (4 - gx))) r[tx + gx] = 0xFFF0F6FCu;
+                }
+            }
+        }
+    }
+
+    for (uint32_t y = 0; y < CANVAS_H; y++) {
+        const uint32_t *srow;
+        if (has_osd && y >= osd_y0) {
+            srow = osd_strip + (y - osd_y0) * CANVAS_W;
+        } else {
+            uint32_t sy = (y * src_h) / CANVAS_H;
+            srow = src + sy * stride;
+            if (ovl && y < SHM3_OVL_H) {
+                memcpy(tmp_row, srow, CANVAS_W * 4);
+                const uint32_t *orow = ovl + y * SHM3_OVL_W;
+                for (uint32_t x = 0; x < SHM3_OVL_W; x++) {
+                    uint32_t p = orow[x];
+                    if (p >> 24) tmp_row[x] = p;
+                }
+                srow = tmp_row;
+            }
+        }
+        expand_640_to_1920_neon(srow, row_buf);
         uint32_t *d0 = dst + (y * 3 + 0) * DISP_W;
         memcpy(d0,               row_buf, DISP_STRIDE);
         memcpy(d0 + DISP_W,      row_buf, DISP_STRIDE);
@@ -461,6 +538,68 @@ static void input_init(input_ctl_t *ic, const char *cmd_path, int band_idx, int 
     }
 }
 
+static void save_analog_conf(const input_ctl_t *ic)
+{
+    const char *tmp = ANALOG_CONF_PATH ".tmp";
+    FILE *fp = fopen(tmp, "w");
+    if (!fp) return;
+    fprintf(fp,
+            "band=%c\nch=%d\nstd=%d\nfast_bw=%d\nant=%d\nvsign=%d\naspect169=%d\nosd=%d\n",
+            k_band_names[ic->band_idx], ic->ch_idx + 1, ic->std_mode,
+            ic->fast_bw, ic->ant_mode, ic->vsign_pos, ic->aspect_16_9, ic->show_osd);
+    fclose(fp);
+    (void)rename(tmp, ANALOG_CONF_PATH);
+}
+
+static void load_and_apply_analog_conf(input_ctl_t *ic, int cli_band_set, int cli_ch_set)
+{
+    FILE *fp = fopen(ANALOG_CONF_PATH, "r");
+    if (!fp) return;
+    char line[64];
+    while (fgets(line, sizeof line, fp)) {
+        char *eq = strchr(line, '=');
+        if (!eq) continue;
+        *eq = '\0';
+        const char *k = line;
+        const char *v = eq + 1;
+        if (strcmp(k, "band") == 0 && !cli_band_set) {
+            char b = v[0];
+            if (b >= 'a' && b <= 'z') b = (char)(b - 'a' + 'A');
+            for (int i = 0; i < 5; i++) if (k_band_names[i] == b) { ic->band_idx = i; break; }
+        } else if (strcmp(k, "ch") == 0 && !cli_ch_set) {
+            int c = atoi(v);
+            if (c >= 1 && c <= 8) ic->ch_idx = c - 1;
+        } else if (strcmp(k, "std") == 0) {
+            int x = atoi(v);
+            if (x >= 0 && x <= 2) ic->std_mode = x;
+        } else if (strcmp(k, "fast_bw") == 0) {
+            ic->fast_bw = atoi(v) ? 1 : 0;
+        } else if (strcmp(k, "ant") == 0) {
+            int x = atoi(v);
+            if (x >= 0 && x <= 3) ic->ant_mode = x;
+        } else if (strcmp(k, "vsign") == 0) {
+            ic->vsign_pos = atoi(v) ? 1 : 0;
+        } else if (strcmp(k, "aspect169") == 0) {
+            ic->aspect_16_9 = atoi(v) ? 1 : 0;
+        } else if (strcmp(k, "osd") == 0) {
+            ic->show_osd = atoi(v) ? 1 : 0;
+        }
+    }
+    fclose(fp);
+    /* Push saved decoder preferences straight to analog.cmd so Analog boots locked! */
+    char cmd[192];
+    snprintf(cmd, sizeof cmd,
+             "set-standard %d\n%s%sset-ntsc-vflip %d\n%s",
+             ic->std_mode,
+             ic->fast_bw ? "set-vmode fast\n" : "set-vmode quality\n",
+             k_ant_cmds[ic->ant_mode],
+             ic->vsign_pos,
+             ic->aspect_16_9 ? "set-aspect 16:9\n" : "set-aspect 4:3\n");
+    send_analog_cmd(ic->cmd_path, cmd);
+    fprintf(stderr, "n3_analog_disp: loaded %s (std=%d fast=%d ant=%s vsign=%d)\n",
+            ANALOG_CONF_PATH, ic->std_mode, ic->fast_bw, k_ant_names[ic->ant_mode], ic->vsign_pos);
+}
+
 static void apply_menu_change(input_ctl_t *ic, int delta)
 {
     char cmd[64];
@@ -490,6 +629,7 @@ static void apply_menu_change(input_ctl_t *ic, int delta)
     } else if (ic->menu_cursor == 8) {
         ic->show_osd = !ic->show_osd;
     }
+    save_analog_conf(ic);
 }
 
 static void input_poll(input_ctl_t *ic)
@@ -579,6 +719,8 @@ int main(int argc, char **argv)
     int no_osd = 0;
     int init_band = 0; /* R */
     int init_ch = 4;   /* ch 5 (0-based) */
+    int cli_band_set = 0;
+    int cli_ch_set = 0;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--shm") == 0 && i + 1 < argc) {
@@ -589,11 +731,11 @@ int main(int argc, char **argv)
             char b = argv[++i][0];
             if (b >= 'a' && b <= 'z') b = (char)(b - 'a' + 'A');
             for (int k = 0; k < 5; k++) {
-                if (k_band_names[k] == b) { init_band = k; break; }
+                if (k_band_names[k] == b) { init_band = k; cli_band_set = 1; break; }
             }
         } else if (strcmp(argv[i], "--ch") == 0 && i + 1 < argc) {
             int c = atoi(argv[++i]);
-            if (c >= 1 && c <= 8) init_ch = c - 1;
+            if (c >= 1 && c <= 8) { init_ch = c - 1; cli_ch_set = 1; }
         } else if (strcmp(argv[i], "--synth-test") == 0) {
             synth_test = 1;
         } else if (strcmp(argv[i], "--no-osd") == 0) {
@@ -601,6 +743,17 @@ int main(int argc, char **argv)
         } else if (strcmp(argv[i], "--duration") == 0 && i + 1 < argc) {
             duration_sec = atoi(argv[++i]);
         }
+    }
+
+    /* Pin display thread to Core 3 (isolated from USB Core 0 & CVBS decode Cores 1-2) + SCHED_FIFO prio 20 */
+    {
+        cpu_set_t cpuset;
+        CPU_ZERO(&cpuset);
+        CPU_SET(3, &cpuset);
+        int aff_rc = sched_setaffinity(0, sizeof cpuset, &cpuset);
+        struct sched_param sp = { .sched_priority = 20 };
+        int rt_rc = sched_setscheduler(0, SCHED_FIFO, &sp);
+        fprintf(stderr, "n3_analog_disp: RT pin core=3 (aff=%d fifo20=%d)\n", aff_rc, rt_rc);
     }
 
     signal(SIGINT, on_sig);
@@ -688,6 +841,9 @@ int main(int argc, char **argv)
 
     input_ctl_t ic;
     input_init(&ic, cmd_path, init_band, init_ch, !no_osd);
+    if (!synth_test) {
+        load_and_apply_analog_conf(&ic, cli_band_set, cli_ch_set);
+    }
 
     uint32_t *work_canvas = malloc(CANVAS_W * CANVAS_H * 4);
     uint64_t t_start = now_us();
@@ -775,23 +931,32 @@ int main(int argc, char **argv)
         uint32_t sw = sl->w, sh = sl->h, sstride = sl->stride, sfmt = sl->fmt;
         if (sw == 0 || sh == 0 || sw > SHM3_MAX_W || sh > SHM3_MAX_H) continue;
 
-        resample_shm3_to_640x360(shm->pixels[sidx], sw, sh, sstride, shm->ovl,
-                                 ic.aspect_16_9, (sfmt & SHM3_FMT_UI), work_canvas);
-
+        char osd[96];
+        osd[0] = '\0';
         if (ic.show_osd) {
-            char osd[96];
-            snprintf(osd, sizeof osd, "N3 %c%d %uMHZ | RSSI %dDB | %.1f FPS | %s | OK:MENU",
+            snprintf(osd, sizeof osd, "N3 %c%d %uMHZ | RSSI %dDB | %.1f FPS | %s %s | OK:MENU",
                      k_band_names[ic.band_idx], ic.ch_idx + 1,
                      shm->freq_mhz, shm->signal_db, cur_fps,
-                     ic.fast_bw ? "BW" : "CLR");
-            draw_osd_banner(work_canvas, osd);
+                     ic.fast_bw ? "BW" : "CLR", k_ant_names[ic.ant_mode]);
         }
-        if (ic.menu_open) {
-            draw_quick_menu(work_canvas, ic.menu_cursor, ic.band_idx, ic.ch_idx,
-                            ic.std_mode, ic.fast_bw, ic.ant_mode, ic.vsign_pos,
-                            ic.aspect_16_9, ic.show_osd);
+
+        if (!ic.menu_open && !(sfmt & SHM3_FMT_UI) && sw == CANVAS_W && ic.aspect_16_9) {
+            /* Fast 1-pass NEON path: SHM3 -> ION directly (zero work_canvas round-trip!) */
+            upscale_shm3_direct_1pass_neon(shm->pixels[sidx], sh, sstride, shm->ovl,
+                                           ic.show_osd ? osd : NULL, (uint32_t *)ion_va[slot]);
+        } else {
+            resample_shm3_to_640x360(shm->pixels[sidx], sw, sh, sstride, shm->ovl,
+                                     ic.aspect_16_9, (sfmt & SHM3_FMT_UI), work_canvas);
+            if (ic.show_osd) {
+                draw_osd_banner(work_canvas, osd);
+            }
+            if (ic.menu_open) {
+                draw_quick_menu(work_canvas, ic.menu_cursor, ic.band_idx, ic.ch_idx,
+                                ic.std_mode, ic.fast_bw, ic.ant_mode, ic.vsign_pos,
+                                ic.aspect_16_9, ic.show_osd);
+            }
+            upscale_3x(work_canvas, (uint32_t *)ion_va[slot]);
         }
-        upscale_3x(work_canvas, (uint32_t *)ion_va[slot]);
         disp_push(disp_inst, plane, desc[slot]);
         slot ^= 1;
         frames++;
