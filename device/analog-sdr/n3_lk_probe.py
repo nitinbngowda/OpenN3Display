@@ -40,10 +40,11 @@ from typing import Any
 CP_IDLE_WFI_PATTERN = bytes.fromhex("30bffde7")
 
 # Little-endian Thumb-2 bytes for:
-#   f89b 0000  ldrb.w r0, [fp]
+#   f89b 000x  ldrb.w r0, [fp, #imm]  (G3 uses #0 -> 9bf80000; N3 01.00.0900 uses #1 -> 9bf80100)
 #   40f0       lsrs   r0, r6
 #   07c0       lsls   r0, r0, #31
-L1C_SEIZE_PREFIX = bytes.fromhex("9bf80000f040c007")
+L1C_SEIZE_SUFFIX = bytes.fromhex("f040c007")
+L1C_LDRB_FP_PREFIX = bytes.fromhex("9bf8")
 
 _LK_DW_LINE_RE = re.compile(
     r"^\s*(?:0x)?([0-9a-fA-F]{8})\s*:\s*((?:[0-9a-fA-F]{8}\s*)+)"
@@ -198,32 +199,34 @@ def analyze_n3_l1c_bllk_seize(
     hits: list[dict[str, Any]] = []
     pos = 0
     while True:
-        found = data.find(L1C_SEIZE_PREFIX, pos)
+        found = data.find(L1C_SEIZE_SUFFIX, pos)
         if found < 0:
             break
-        beq_off = found + len(L1C_SEIZE_PREFIX)
-        if beq_off + 2 <= len(data):
-            beq_hw = struct.unpack_from("<H", data, beq_off)[0]
-            if (beq_hw & 0xFF00) == 0xD000:
-                b_uncond_hw = (beq_hw & 0x00FF) | 0xE000
-                word_off = beq_off & ~3
-                if word_off + 4 <= len(data):
-                    orig_word = struct.unpack_from("<I", data, word_off)[0]
-                    if (beq_off & 3) == 0:
-                        patch_word = (orig_word & 0xFFFF0000) | b_uncond_hw
-                    else:
-                        patch_word = (orig_word & 0x0000FFFF) | (b_uncond_hw << 16)
-                    seize_addr = base + word_off
-                    hits.append(
-                        {
-                            "beq_addr": base + beq_off,
-                            "seize_addr": seize_addr,
-                            "orig_hw": beq_hw,
-                            "patch_hw": b_uncond_hw,
-                            "seize_orig": f"{orig_word:08x}",
-                            "seize_patch": patch_word,
-                        }
-                    )
+        # Verify preceding 4 bytes are ldrb.w r0, [fp, #imm12] (9b f8 xx 00)
+        if found >= 4 and data[found - 4 : found - 2] == L1C_LDRB_FP_PREFIX and data[found - 1] == 0x00:
+            beq_off = found + len(L1C_SEIZE_SUFFIX)
+            if beq_off + 2 <= len(data):
+                beq_hw = struct.unpack_from("<H", data, beq_off)[0]
+                if (beq_hw & 0xFF00) == 0xD000:
+                    b_uncond_hw = (beq_hw & 0x00FF) | 0xE000
+                    word_off = beq_off & ~3
+                    if word_off + 4 <= len(data):
+                        orig_word = struct.unpack_from("<I", data, word_off)[0]
+                        if (beq_off & 3) == 0:
+                            patch_word = (orig_word & 0xFFFF0000) | b_uncond_hw
+                        else:
+                            patch_word = (orig_word & 0x0000FFFF) | (b_uncond_hw << 16)
+                        seize_addr = base + word_off
+                        hits.append(
+                            {
+                                "beq_addr": base + beq_off,
+                                "seize_addr": seize_addr,
+                                "orig_hw": beq_hw,
+                                "patch_hw": b_uncond_hw,
+                                "seize_orig": f"{orig_word:08x}",
+                                "seize_patch": patch_word,
+                            }
+                        )
         pos = found + 2
 
     if not hits:
