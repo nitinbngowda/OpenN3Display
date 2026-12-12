@@ -425,6 +425,14 @@ cmd_setup() {
             lk_send_cmd "mw 0x7104b058 0x000008ec" 60000 >/dev/null
             lk_send_cmd "mw 0x7104b064 0x00000064" 60000 >/dev/null
             lk_send_cmd "mw 0x7104b068 0x000001f4" 60000 >/dev/null
+            # Lock N3 (01.00.0900) L1C2 idle scan state permanently in rx_state==2 (2-word Mute-Lock:
+            # eliminates 320ms/480ms mute windows -> 0% concealed rows, continuous 5.8 GHz RX!)
+            pre_l1c2="$(lk_send_cmd "dw 0x73029d94 1" 200000)"
+            if printf '%s' "$pre_l1c2" | grep -qi "09122217"; then
+                lk_send_cmd "mw 0x73029d94 0x22022217" 60000 >/dev/null
+                lk_send_cmd "mw 0x73029db0 0x7320e040" 60000 >/dev/null
+                log_msg "N3 L1C2 2-word Mute-Lock applied (rx_state=2 100%, 0% mute)"
+            fi
         fi
         log_msg "L1C Band 4 expanded to 5470.5-5969.5 MHz"
     else
@@ -441,7 +449,7 @@ cmd_setup() {
     sleep 2
     stop_uart_reader
 
-    node="$(find_usb_devnode 2ca3 1020 32)" || { fail_and_revert "hooked AP 2ca3:1020 timeout"; return 1; }
+    node="$(find_usb_devnode 2ca3 1020 80)" || { fail_and_revert "hooked AP 2ca3:1020 timeout"; return 1; }
     log_msg "hooked AP enumerated 2ca3:1020 at $node"
 
     popup_set "SETUP" "92" "SETTING UP ANALOG RF..." "STARTING 5.8 GHZ RF FRONT-END"
@@ -450,7 +458,7 @@ cmd_setup() {
 
     popup_set "SETUP" "96" "SETTING UP ANALOG RF..." "VERIFYING ANALOG RX LINK"
     tries=0
-    while [ "$tries" -lt 10 ]; do
+    while [ "$tries" -lt 20 ]; do
         if [ -x "$USB3_CTL" ] && "$USB3_CTL" ping >/dev/null 2>&1; then
             log_msg "SETUP OK: Sparrow2 volatile Analog RX online!"
             popup_set "DONE" "100" "ANALOG SOURCE READY" "VOLATILE RAM ONLY - REBOOT RESTORES STOCK"

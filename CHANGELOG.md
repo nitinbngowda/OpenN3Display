@@ -2,6 +2,23 @@
 
 All notable changes to **OpenN3Display** are documented in this file.
 
+## [0.3.1] — N3 Analog Stability, L1C2 Mute-Lock, OpenGoggles Guards & 11-Row Menu
+
+### Fixed
+- **Matching v10 Sparrow2 Hook (`device/prebuilt/analog/s2_ap_hook.bin`, `16,125 B`):** Updated from v9.1 (`16,940 B`) so the N3 AP hook matches `s2_sdr_daemon` v10's `10.24 MSPS` 3:2 polyphase & `7.68 MSPS` flags.
+- **Restored N3 `01.00.0900` 2-Word L1C2 Mute-Lock in `s2_rf_switch.sh`:** Applies `0x73029d94 → 0x22022217` and `0x73029db0 → 0x7320e040` on `e3t_zv300` (eliminating 320 ms/480 ms mute windows), plus widened hooked-AP enumeration window (`8s → 20s`, `OpenGoggles 938a80d`) and post-bringup ping retries (`10 → 20`).
+- **Fixed Cold-Boot Zombie Daemon (`n3_analog_launcher.sh`):** Tracks `sdr_daemon.pid` and uses `pkill -f` so `/vendor/odji_s2_sdr_daemon` and `/vendor/odji_n3_analog_disp` always terminate cleanly on exit (preventing `post-bringup ping failed` & USB contention on subsequent launches).
+- **Fixed Cold-Boot Exit-to-Stock Black Screen (`n3_menu_supervisor.sh`):** Clears stale `glasses_stop`/`glasses_start` flags after `n3_analog_launcher.sh` returns so `dji_glasses` is never killed right after restoration.
+- **Fixed SHM3 Frame-Drop Bug (`n3_analog_disp.c`):** Removed overly strict `gen1 != gen0` frame rejection that dropped locked 60–89 FPS fields down to 1.5 FPS, and switched OSD FPS readout to a rolling 2-second window.
+
+### Added
+- **`OpenGoggles` (`e9cc748`, `14e545b`, MIT) N3 SDR Hardening (`s2_sdr_daemon`):**
+  - Frozen-scan guard (`2s` cooldown on identical `CMD_SCAN_CH` diversity buffers) + RFIC gain write suppression (`if (idx == g_rf_gain_idx) return;`) + 30s locked diversity backoff (prevents periodic 4 ms blitz stalls during locked 60 FPS video).
+  - SMPTE-calibrated NTSC chroma V-sign default (`-1`), live-toggleable from the on-screen menu.
+- **Expanded 11-Row 2-Button On-Screen Analog Settings Menu (`n3_analog_disp.c`):** Added **`ANTENNA`** (`AUTO / ANT2 / ANT3 / DUAL`) and **`NTSC V-SIGN`** (`-1 (SMPTE) / +1`) toggles.
+
+---
+
 ## [0.3.0] — AnalG3N v10 Color CVBS Comb-Filter Upgrade, Expanded On-Screen Menu & Support Bundle Export
 
 ### Added & Upgraded

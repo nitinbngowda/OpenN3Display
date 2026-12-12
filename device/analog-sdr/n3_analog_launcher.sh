@@ -72,24 +72,47 @@ sync_runtime() {
     fi
 }
 
-# Verified SIGTERM -> SIGKILL stop so stale processes can never hold usb0bulk10 or /dev/dji_display
+# Verified SIGTERM -> SIGKILL stop so stale processes (both /data/dji/analog/* and /vendor/odji_*)
+# can never hold usb0bulk10 or /dev/dji_display
+daemon_running() {
+    if [ -f "$RUN_DIR/sdr_daemon.pid" ]; then
+        dp="$(cat "$RUN_DIR/sdr_daemon.pid" 2>/dev/null)"
+        [ -n "$dp" ] && kill -0 "$dp" 2>/dev/null && return 0
+    fi
+    pgrep -f 's2_sdr_daemon' >/dev/null 2>&1
+}
+
+disp_running() {
+    pgrep -f 'n3_analog_disp' >/dev/null 2>&1
+}
+
 stop_daemons() {
-    pkill -x n3_analog_disp 2>/dev/null
-    if [ -f "$RUN_DIR/analog.cmd" ] && pgrep -x s2_sdr_daemon >/dev/null 2>&1; then
+    pkill -f 'n3_analog_disp' 2>/dev/null
+    if [ -f "$RUN_DIR/analog.cmd" ] && daemon_running; then
         echo "set-mode digital" >> "$RUN_DIR/analog.cmd" 2>/dev/null
         sleep 0.3
     fi
-    pkill -x s2_sdr_daemon 2>/dev/null
+    if [ -f "$RUN_DIR/sdr_daemon.pid" ]; then
+        dp="$(cat "$RUN_DIR/sdr_daemon.pid" 2>/dev/null)"
+        [ -n "$dp" ] && kill "$dp" 2>/dev/null
+    fi
+    pkill -f 's2_sdr_daemon' 2>/dev/null
     i=0
     while [ "$i" -lt 10 ]; do
-        if ! pgrep -x n3_analog_disp >/dev/null 2>&1 && ! pgrep -x s2_sdr_daemon >/dev/null 2>&1; then
+        if ! disp_running && ! daemon_running; then
+            rm -f "$RUN_DIR/sdr_daemon.pid"
             return 0
         fi
         sleep 0.2
         i=$((i + 1))
     done
-    pkill -9 -x n3_analog_disp 2>/dev/null
-    pkill -9 -x s2_sdr_daemon 2>/dev/null
+    if [ -f "$RUN_DIR/sdr_daemon.pid" ]; then
+        dp="$(cat "$RUN_DIR/sdr_daemon.pid" 2>/dev/null)"
+        [ -n "$dp" ] && kill -9 "$dp" 2>/dev/null
+    fi
+    pkill -9 -f 'n3_analog_disp' 2>/dev/null
+    pkill -9 -f 's2_sdr_daemon' 2>/dev/null
+    rm -f "$RUN_DIR/sdr_daemon.pid"
     sleep 0.2
 }
 
@@ -158,6 +181,7 @@ case "$cmd" in
         wait_glasses_stopped || { echo "ERROR: dji_glasses did not stop in time"; setprop dji.glasses_service 1; exit 1; }
         rm -f "$RUN_DIR/sdr-shm.bin" "$RUN_DIR/analog.cmd" "$RUN_DIR/analog.status"
         nohup "$DAEMON_BIN" </dev/null >"$RUN_DIR/sdr_daemon.log" 2>&1 &
+        echo "$!" > "$RUN_DIR/sdr_daemon.pid"
         sleep 0.8
         echo "set-mode analog band $BAND ch $CH freq $FREQ" >> "$RUN_DIR/analog.cmd"
         if [ "$DUR" -gt 0 ] 2>/dev/null; then
@@ -172,11 +196,11 @@ case "$cmd" in
             ok=0
             i=0
             while [ "$i" -lt 25 ]; do
-                if pgrep -x n3_analog_disp >/dev/null 2>&1 && [ -f "$RUN_DIR/sdr-shm.bin" ]; then
+                if disp_running && [ -f "$RUN_DIR/sdr-shm.bin" ]; then
                     ok=1
                     break
                 fi
-                if ! pgrep -x n3_analog_disp >/dev/null 2>&1 && [ "$i" -gt 4 ]; then
+                if ! disp_running && [ "$i" -gt 4 ]; then
                     break
                 fi
                 sleep 0.2
@@ -205,6 +229,7 @@ case "$cmd" in
         wait_glasses_stopped || { echo "ERROR: dji_glasses did not stop in time"; exit 1; }
         rm -f "$RUN_DIR/sdr-shm.bin" "$RUN_DIR/analog.cmd" "$RUN_DIR/analog.status"
         "$DAEMON_BIN" >"$RUN_DIR/sdr_daemon.log" 2>&1 &
+        echo "$!" > "$RUN_DIR/sdr_daemon.pid"
         sleep 0.8
         echo "set-mode analog band $BAND ch $CH freq $FREQ" >> "$RUN_DIR/analog.cmd"
         "$DISP_BIN" --shm "$RUN_DIR/sdr-shm.bin" --band "$BAND" --ch "$CH" >"$RUN_DIR/analog_disp.log" 2>&1
@@ -219,7 +244,7 @@ case "$cmd" in
         BAND="${1:-R}"
         CH="${2:-5}"
         FREQ="${3:-5806}"
-        if ! pgrep -x s2_sdr_daemon >/dev/null 2>&1; then
+        if ! daemon_running; then
             echo "ERROR: Analog mode is not running. Click Start 5.8 GHz Analog first."
             exit 1
         fi

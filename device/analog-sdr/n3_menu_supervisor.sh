@@ -158,6 +158,7 @@ while true; do
                 /system/bin/sh "$ANALOG_HOME/n3_analog_launcher.sh" synth-menu "${band:-6}" >> "$LOG" 2>&1
             fi
             log "Analog session ended — restoring UI with Settings > Analog menu"
+            rm -f "$CMD_STOP" "$CMD_START"
             sleep 0.6
             if [ -f "$RUN_DIR/menu_helper.pid" ]; then
                 echo 1 > "$CMD_START"
