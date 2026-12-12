@@ -51,12 +51,24 @@ jobs:
       - name: Compile n3_dxgi_nvenc.cpp (MinGW-w64) and run CLI smoke tests
         shell: pwsh
         run: |
-          $cc = Get-Command "x86_64-w64-mingw32-clang++.exe" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
-          if (-not $cc) {
-            $cc = Get-Command "g++.exe" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          $cc = $null
+          $candidates = @(
+            (Get-Command "x86_64-w64-mingw32-clang++.exe" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source),
+            "C:\msys64\ucrt64\bin\g++.exe",
+            "C:\msys64\mingw64\bin\g++.exe"
+          )
+          foreach ($cand in $candidates) {
+            if ($cand -and (Test-Path $cand)) { $cc = $cand; break }
           }
-          if (-not $cc) { throw "No MinGW C++ compiler found on runner" }
+          if (-not $cc) {
+            Write-Host "Installing LLVM-MinGW UCRT via winget..."
+            winget install -e --id MartinStorsjo.LLVM-MinGW.UCRT --silent --accept-package-agreements --accept-source-agreements
+            $found = Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet\Packages\MartinStorsjo.LLVM-MinGW.UCRT*\*\bin\x86_64-w64-mingw32-clang++.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($found) { $cc = $found.FullName }
+          }
+          if (-not $cc) { throw "No modern MinGW-w64/LLVM-MinGW C++ compiler found on runner" }
           Write-Host "Compiling with $cc..."
+          & $cc --version
           & $cc -O2 -std=c++17 -D_WIN32_WINNT=0x0A00 -Wall -Wextra -static `
             host/dxgi-nvenc-sender/n3_dxgi_nvenc.cpp `
             -o host/dxgi-nvenc-sender/n3_dxgi_nvenc_ci.exe `

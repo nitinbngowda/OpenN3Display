@@ -337,8 +337,10 @@ cmd_setup() {
 
     # Detect target goggles hardware profile & abort BEFORE touching RF if firmware is unsupported
     prod="$(getprop ro.product.device 2>/dev/null || true)"
-    fw_raw="$(getprop ro.dji.version 2>/dev/null; echo " "; getprop ro.build.display.id 2>/dev/null; echo " "; getprop ro.build.version.incremental 2>/dev/null; echo " "; head -n 1 /etc/dji_version 2>/dev/null || true)"
-    fw_ver="$(printf '%s\n' "$fw_raw" | grep -oE '[0-9]{2}\.[0-9]{2}\.[0-9]{4}' | head -n 1 || true)"
+    fw_raw="$(getprop dji.prop.external_version 2>/dev/null; echo " "; getprop ro.dji.version 2>/dev/null; echo " "; getprop ro.build.display.id 2>/dev/null; echo " "; head -n 1 /etc/dji_version 2>/dev/null || true)"
+    fw_ver="$(printf '%s\n' "$fw_raw" | grep -oE '[0-9]{2}\.[0-9]{2}\.[0-9]{2}\.?[0-9]{2}' | head -n 1 | sed -E 's/^([0-9]{2}\.[0-9]{2}\.[0-9]{2})\.([0-9]{2})$/\1\2/' || true)"
+    FW_BASE="/vendor/modem_firmware/sparrow2"
+    FW_SUB="$FW_BASE"
     case "$prod" in
         e3t_zv902)
             HOOK_BIN="$VENDOR_ODJI/s2_ap_hook_g3.bin"
@@ -357,6 +359,11 @@ cmd_setup() {
                 sleep 2
                 popup_clear
                 return 1
+            fi
+            # Always stage from za530_lite (O4 Air Unit Lite) on N3 01.00.0900 so Analog works
+            # regardless of which aircraft (za530_pro, wa520, wa530, etc.) is currently linked at root!
+            if [ -f "$FW_BASE/za530_lite/ap.img" ] && [ -f "$FW_BASE/za530_lite/l1c.img" ]; then
+                FW_SUB="$FW_BASE/za530_lite"
             fi
             HOOK_BIN="$ANALOG_HOME/s2_ap_hook.bin"
             [ -f "$HOOK_BIN" ] || HOOK_BIN="$VENDOR_ODJI/s2_ap_hook.bin"
@@ -417,21 +424,22 @@ cmd_setup() {
     lk_sync_prompt || { fail_and_revert "LK UART prompt sync failed"; return 1; }
     lk_send_cmd "mb 0x6110bcc9 0x57" 200000 >/dev/null
 
-    # Stage all 12 stock images into volatile Sparrow2 RAM
+    # Stage all 12 stock images into volatile Sparrow2 RAM (using pinned $FW_SUB on N3)
+    log_msg "staging Sparrow2 images from $FW_SUB"
     stage_idx=0
     for spec in \
-        "modem-pub_key:/vendor/modem_firmware/sparrow2/bootarea.img" \
-        "modem-sparrow-scp:/vendor/modem_firmware/sparrow2/scp.img" \
+        "modem-pub_key:$FW_BASE/bootarea.img" \
+        "modem-sparrow-scp:$FW_SUB/scp.img" \
         "modem-sparrow-info:/cali/sdr/nvram/share_info.bin" \
         "modem-sparrow-amt:/cali/sdr/nvram/amt.bin" \
-        "modem-sparrow-pwr:/vendor/modem_firmware/sparrow2/pwr.bin" \
+        "modem-sparrow-pwr:$FW_SUB/pwr.bin" \
         "modem-sparrow-cpnvram:/cali/sdr/nvram/cp_nvram.bin" \
         "modem-sparrow-rfnvram:/cali/sdr/nvram/rf_nvram.bin" \
-        "modem-sparrow-ipc:/vendor/modem_firmware/sparrow2/ipc.bin" \
-        "modem-sparrow-dsp:/vendor/modem_firmware/sparrow2/dsp.img" \
-        "modem-sparrow-l1c:/vendor/modem_firmware/sparrow2/l1c.img" \
-        "modem-sparrow-cp:/vendor/modem_firmware/sparrow2/cp.img" \
-        "modem-sparrow-ap:/vendor/modem_firmware/sparrow2/ap.img"
+        "modem-sparrow-ipc:$FW_SUB/ipc.bin" \
+        "modem-sparrow-dsp:$FW_SUB/dsp.img" \
+        "modem-sparrow-l1c:$FW_SUB/l1c.img" \
+        "modem-sparrow-cp:$FW_SUB/cp.img" \
+        "modem-sparrow-ap:$FW_SUB/ap.img"
     do
         stage_idx=$((stage_idx + 1))
         part="${spec%%:*}"
@@ -612,7 +620,7 @@ cmd_setup() {
         lk_send_cmd "mb $addr 0x06" 60000 >/dev/null
     done
 
-    DIE_PROBE_ALLOW_SEND=1 "$DIE_PROBE" "$lk_node" fbflash modem-sparrow-dsp /vendor/modem_firmware/sparrow2/dsp.img >/dev/null 2>&1 || true
+    DIE_PROBE_ALLOW_SEND=1 "$DIE_PROBE" "$lk_node" fbflash modem-sparrow-dsp "$FW_SUB/dsp.img" >/dev/null 2>&1 || true
     sleep 2
     stop_uart_reader
 

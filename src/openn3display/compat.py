@@ -10,7 +10,7 @@ from typing import Any
 
 from .paths import resource_root
 
-_FW_VER_RE = re.compile(r"\b(\d{2}\.\d{2}\.\d{4})\b")
+_FW_VER_RE = re.compile(r"\b(\d{2}\.\d{2}\.\d{2})\.?(\d{2})\b")
 
 
 @dataclass(frozen=True)
@@ -34,9 +34,9 @@ def load_compatibility_manifest(path: Path | None = None) -> dict[str, Any]:
 
 
 def extract_firmware_version(raw: str) -> str:
-    """Extract a DJI `XX.XX.XXXX` firmware version string from getprop/version text, if present."""
+    """Extract and normalize a DJI `XX.XX.XXXX` (or `XX.XX.XX.XX`) firmware version string."""
     m = _FW_VER_RE.search(raw or "")
-    return m.group(1) if m else ""
+    return f"{m.group(1)}{m.group(2)}" if m else ""
 
 
 def check_device_compatibility(
@@ -61,6 +61,7 @@ def check_device_compatibility(
     try:
         r = dev.shell(
             "echo DEV=$(getprop ro.product.device); "
+            "echo FW0=$(getprop dji.prop.external_version); "
             "echo FW1=$(getprop ro.dji.version); "
             "echo FW2=$(getprop ro.build.display.id); "
             "echo FW3=$(getprop ro.build.version.incremental); "
@@ -80,7 +81,7 @@ def check_device_compatibility(
         line = line.strip()
         if line.startswith("DEV="):
             dev_id = line[4:].strip()
-        elif line.startswith(("FW1=", "FW2=", "FW3=", "FW4=")):
+        elif line.startswith(("FW0=", "FW1=", "FW2=", "FW3=", "FW4=")):
             val = line[4:].strip()
             if val:
                 fw_candidates.append(val)
