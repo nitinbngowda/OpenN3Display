@@ -51,6 +51,8 @@ jobs:
       - name: Compile n3_dxgi_nvenc.cpp (MinGW-w64) and run CLI smoke tests
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $ErrorActionPreference = "Stop"
           $cc = $null
           $candidates = @(
             (Get-Command "x86_64-w64-mingw32-clang++.exe" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source),
@@ -73,18 +75,21 @@ jobs:
             host/dxgi-nvenc-sender/n3_dxgi_nvenc.cpp `
             -o host/dxgi-nvenc-sender/n3_dxgi_nvenc_ci.exe `
             -ld3d11 -ldxgi -lws2_32 -luser32
-          if ($LASTEXITCODE -ne 0) { throw "Native sender compilation failed" }
-          $ver = & host/dxgi-nvenc-sender/n3_dxgi_nvenc_ci.exe --version
+          if ($LASTEXITCODE -ne 0) { throw "Native sender compilation failed (rc=$LASTEXITCODE)" }
+          $exe = (Resolve-Path "host/dxgi-nvenc-sender/n3_dxgi_nvenc_ci.exe").Path
+          $ver = & $exe --version
           if ($LASTEXITCODE -ne 0 -or $ver -notmatch "n3_dxgi_nvenc") { throw "Unexpected --version output: $ver" }
+          Write-Host "Version OK: $ver"
           # Must reject >3840x2160 resolution with exit code 2
-          & host/dxgi-nvenc-sender/n3_dxgi_nvenc_ci.exe --width 7680 --height 4320 --dry-run
-          if ($LASTEXITCODE -ne 2) { throw "Expected exit 2 for 7680x4320, got $LASTEXITCODE" }
+          $p1 = Start-Process -FilePath $exe -ArgumentList "--width","7680","--height","4320","--dry-run" -Wait -PassThru -NoNewWindow
+          if ($p1.ExitCode -ne 2) { throw "Expected exit 2 for 7680x4320, got $($p1.ExitCode)" }
           # Must reject invalid port with exit code 2
-          & host/dxgi-nvenc-sender/n3_dxgi_nvenc_ci.exe --port 0 --dry-run
-          if ($LASTEXITCODE -ne 2) { throw "Expected exit 2 for port 0, got $LASTEXITCODE" }
+          $p2 = Start-Process -FilePath $exe -ArgumentList "--port","0","--dry-run" -Wait -PassThru -NoNewWindow
+          if ($p2.ExitCode -ne 2) { throw "Expected exit 2 for port 0, got $($p2.ExitCode)" }
           # Headless runner has no NVIDIA GPU -> --probe must exit cleanly (0 or 3, never crash)
-          & host/dxgi-nvenc-sender/n3_dxgi_nvenc_ci.exe --probe
-          if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 3) { throw "Unexpected --probe exit code: $LASTEXITCODE" }
+          $p3 = Start-Process -FilePath $exe -ArgumentList "--probe" -Wait -PassThru -NoNewWindow
+          if ($p3.ExitCode -ne 0 -and $p3.ExitCode -ne 3) { throw "Unexpected --probe exit code: $($p3.ExitCode)" }
+          Write-Host "CLI smoke tests passed (probe exit=$($p3.ExitCode))"
 
   test-and-build:
     runs-on: windows-latest
