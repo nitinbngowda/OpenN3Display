@@ -904,7 +904,10 @@ class DeviceController:
         )
         if rc != 0:
             return False, f"Failed removing persistence files (rc={rc}): {err}"
-        self.shell(f"rm -f {DEVICE_SCRATCH}/persist.sh.stage {DEVICE_SCRATCH}/blk.stage {DEVICE_SCRATCH}/tag.stage {DEVICE_SCRATCH}/pchk 2>/dev/null || true")
+        self.shell(
+            f"rm -f {DEVICE_SCRATCH}/persist.sh.stage {DEVICE_SCRATCH}/blk.stage "
+            f"{DEVICE_SCRATCH}/tag.stage {DEVICE_SCRATCH}/pchk {DEVICE_SCRATCH}/persist.log 2>/dev/null || true"
+        )
 
         armed, detail = self.check_persistent_root()
         if armed:

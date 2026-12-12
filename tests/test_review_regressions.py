@@ -247,3 +247,16 @@ def test_analog_shell_scripts_hardening() -> None:
     assert "pid_is_menu_sup" in sup_sh
     assert "/proc/$p/cmdline" in sup_sh
     assert "recover --no-ui" in sup_sh
+
+
+def test_analog_status_uses_ground_truth_persistent_root_check() -> None:
+    ctl = AnalogController(StreamConfig())
+    ctl._has_adb = MagicMock(return_value=True)  # type: ignore[method-assign]
+    ctl.dev.shell = MagicMock(  # type: ignore[method-assign]
+        return_value=MagicMock(returncode=0, stdout="BUNDLE=1\nMENU=1\nBOOTMENU=1\nDISP=0\nHOOK=0\n", stderr="")
+    )
+    # Even if stale persist.log exists on device, check_persistent_root() == False must report False
+    ctl.dev.check_persistent_root = MagicMock(return_value=(False, "NOT INSTALLED"))  # type: ignore[method-assign]
+    st = ctl.query_analog_status()
+    assert st["persist_armed"] is False
+    assert st["menu_persistent"] is False

@@ -1238,7 +1238,7 @@ class OpenN3DisplayApp(tk.Tk):
         adb_ok = bool(st.get("adb_ok")) or bool(self._last_status and self._last_status.adb_ok)
         bundle_ok = bool(st.get("bundle_installed"))
         menu_ok = bool(st.get("menu_installed"))
-        persist_ok = bool(self._last_persist_ok or st.get("persist_armed"))
+        persist_ok = bool(self._last_persist_ok)
 
         try:
             self.btn_install_persist.configure(
@@ -1730,6 +1730,8 @@ class OpenN3DisplayApp(tk.Tk):
         bundle_ok = bool(st.get("bundle_installed"))
         menu_ok = bool(st.get("menu_installed"))
         persist_ok = bool(st.get("persist_armed"))
+        if adb_ok:
+            self._last_persist_ok = persist_ok
         menu_persistent = bool(st.get("menu_persistent"))
         running = bool(st.get("analog_running"))
         hooked = bool(st.get("sparrow2_hook"))
