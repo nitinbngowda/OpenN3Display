@@ -184,21 +184,17 @@ Following the first live analog Betaflight quadcopter field test on DJI Goggles 
 
 Live bench testing with a real 5.8 GHz NTSC analog VTX (`A1 5865 MHz`, `RSSI -22 to -26 dB`) uncovered and resolved six N3-specific hardware and lifecycle bottlenecks:
 
-### 10.1 Exact N3 `01.00.0900` L1C2 Eagle DSP 0-Stall Patch (LIVE-VERIFIED IN LK)
+### 10.1 N3 `01.00.0900` L1C2 Eagle DSP IPC Disassembly Note (Negative Result — Do Not Patch `0x73052e1e`)
 Dumping N3's live decrypted `L1C2` (`0x73018000..0x73078000`, `393,216 B` via `s2_usb3_ctl read`) and disassembling with `llvm-objdump --triple=thumbv7em-none-eabi` mapped all 4 callers of N3's Eagle DSP IPC veneer (`0x7305bbf8` → `bx 0x00045201`):
 
 | N3 L1C2 Address | Instruction | Role |
 |---|---|---|
 | `0x73052804` (`0x7305285c`) | `movw r0, #0xc44d` → `b.w 0x7305bbf8` | `" to DSP PUSCH"` IPC |
 | `0x73052860` (`0x730528b6`) | `movw r0, #0xc450` → `b.w 0x7305bbf8` | `"to DSP PRSCH"` IPC |
-| **`0x73052e1e`** | **`bl 0x7305bbf8` (`f008 feeb`)** | **Eagle DSP O4 preamble-search IPC** (immediately followed by `add sp, #0x54; pop.w {r4-r11, pc}`) |
+| `0x73052e1e` | `bl 0x7305bbf8` (`f008 feeb`) | DSP RX config IPC (followed by `add sp, #0x54; pop.w {r4-r11, pc}`) |
 | `0x73052e28` (`0x73052e50`) | `movw r0, #0xc492` → `b.w 0x7305bbf8` | DSP control message `0xc492` |
 
-Because `0x73052e1e` is 2-byte aligned, `device/analog-sdr/s2_rf_switch.sh` applies a guarded 2-word volatile-RAM patch (verified against `dw 0x73052e1c 1 == f0084620` before writing):
-- `0x73052e1c`: `0xf0084620` → **`0xbf004620`** (`mov r0, r4; nop`)
-- `0x73052e20`: `0xb015feeb` → **`0xb015bf00`** (`nop; add sp, #0x54`)
-
-This suppresses the Eagle DSP false-triggering on strong analog VTX carriers that previously seized the RX front-end for ~6 ms (`conc%=7–38%`), while keeping the L1C 1 ms tick, RXDFE, and cold DMA arms 100% intact.
+**Live-bench verification result:** NOPping `0x73052e1e` caused periodic RX amplitude dropouts (`scores` oscillating `515 ↔ 3680`, `hsync=0%` on a `-27 dB` VTX), proving `0x73052e1e` is **not** the safe G3 `0x730572e4` preamble-search equivalent and must **not** be patched. Without it, N3 locks cleanly at **`59.5–60.0 FPS` full color (`conc%=7–15%`)**. Mapping N3's true 6 ms seize call site remains a future reverse-engineering target.
 
 ### 10.2 Additional N3 Fixes & Upstream Integrations (`v0.3.1` / `v0.4.0`)
 1. **Matching v10 Sparrow2 N3 Hook (`s2_ap_hook.bin`, `16,125 B`):** Replaced v9.1 (`16,940 B`) so the M7 hook supports `10.24 MSPS` 3:2 polyphase color (`fm_flags |= 32`) and `7.68 MSPS` fast mode.
