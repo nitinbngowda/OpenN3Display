@@ -16,9 +16,12 @@ All notable changes to **OpenN3Display** are documented in this file.
 - **Persistent On-Goggles Analog Settings (`/data/dji/analog/analog.conf`):** `n3_analog_disp` now atomically persists and auto-restores `band`, `ch`, `std`, `fast_bw`, `ant`, `vsign`, `aspect169`, and `osd` across launches.
 - **Instant Post-Scan Antenna Lock (`s2_sdr_daemon`):** Automatically triggers a single 4 ms antenna probe immediately after `SCAN DONE` to lock onto the stronger antenna without interrupting 60 FPS video.
 
-### N3 Firmware Research Scaffolding (Opt-In, Guarded)
-- **Offline N3 LK Dump Analyzer (`device/analog-sdr/n3_lk_probe.py` + `tests/test_n3_lk_probe.py`):** Parses raw `.bin` or LK `dw` text dumps of N3's decrypted `CP` ITCM (`0x70000000`) and `l1c_bllk` (`0x71000000`) to locate the unique `wfi; b .-2` idle loop (`30bffde7`), free ITCM tail, verified Thumb-2 `b.w` branch word, and 1-halfword `l1c_bllk` 6 ms seize gate (`beq.n → b.n`), generating `n3_cp_offsets.conf` and `n3_seize_patch.conf`.
-- **Guarded Opt-In Loaders (`device/analog-sdr/s2_rf_switch.sh`):** Automatically applies `n3_seize_patch.conf` and `s2_cp_hook_n3.bin` + `n3_cp_offsets.conf` on N3 **only** when present and exact LK `dw` pre-checks pass.
+### N3 624 MHz CP `15.36 MSPS` DSP Offload (#6 — Live-Verified on N3 `01.00.0900`!)
+- **First 624 MHz CP `15.36 MSPS` Offload on DJI Goggles N3 (`device/prebuilt/analog/s2_ap_hook.bin`, `s2_cp_hook_n3.bin`, `n3_cp_offsets.conf`):**
+  - Mapped N3's unique CP idle loop (`0x70003bc6`, `wfi; b.n .-2`) and verified `16 KiB` free CP ITCM tail (`0x7006c000..0x7006ffff`) via LK fastboot dump.
+  - Built CP-offload-enabled N3 `s2_ap_hook.bin` (`22,116 B`), bundled `s2_cp_hook_n3.bin` (`6,829 B` → `0x7006e500`) + `n3_cp_offsets.conf` (`0x70003bc4`/`0x70003bc8` verified 2-word `b.w` patch), and updated `s2_rf_switch.sh` + `analog.py` (`Install Bundle` now installs all 11 assets automatically).
+  - Live-verified on N3 (`A1 5865 MHz`): `cp=1`, `L=976207` (full `15.36 MSPS`, up from `10.24 MSPS`), `fps=76`, `dec_us=8.9 ms`, `clr=1`, `slips=0`, `ovr=0`.
+- **Offline N3 LK Dump Analyzer (`device/analog-sdr/n3_lk_probe.py` + `tests/test_n3_lk_probe.py`):** Parses raw `.bin` or LK `dw` text dumps of N3's decrypted `CP` ITCM and `l1c_bllk` to generate verified `.conf` files.
 
 ---
 

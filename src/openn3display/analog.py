@@ -31,6 +31,8 @@ ANALOG_FILES = (
     "die_probe",
     "s2_usb3_ctl",
     "s2_ap_hook.bin",
+    "s2_cp_hook_n3.bin",
+    "n3_cp_offsets.conf",
     "s2_sdr_daemon",
     "n3_analog_disp",
     "s2_rf_switch.sh",
