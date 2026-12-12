@@ -281,12 +281,12 @@ static __attribute__((noinline)) uint32_t rxdfe_arm_dma_nowait(
 }
 
 #ifndef TARGET_G3_1400
-/* Uncached L1C DTCM gate flag (L1C 0x2004fff0 == AP 0x7124fff0) read by our 44B
- * SHARERAM ring-isolation stub at 0x73068000 (hooked at 0x73052e1e -> 0x7305bbf8):
+/* Uncached L1C DTCM gate flag (L1C 0x2004fff0 == AP 0x7124fff0) read by our 48B
+ * zero-seize + SHARERAM ring-isolation stub at 0x73068000 (0x73052e1e -> 0x7305bbf8):
  *   0 = stock pass-through (boot, tune, digital O4 restore)
- *   1 = redirect 0xc44b Eagle DSP RXDFE buffer pointers [r0+0x1c..+0x28] to 0x73200000
- *       (strictly below our 0x73240000..0x7330bfff ring) while still forwarding every IPC
- *       so Eagle DSP SFN stays 100% monotonic across live channel retunes. */
+ *   1 = zero 0xc44b [r0+0x17] (disables Eagle DSP 6-7ms O4 detector seizes -> 0 stalls, conc%=0%)
+ *       and redirect [r0+0x1c..+0x28] to 0x73200000 (clear of 0x73240000..0x7330bfff ring)
+ *       while forwarding every IPC so Eagle DSP SFN stays 100% monotonic across live retunes. */
 #define N3_SEIZE_GATE_FLAG_ADDR  0x7124fff0u
 static inline void n3_set_seize_suppress(int suppress)
 {
