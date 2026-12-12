@@ -17,8 +17,10 @@ All notable changes to **OpenN3Display** are documented in this file.
   - Mapped N3's 17-word SHARERAM 5.8 GHz RX gain LUT (`0x73002e34`), L1C DTCM LUT pointer (`0x71273d84`), and 26 DTCM SPI sequencer templates (`0x71266000..0x71273fc0`), with anti-hunting hysteresis (`up_thr=70, dn_thr=850`) + `2.5 s` cooldown — eliminating close-range ADC saturation (`CVBS_E_WEAK: 458 → 1`) and FM clicks (`clk: 84 → 0`).
 - **CP L1 D-Cache (`MPU R10 + R11`) & 24 KiB USB TX Request Pool (`s2_cp_hook_n3.bin` `6,827 B` + `s2_ap_hook.bin`):**
   - Added dual MPU `R10 + R11` L1 D-cache regions in `s2_cp_hook_n3.c` and ported N3's 24 KiB USB TX pool upgrade (`USB_POOL_GET=0x000279df`, `USB_POOL_PUT=0x00027aaf`, `12×` fewer USB interrupts).
-- **640×480 Weave Deinterlace Default, Widened Color-Killer & RT Scheduling Fix (`s2_sdr_daemon`):**
-  - Defaulted `g_deinterlace = 2` (`640×480 @ 60 FPS` weave, fixing 240p vertical bob jitter), widened CVBS color-killer hysteresis (`norm < 0.08f || coh < 0.22f`, fixing Color ↔ B/W flashing), and fixed 3-thread `SCHED_FIFO` decode core mask (`6u → 7u`, Cores 0–2, restoring `dec_us = 7.2 ms`).
+- **640×480 Weave Deinterlace Default, Widened Color-Killer, Long-Run V-Sync Lock Fix (`g_dcfit = 0`) & RT Scheduling (`s2_sdr_daemon`, stripped `322,696 B`):**
+  - Defaulted `g_dcfit = 0` on N3 (eliminating `s2_dcf.h`'s ±6% radius-gate misfire on 27 us broad V-sync pulses at Sparrow2's 10 MHz filter skirt, which collapsed 92–100% of V-sync pulses into `0 ± 20` oscillation and caused `CVBS_E_NOVSYNC` snow lockups during long sessions; CP's mean DC tracker preserves 23–26/24 clean 417-sample broad V-sync pulses, raises `burst%` to `56–71%`, and halves `m7lag_us` to `500–750 us`).
+  - Added a `bb_wait_for_wr()` 250 ms safety deadline + bogus future-`need` watchdog reset, bounded USB ZLP retries (`>16`), and fixed `conc_seen` unsigned underflow (`conc%=13981011`) on channel retunes.
+  - Defaulted `g_deinterlace = 2` (`640×480 @ 60 FPS` weave, fixing 240p vertical bob jitter), widened CVBS color-killer hysteresis (`norm < 0.08f || coh < 0.22f`, fixing Color ↔ B/W flashing), and fixed 3-thread `SCHED_FIFO` decode core mask (`6u → 7u`, Cores 0–2, restoring `dec_us = 7.2–7.7 ms`).
 - **Hardened Boot & Launcher Scripts (`s2_rf_switch.sh`, `n3_analog_launcher.sh`):**
   - Added retry + `350 ms` timeout on LK `dw` pre-checks so brief UART hiccups never skip Mute-Lock/CP staging, and guarded `cpufreq` sysfs writes with `[ -w ... ]` to suppress harmless SELinux stderr noise.
 
