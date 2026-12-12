@@ -38,11 +38,19 @@ adb shell "getprop dji.glasses_service; getprop init.svc.dji_glasses"
 ```
 Expected output: `1` and `running`. If USB is unplugged or the receiver hangs, a normal power-cycle of the goggles always restores stock UI cleanly because nothing loads `mod_pc_display_exp.so` or `n3_video0_rx` at boot.
 
-### Persistent Root (`/cache/upgrade_test`) Safety & Removal
-Optional **Persistent Root** writes only to `/cache/upgrade_test/` (self-rearming `persist.sh` + trigger files) — **zero `/vendor` or `/system` writes and zero `devmem`**. To revert to 100% stock boot, click **Uninstall** under **Persistent Root** in the **Device** tab, or run:
+### Persistent Root (`/cache/upgrade_test`) Safety, Backups & Recovery
+**Session ADB vs. Persistent Root:**
+- **Session ADB (default):** Volatile RAM-only trigger over USB `MI_04` — leaves zero files on the goggles and clears completely on every reboot.
+- **Persistent Root (privileged opt-in):** Writes self-rearming `/cache/upgrade_test/persist.sh` + trigger files (`UP_INFO_BLK_UP_TEST_SAVED_CMD`, `upgrade_info`) verified specifically for **DJI Goggles N3 (`e3t_zv300`, fw `01.00.0900`)** — **zero `/vendor` or `/system` writes and zero `devmem`**.
+
+**Safety & Verification:**
+1. **Firmware Check & Pre-Install Backup:** Before writing, OpenN3Display verifies `e3t_zv300` / `01.00.0900` compatibility and snapshots any existing `/cache/upgrade_test/` trigger files into `~/.openn3display/persist-backups/<timestamp>/` (with `manifest.json` + `RECOVERY.txt`).
+2. **Post-Install Reboot Verification:** After installing, reboot your goggles once untethered, reconnect USB-C, and run `openn3display persist-status` (or **Refresh Status**) to confirm `ARMED` and a fresh `rearmed_boot_*` entry in `persist.log`.
+3. **1-Click Uninstall:** Click **Uninstall** under **Persistent Root** in the **Device** tab, or run:
 ```powershell
 openn3display uninstall-persist
 ```
+4. **Recovery if `/cache` is formatted or DJI firmware updates:** If `/cache` is wiped or a future DJI firmware update changes `upgrade_test` behavior, the goggles simply boot 100% stock (never bricking `/vendor` or `/system`). Do **not** re-install Persistent Root on an unverified firmware version until `device/compatibility.json` is updated.
 
 ### Optional Native DJI `Settings → Analog` Menu (`/vendor/mod_n3_menu.so` & `/vendor/odji_*`) Safety & Removal
 PC-tethered 5.8 GHz Analog mode runs 100% from `/data/dji/analog/` with **zero `/vendor` writes**. Only the optional standalone native DJI **`Settings → Analog`** menu writes `/vendor/mod_n3_menu.so` (16 KB) plus 4 flat helper binaries (`/vendor/odji_die_probe`, `/vendor/odji_s2_usb3_ctl`, `/vendor/odji_s2_sdr_daemon`, `/vendor/odji_n3_analog_disp`, ~395 KB total, required so cold-boot `u:r:start_dji_system:s0` can execute them under N3 Enforcing SELinux without a PC — never touching any stock `.so`):

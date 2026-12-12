@@ -167,11 +167,24 @@ while true; do
             else
                 /system/bin/sh "$ANALOG_HOME/n3_analog_launcher.sh" synth-menu "${band:-6}" >> "$LOG" 2>&1
             fi
-            log "Analog session ended — restoring UI with Settings > Analog menu"
+            log "Analog session ended — running canonical recovery & restoring UI with Settings > Analog menu"
+            /system/bin/sh "$ANALOG_HOME/n3_analog_launcher.sh" recover --no-ui >> "$LOG" 2>&1
             rm -f "$CMD_STOP" "$CMD_START"
             sleep 0.6
             if [ -f "$RUN_DIR/menu_helper.pid" ]; then
                 echo 1 > "$CMD_START"
+                # Verify helper actually restored 0x1c00 within 5s; fall back to stock UI if helper died
+                i=0
+                while [ "$i" -lt 25 ]; do
+                    [ "$(grep -c 0x1c00 /proc/net/unix 2>/dev/null)" != "0" ] && break
+                    sleep 0.2
+                    i=$((i + 1))
+                done
+                if [ "$(grep -c 0x1c00 /proc/net/unix 2>/dev/null)" = "0" ]; then
+                    log "Warning: menu helper did not restore 0x1c00 in 5s — falling back to stock UI"
+                    rm -f "$RUN_DIR/menu_helper.pid" "$CMD_START"
+                    setprop dji.glasses_service 1
+                fi
             else
                 launch_glasses_with_menu
             fi

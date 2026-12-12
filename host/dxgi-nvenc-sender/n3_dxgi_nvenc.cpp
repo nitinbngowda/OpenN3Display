@@ -96,6 +96,7 @@ struct Config {
     bool dry_run = false;
     bool probe = false;
     bool self_test = false;
+    bool show_version = false;
 };
 
 struct DxgiNvenc {
@@ -882,7 +883,9 @@ bool parse_args(int argc, char** argv, Config& cfg) {
             return true;
         };
         std::string v;
-        if (a == "--probe") {
+        if (a == "--version") {
+            cfg.show_version = true;
+        } else if (a == "--probe") {
             cfg.probe = true;
         } else if (a == "--self-test") {
             cfg.self_test = true;
@@ -932,6 +935,11 @@ int main(int argc, char** argv) {
     Config cfg;
     if (!parse_args(argc, argv, cfg)) {
         return 2;
+    }
+    if (cfg.show_version) {
+        std::printf("n3_dxgi_nvenc 0.3.3 (built %s %s, max_res=3840x2160)\n", __DATE__, __TIME__);
+        std::fflush(stdout);
+        return 0;
     }
 
     DxgiNvenc pipe;

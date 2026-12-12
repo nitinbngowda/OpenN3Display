@@ -15,6 +15,7 @@ import re
 from pathlib import Path
 from typing import Callable
 
+from .compat import check_device_compatibility
 from .config import StreamConfig
 from .device import DeviceController
 from .paths import bundled_analog_dir
@@ -174,28 +175,58 @@ class AnalogController:
         return any(" ro," in line or "(ro," in line or " ro " in line for line in out.splitlines())
 
     def install_native_menu(self) -> tuple[bool, str]:
-        """Atomically install /vendor/mod_n3_menu.so (ELF64 verified, battery>=40%, ro remount)
-        and start the native DJI Settings > Analog menu inside u:r:dji_services:s0."""
-        from .elf_validate import validate_library
+        """Transactionally install /vendor/mod_n3_menu.so + 4 /vendor/odji_* helpers.
+
+        Pre-flight & staging happen completely before remounting /vendor rw:
+        1. Full bundle SHA-256 verification + hardware/firmware compatibility check
+        2. Offline ELF64 validation of mod_n3_menu.so AND all 4 helper executables
+        3. Battery >= 40% and clean dji_glasses stop + active-mapping check
+        4. Two-phase /vendor commit (stage all 5 to /vendor/.odji_stage_*, then
+           atomic mv -f; rolls back all staged files on any error before remount,ro)
+        5. Post-commit /vendor ro check, 5/5 MD5 verification, and 0x1c00 bind check
+        """
+        from .elf_validate import validate_executable, validate_library
 
         ok, msg = self.install_bundle(enable_boot_sync=True)
         if not ok:
             return False, msg
 
+        compat = check_device_compatibility(self.dev)
+        if not compat.ok:
+            return False, compat.reason
+
+        helper_bins = ("die_probe", "s2_usb3_ctl", "s2_sdr_daemon", "n3_analog_disp")
         so_path = bundled_analog_dir() / "mod_n3_menu.so"
         try:
             validate_library(so_path)
+            for b in helper_bins:
+                validate_executable(bundled_analog_dir() / b)
         except Exception as exc:
-            return False, f"ELF64 validation failed for mod_n3_menu.so: {exc}"
+            return False, f"ELF64 validation failed before /vendor write: {exc}"
 
         st = self.dev.query_status()
         if st.battery_percent is not None and st.battery_percent < 40:
             return False, f"Battery too low ({st.battery_percent}%) — charge to >=40% before writing /vendor."
+        if not self._vendor_is_ro():
+            return False, "/vendor is not mounted read-only before install; aborting transactional update."
 
         want_md5 = hashlib.md5(so_path.read_bytes()).hexdigest()
-        self.on_log("Stopping dji_glasses cleanly & atomically installing /vendor/mod_n3_menu.so...")
+        helper_md5s = {
+            b: hashlib.md5((bundled_analog_dir() / b).read_bytes()).hexdigest()
+            for b in helper_bins
+        }
+
+        self.on_log("Stopping dji_glasses cleanly & preparing transactional /vendor update...")
         import time
         self._stop_glasses_clean()
+
+        map_ok, mapped, map_err = self.dev.find_mapped_pids(DEVICE_MENU_SO)
+        if not map_ok:
+            self.dev.restore_stock_ui()
+            return False, f"Could not verify active mappings for {DEVICE_MENU_SO}: {map_err}"
+        if mapped:
+            self.dev.restore_stock_ui()
+            return False, f"{DEVICE_MENU_SO} is still mapped by {', '.join(mapped)}; aborted /vendor write."
 
         r_push = self.dev.adb("push", str(so_path), "/data/dji/.n3_menu_stage", timeout=20.0)
         if r_push.returncode != 0:
@@ -203,34 +234,41 @@ class AnalogController:
             return False, f"Failed to stage mod_n3_menu.so: {(r_push.stderr or r_push.stdout).strip()}"
         self.dev.shell("chmod 755 /data/dji/.n3_menu_stage")
 
-        helper_bins = ("die_probe", "s2_usb3_ctl", "s2_sdr_daemon", "n3_analog_disp")
-        helper_md5s = {
-            b: hashlib.md5((bundled_analog_dir() / b).read_bytes()).hexdigest()
-            for b in helper_bins
-        }
+        # Two-phase commit pairs: (source_on_data, vendor_stage, vendor_final)
+        commit_items: list[tuple[str, str, str]] = [
+            ("/data/dji/.n3_menu_stage", "/vendor/.odji_stage_menu.so", DEVICE_MENU_SO),
+            *[
+                (f"{DEVICE_ANALOG_HOME}/{b}", f"/vendor/.odji_stage_{b}", f"/vendor/odji_{b}")
+                for b in helper_bins
+            ],
+        ]
         copy_err = ""
         try:
             rw = self.dev.shell("mount -o remount,rw /vendor")
             if rw.returncode != 0:
                 self.dev.restore_stock_ui()
                 return False, f"Failed to remount /vendor rw: {(rw.stderr or rw.stdout).strip()}"
-            rc_so, err_so = self.dev.run_in_dji_services(
-                "cp /data/dji/.n3_menu_stage /vendor/.mod_n3_menu.so.tmp && sync && "
-                f"mv -f /vendor/.mod_n3_menu.so.tmp {DEVICE_MENU_SO} && "
-                f"chmod 755 {DEVICE_MENU_SO} && sync"
-            )
-            if rc_so != 0:
-                copy_err = f"Failed staging {DEVICE_MENU_SO} (rc={rc_so}): {err_so}"
-            else:
-                # Also stage the 4 tiny analog helper binaries flat in /vendor/odji_* (~395 KB, vendor_file label)
-                # using short (<120B) dji_mb_ctrl commands so cold-boot u:r:start_dji_system:s0 can execute them!
-                for b in helper_bins:
-                    rc_b, err_b = self.dev.run_in_dji_services(
-                        f"cp {DEVICE_ANALOG_HOME}/{b} /vendor/odji_{b} && chmod 755 /vendor/odji_{b} && sync"
-                    )
-                    if rc_b != 0:
-                        copy_err = f"Failed staging /vendor/odji_{b} (rc={rc_b}): {err_b}"
+
+            # Phase 1: Stage all 5 binaries into /vendor/.odji_stage_* without touching live paths
+            for src_p, stg_p, _dst_p in commit_items:
+                rc_s, err_s = self.dev.run_in_dji_services(
+                    f"cp {src_p} {stg_p} && chmod 755 {stg_p} && sync"
+                )
+                if rc_s != 0:
+                    copy_err = f"Failed staging {stg_p} (rc={rc_s}): {err_s}"
+                    break
+
+            # Phase 2: Commit all 5 atomically only if Phase 1 succeeded 100%
+            if not copy_err:
+                for _src_p, stg_p, dst_p in commit_items:
+                    rc_m, err_m = self.dev.run_in_dji_services(f"mv -f {stg_p} {dst_p} && sync")
+                    if rc_m != 0:
+                        copy_err = f"Failed committing {dst_p} (rc={rc_m}): {err_m}"
                         break
+
+            # Rollback any leftover stage files on failure while /vendor is still rw
+            if copy_err:
+                self.dev.run_in_dji_services("rm -f /vendor/.odji_stage_* && sync")
         finally:
             self.dev.shell("mount -o remount,ro /vendor")
             self.dev.shell("rm -f /data/dji/.n3_menu_stage")
@@ -372,6 +410,9 @@ class AnalogController:
         adb_ok, adb_msg = self._ensure_adb()
         if not adb_ok:
             return False, adb_msg
+        compat = check_device_compatibility(self.dev)
+        if not compat.ok:
+            return False, compat.reason
         if not self.is_installed():
             ok, msg = self.install_bundle()
             if not ok:
@@ -412,6 +453,9 @@ class AnalogController:
         adb_ok, adb_msg = self._ensure_adb()
         if not adb_ok:
             return False, adb_msg
+        compat = check_device_compatibility(self.dev)
+        if not compat.ok:
+            return False, compat.reason
         if not self.is_installed():
             ok, msg = self.install_bundle()
             if not ok:

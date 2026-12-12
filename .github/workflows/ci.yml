@@ -43,9 +43,40 @@ jobs:
       - name: Run Python unit tests
         run: pytest -v
 
+  build-native-sender:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compile n3_dxgi_nvenc.cpp (MinGW-w64) and run CLI smoke tests
+        shell: pwsh
+        run: |
+          $cc = Get-Command "x86_64-w64-mingw32-clang++.exe" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $cc) {
+            $cc = Get-Command "g++.exe" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          }
+          if (-not $cc) { throw "No MinGW C++ compiler found on runner" }
+          Write-Host "Compiling with $cc..."
+          & $cc -O2 -std=c++17 -D_WIN32_WINNT=0x0A00 -Wall -Wextra -static `
+            host/dxgi-nvenc-sender/n3_dxgi_nvenc.cpp `
+            -o host/dxgi-nvenc-sender/n3_dxgi_nvenc_ci.exe `
+            -ld3d11 -ldxgi -lws2_32 -luser32
+          if ($LASTEXITCODE -ne 0) { throw "Native sender compilation failed" }
+          $ver = & host/dxgi-nvenc-sender/n3_dxgi_nvenc_ci.exe --version
+          if ($LASTEXITCODE -ne 0 -or $ver -notmatch "n3_dxgi_nvenc") { throw "Unexpected --version output: $ver" }
+          # Must reject >3840x2160 resolution with exit code 2
+          & host/dxgi-nvenc-sender/n3_dxgi_nvenc_ci.exe --width 7680 --height 4320 --dry-run
+          if ($LASTEXITCODE -ne 2) { throw "Expected exit 2 for 7680x4320, got $LASTEXITCODE" }
+          # Must reject invalid port with exit code 2
+          & host/dxgi-nvenc-sender/n3_dxgi_nvenc_ci.exe --port 0 --dry-run
+          if ($LASTEXITCODE -ne 2) { throw "Expected exit 2 for port 0, got $LASTEXITCODE" }
+          # Headless runner has no NVIDIA GPU -> --probe must exit cleanly (0 or 3, never crash)
+          & host/dxgi-nvenc-sender/n3_dxgi_nvenc_ci.exe --probe
+          if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 3) { throw "Unexpected --probe exit code: $LASTEXITCODE" }
+
   test-and-build:
     runs-on: windows-latest
-    needs: [c-unit-tests, python-matrix-tests]
+    needs: [c-unit-tests, python-matrix-tests, build-native-sender]
     steps:
       - uses: actions/checkout@v4
 

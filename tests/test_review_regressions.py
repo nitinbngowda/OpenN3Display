@@ -13,7 +13,9 @@ import pytest
 from openn3display import __version__
 from openn3display import app as app_mod
 from openn3display.analog import AnalogController
+from openn3display.compat import check_device_compatibility, load_compatibility_manifest
 from openn3display.config import StreamConfig, load_settings
+from openn3display.device import DeviceController
 from openn3display.diagnostics import export_support_bundle
 from openn3display.mod_manager import verify_vendor_backups
 from openn3display.state import AppState, DeviceTaskRunner, StateMachine
@@ -171,16 +173,61 @@ def test_analog_install_native_menu_fails_closed_on_helper_copy_error() -> None:
     ctl._stop_glasses_clean = MagicMock()  # type: ignore[method-assign]
     ctl._vendor_is_ro = MagicMock(return_value=True)  # type: ignore[method-assign]
     ctl.dev.query_status = MagicMock(return_value=MagicMock(battery_percent=80))  # type: ignore[method-assign]
+    ctl.dev.find_mapped_pids = MagicMock(return_value=(True, [], ""))  # type: ignore[method-assign]
     ctl.dev.adb = MagicMock(return_value=MagicMock(returncode=0, stdout="", stderr=""))  # type: ignore[method-assign]
-    ctl.dev.shell = MagicMock(return_value=MagicMock(returncode=0, stdout="", stderr=""))  # type: ignore[method-assign]
+    ctl.dev.shell = MagicMock(
+        return_value=MagicMock(returncode=0, stdout="DEV=e3t_zv300\nFW1=01.00.0900\n", stderr="")
+    )  # type: ignore[method-assign]
     ctl.dev.restore_stock_ui = MagicMock(return_value=(True, "restored"))  # type: ignore[method-assign]
-    # First call succeeds (mod_n3_menu.so), second call fails (/vendor/odji_die_probe)
-    ctl.dev.run_in_dji_services = MagicMock(side_effect=[(0, ""), (1, "ENOSPC")])  # type: ignore[method-assign]
+    # Phase 1: first file stages OK, second fails, third call is rollback rm -f /vendor/.odji_stage_*
+    ctl.dev.run_in_dji_services = MagicMock(side_effect=[(0, ""), (1, "ENOSPC"), (0, "")])  # type: ignore[method-assign]
 
     ok, msg = ctl.install_native_menu()
     assert not ok
-    assert "/vendor/odji_die_probe" in msg
+    assert ".odji_stage_die_probe" in msg
     ctl.dev.restore_stock_ui.assert_called_once()
+    # Verify rollback command ran
+    rollback_cmd = ctl.dev.run_in_dji_services.call_args_list[-1].args[0]
+    assert "rm -f /vendor/.odji_stage_*" in rollback_cmd
+
+
+def test_compatibility_manifest_and_early_abort() -> None:
+    m = load_compatibility_manifest()
+    assert "e3t_zv300" in m["targets"]
+    assert "01.00.0900" in m["targets"]["e3t_zv300"]["supported_firmware"]
+
+    dev_ok = MagicMock()
+    dev_ok.shell.return_value = MagicMock(returncode=0, stdout="DEV=e3t_zv300\nFW1=01.00.0900\n", stderr="")
+    res_ok = check_device_compatibility(dev_ok)
+    assert res_ok.ok and res_ok.device_id == "e3t_zv300" and res_ok.firmware_version == "01.00.0900"
+
+    dev_bad_hw = MagicMock()
+    dev_bad_hw.shell.return_value = MagicMock(returncode=0, stdout="DEV=e3t_zv902\nFW1=01.00.1400\n", stderr="")
+    res_hw = check_device_compatibility(dev_bad_hw)
+    assert not res_hw.ok and "Unsupported goggles hardware" in res_hw.reason
+
+    dev_bad_fw = MagicMock()
+    dev_bad_fw.shell.return_value = MagicMock(returncode=0, stdout="DEV=e3t_zv300\nFW1=01.00.1200\n", stderr="")
+    res_fw = check_device_compatibility(dev_bad_fw)
+    assert not res_fw.ok and "Unsupported firmware 01.00.1200" in res_fw.reason
+
+
+def test_persistent_root_backup_snapshots_existing_files(tmp_path: Path) -> None:
+    dev = DeviceController(StreamConfig())
+    dev.shell = MagicMock(  # type: ignore[method-assign]
+        side_effect=[
+            MagicMock(returncode=0, stdout="EXISTS\n#!/system/bin/sh\necho old\n", stderr=""),
+            MagicMock(returncode=0, stdout="ABSENT\n", stderr=""),
+            MagicMock(returncode=0, stdout="ABSENT\n", stderr=""),
+        ]
+    )
+    bdir = dev.backup_persistent_root_state(backup_root=tmp_path)
+    assert (bdir / "persist.sh").is_file()
+    assert (bdir / "manifest.json").is_file()
+    assert (bdir / "RECOVERY.txt").is_file()
+    manifest = json.loads((bdir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["files"]["persist.sh"]["existed"] is True
+    assert manifest["files"]["upgrade_info"]["existed"] is False
 
 
 def test_analog_shell_scripts_hardening() -> None:
@@ -194,7 +241,9 @@ def test_analog_shell_scripts_hardening() -> None:
     launch_sh = (root / "n3_analog_launcher.sh").read_text(encoding="utf-8")
     assert "trap 'trap \"\" EXIT INT TERM; restore_glasses_ui' EXIT INT TERM" in launch_sh
     assert 'while [ -d "$RUN_DIR/rf-switch.lock" ]' in launch_sh
+    assert "do_recover()" in launch_sh
 
     sup_sh = (root / "n3_menu_supervisor.sh").read_text(encoding="utf-8")
     assert "pid_is_menu_sup" in sup_sh
     assert "/proc/$p/cmdline" in sup_sh
+    assert "recover --no-ui" in sup_sh

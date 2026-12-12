@@ -203,10 +203,29 @@ restore_glasses_ui() {
     setprop dji.glasses_service 1
 }
 
-do_stop() {
+do_recover() {
+    # Canonical single-owner recovery state machine:
+    #   TEARDOWN_DAEMONS (DVFS + display + SDR daemon) -> RESTORE_SPARROW2 -> VERIFY_UI (0x1c00)
+    no_ui=0
+    [ "${1:-}" = "--no-ui" ] && no_ui=1
     stop_daemons
-    "$USB3_CTL" restore >/dev/null 2>&1
-    restore_glasses_ui
+    "$USB3_CTL" restore >/dev/null 2>&1 || true
+    if [ "$no_ui" -eq 0 ]; then
+        restore_glasses_ui
+        i=0
+        while [ "$i" -lt 25 ]; do
+            [ "$(grep -c 0x1c00 /proc/net/unix 2>/dev/null)" != "0" ] && break
+            sleep 0.2
+            i=$((i + 1))
+        done
+        if [ "$(grep -c 0x1c00 /proc/net/unix 2>/dev/null)" = "0" ]; then
+            setprop dji.glasses_service 1
+        fi
+    fi
+}
+
+do_stop() {
+    do_recover
     echo "ANALOG_STOPPED"
 }
 
@@ -289,6 +308,10 @@ case "$cmd" in
         ;;
     stop)
         do_stop
+        ;;
+    recover)
+        do_recover "${1:-}"
+        echo "ANALOG_RECOVERED"
         ;;
     tune)
         BAND="${1:-R}"

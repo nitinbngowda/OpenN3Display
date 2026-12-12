@@ -335,8 +335,10 @@ cmd_setup() {
         return 0
     fi
 
-    # Detect target goggles hardware profile
+    # Detect target goggles hardware profile & abort BEFORE touching RF if firmware is unsupported
     prod="$(getprop ro.product.device 2>/dev/null || true)"
+    fw_raw="$(getprop ro.dji.version 2>/dev/null; echo " "; getprop ro.build.display.id 2>/dev/null; echo " "; getprop ro.build.version.incremental 2>/dev/null; echo " "; head -n 1 /etc/dji_version 2>/dev/null || true)"
+    fw_ver="$(printf '%s\n' "$fw_raw" | grep -oE '[0-9]{2}\.[0-9]{2}\.[0-9]{4}' | head -n 1 || true)"
     case "$prod" in
         e3t_zv902)
             HOOK_BIN="$VENDOR_ODJI/s2_ap_hook_g3.bin"
@@ -349,6 +351,13 @@ cmd_setup() {
             PROFILE_NAME="Goggles 3"
             ;;
         e3t_zv300)
+            if [ -n "$fw_ver" ] && [ "$fw_ver" != "01.00.0900" ] && [ "${ALLOW_UNVERIFIED_FW:-0}" != "1" ]; then
+                log_msg "ABORT: unsupported N3 firmware '$fw_ver' (verified: 01.00.0900); refusing to touch Sparrow2 RF"
+                popup_set "ERROR" "0" "UNSUPPORTED FIRMWARE ($fw_ver)" "VERIFIED: N3 01.00.0900 ONLY"
+                sleep 2
+                popup_clear
+                return 1
+            fi
             HOOK_BIN="$ANALOG_HOME/s2_ap_hook.bin"
             [ -f "$HOOK_BIN" ] || HOOK_BIN="$VENDOR_ODJI/s2_ap_hook.bin"
             [ -f "$HOOK_BIN" ] || HOOK_BIN="$ODJI_DIR/s2_ap_hook.bin"
@@ -360,7 +369,7 @@ cmd_setup() {
             PROFILE_NAME="Goggles N3"
             ;;
         *)
-            fail_and_revert "unsupported device: $prod"
+            log_msg "ABORT: unsupported device '$prod' before touching Sparrow2 RF"
             return 1
             ;;
     esac

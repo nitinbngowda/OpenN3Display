@@ -134,4 +134,5 @@ See [docs/REFERENCES.md](docs/REFERENCES.md) and [THIRD_PARTY_NOTICES.md](THIRD_
 
 ## License
 
-MIT License — see [LICENSE](LICENSE).
+- **OpenN3Display original source code** (`src/openn3display/`, `host/dxgi-nvenc-sender/`, `device/video0-rx/`, `device/pc-display/`, `n3_analog_disp.c`, `mod_n3_menu.c`, `n3_lk_probe.py`) is licensed under the **MIT License** — see [LICENSE](LICENSE).
+- **Bundled Analog SDR binaries** (`s2_sdr_daemon`, `s2_ap_hook.bin`, `s2_cp_hook_n3.bin`) and **Portable Windows ZIP third-party tools** (`ffmpeg.exe`, `zadig-2.9.exe`, `adb.exe`) remain governed by their respective **GPL-3.0 / LGPL / Apache-2.0** licenses — see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for the complete binary-to-source correspondence table.

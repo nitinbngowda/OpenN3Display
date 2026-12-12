@@ -462,7 +462,7 @@ def test_start_receiver_video0_detects_early_process_exit(monkeypatch):
     assert restored == [True]
 
 
-def test_persistent_root_install_check_and_uninstall(monkeypatch):
+def test_persistent_root_install_check_and_uninstall(monkeypatch, tmp_path):
     cfg = StreamConfig(auto_enable_adb=False)
     dev = DeviceController(cfg)
     armed_state = {"armed": False}
@@ -472,6 +472,8 @@ def test_persistent_root_install_check_and_uninstall(monkeypatch):
         return subprocess.CompletedProcess(["adb", *args], 0, "", "")
 
     def fake_shell(cmd: str, timeout: float = 15.0):
+        if "ro.product.device" in cmd:
+            return subprocess.CompletedProcess(["adb"], 0, "DEV=e3t_zv300\nFW1=01.00.0900\n", "")
         if "cat /data/local/tmp/odji/pchk" in cmd:
             txt = "ARMED\n" if armed_state["armed"] else "NO\n"
             return subprocess.CompletedProcess(["adb"], 0, txt, "")
@@ -490,6 +492,7 @@ def test_persistent_root_install_check_and_uninstall(monkeypatch):
     monkeypatch.setattr(dev, "adb", fake_adb)
     monkeypatch.setattr(dev, "shell", fake_shell)
     monkeypatch.setattr(dev, "run_in_dji_services", fake_dji)
+    monkeypatch.setattr(dev, "backup_persistent_root_state", lambda backup_root=None: tmp_path / "bkp")
 
     ok_i, msg_i = dev.install_persistent_root()
     assert ok_i is True

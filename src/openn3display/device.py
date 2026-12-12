@@ -14,6 +14,7 @@ import threading
 import time
 from typing import Callable
 
+from .compat import check_device_compatibility
 from .config import StreamConfig
 from .elf_validate import ElfValidationError, validate_executable
 from .paths import bundled_launcher_sh, bundled_video0_rx, find_adb, find_opendji_root, find_zadig
@@ -761,12 +762,75 @@ class DeviceController:
             return True, f"ARMED (zero /vendor writes){(': ' + summary) if summary else ''}"
         return False, "NOT INSTALLED"
 
+    def backup_persistent_root_state(self, backup_root: Path | None = None) -> Path:
+        """Snapshot any existing `/cache/upgrade_test/` trigger files locally before modification."""
+        import json
+        from datetime import datetime
+
+        root = backup_root or (Path.home() / ".openn3display" / "persist-backups")
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        dest = root / stamp
+        suffix = 1
+        while dest.exists():
+            dest = root / f"{stamp}-{suffix}"
+            suffix += 1
+        dest.mkdir(parents=True, exist_ok=True)
+
+        entries: dict[str, dict[str, object]] = {}
+        for fname in ("persist.sh", "UP_INFO_BLK_UP_TEST_SAVED_CMD", "upgrade_info"):
+            remote = f"{PERSIST_DIR}/{fname}"
+            r = self.shell(
+                f'if [ -f "{remote}" ]; then echo EXISTS; cat "{remote}"; else echo ABSENT; fi',
+                timeout=8.0,
+            )
+            out = r.stdout or ""
+            if out.startswith("EXISTS"):
+                body = out[len("EXISTS"):].lstrip("\r\n").encode("utf-8", errors="replace")
+                out_f = dest / fname
+                out_f.write_bytes(body)
+                entries[fname] = {
+                    "existed": True,
+                    "size": len(body),
+                    "sha256": hashlib.sha256(body).hexdigest(),
+                }
+            else:
+                entries[fname] = {"existed": False}
+
+        (dest / "manifest.json").write_text(
+            json.dumps({"created_at": stamp, "persist_dir": PERSIST_DIR, "files": entries}, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        (dest / "RECOVERY.txt").write_text(
+            "OpenN3Display Persistent Root Recovery Notes\n"
+            "============================================\n"
+            "To remove Persistent Root and boot 100% stock:\n"
+            "  openn3display uninstall-persist\n"
+            "Or manually in ADB (via dji_services):\n"
+            "  rm -f /cache/upgrade_test/UP_INFO_BLK_UP_TEST_SAVED_CMD "
+            "/cache/upgrade_test/upgrade_info /cache/upgrade_test/persist.sh\n"
+            "If /cache is formatted or DJI firmware updates, goggles simply boot stock;\n"
+            "re-enable Session ADB via MI_04 USB trigger when needed.\n",
+            encoding="utf-8",
+        )
+        return dest
+
     def install_persistent_root(self) -> tuple[bool, str]:
         """Install self-rearming `/cache/upgrade_test/persist.sh` (zero /vendor writes, zero devmem)."""
         if self.cfg.auto_enable_adb:
             ok_adb, msg_adb = self.enable_adb_session()
             if not ok_adb:
                 return False, msg_adb
+
+        compat = check_device_compatibility(self)
+        if not compat.ok:
+            return False, compat.reason
+
+        try:
+            backup_dir = self.backup_persistent_root_state()
+            self._log(f"Backed up existing /cache/upgrade_test state to {backup_dir}")
+        except Exception as exc:
+            self._log(f"Warning: pre-install /cache/upgrade_test backup skipped ({exc})")
+            backup_dir = None
 
         r_dir = self.shell(f"mkdir -p {DEVICE_SCRATCH}")
         if r_dir.returncode != 0:
@@ -819,7 +883,12 @@ class DeviceController:
         if not armed:
             return False, f"Post-install verification failed: {detail}"
         self._log(f"Persistent root installed and verified: {detail}")
-        return True, f"Persistent root armed in {PERSIST_DIR} (survives untethered reboots; zero /vendor writes)"
+        b_note = f" Pre-install backup saved to {backup_dir}." if backup_dir else ""
+        return (
+            True,
+            f"Persistent root armed in {PERSIST_DIR} (zero /vendor writes).{b_note}\n"
+            "Next step: reboot goggles once and click Refresh Status to verify untethered boot re-arm.",
+        )
 
     def uninstall_persistent_root(self) -> tuple[bool, str]:
         """Remove `/cache/upgrade_test/persist.sh` and trigger files so goggles boot 100% stock."""

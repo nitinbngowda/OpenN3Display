@@ -1532,11 +1532,16 @@ class OpenN3DisplayApp(tk.Tk):
 
     def _on_install_persist(self) -> None:
         if not messagebox.askyesno(
-            "Install Persistent Root",
-            "Install self-rearming boot persistence into /cache/upgrade_test/persist.sh?\n\n"
-            "- Enables root ADB automatically after every cold reboot (no PC trigger needed)\n"
-            "- Runs optional /data/dji/on_boot.sh for standalone mods\n"
-            "- Zero /vendor or /system writes, zero devmem, instant 1-click uninstall",
+            "Privileged Action: Install Persistent Root",
+            "WARNING — Persistent Device Modification (DJI Goggles N3 fw 01.00.0900 ONLY):\n\n"
+            "• Session ADB (default) is volatile and clears completely on every reboot.\n"
+            "• Persistent Root writes a self-rearming boot trigger to /cache/upgrade_test/persist.sh\n"
+            "  that re-arms itself on every boot (zero /vendor or /system writes, zero devmem).\n"
+            "• Existing /cache/upgrade_test files are backed up automatically to\n"
+            "  ~/.openn3display/persist-backups/ before installation.\n"
+            "• If /cache is formatted or DJI firmware updates, goggles fall back to stock boot.\n"
+            "• After installing, reboot once to verify untethered boot re-arm.\n\n"
+            "Proceed with installing Persistent Root?",
         ):
             return
         cfg = self.cfg

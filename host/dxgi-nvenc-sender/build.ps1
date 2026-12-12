@@ -17,4 +17,9 @@ if (-not $cc) {
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Get-Item n3_dxgi_nvenc.exe | Select-Object Name, Length
+$hash = (Get-FileHash -Path "n3_dxgi_nvenc.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+[System.IO.File]::WriteAllText((Join-Path $dir "SHA256SUMS.txt"), "$hash  n3_dxgi_nvenc.exe`n", (New-Object System.Text.UTF8Encoding($false)))
+Write-Host "SHA-256: $hash"
+.\n3_dxgi_nvenc.exe --version
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 .\n3_dxgi_nvenc.exe --self-test

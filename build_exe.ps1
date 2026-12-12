@@ -2,6 +2,7 @@ param(
     [switch]$OneDir,
     [switch]$Portable,
     [switch]$Console,
+    [switch]$RebuildSender,
     [string]$OpenDjiRoot = ""
 )
 
@@ -14,8 +15,25 @@ try {
     $WinFlag  = if ($Console) { "--console" } else { "--windowed" }
 
     $ExtraData = @()
+    $DxgiCpp = Join-Path $Root "host\dxgi-nvenc-sender\n3_dxgi_nvenc.cpp"
     $DxgiPre = Join-Path $Root "host\dxgi-nvenc-sender\n3_dxgi_nvenc.exe"
+    $DxgiSums = Join-Path $Root "host\dxgi-nvenc-sender\SHA256SUMS.txt"
+    if ($RebuildSender) {
+        Write-Host "Rebuilding native DXGI->NVENC sender..."
+        & (Join-Path $Root "host\dxgi-nvenc-sender\build.ps1")
+        if ($LASTEXITCODE -ne 0) { throw "Failed rebuilding n3_dxgi_nvenc.exe" }
+    }
     if (Test-Path $DxgiPre) {
+        if ((Test-Path $DxgiCpp) -and ((Get-Item $DxgiCpp).LastWriteTimeUtc -gt (Get-Item $DxgiPre).LastWriteTimeUtc)) {
+            Write-Warning "n3_dxgi_nvenc.cpp is newer than n3_dxgi_nvenc.exe; run with -RebuildSender to refresh."
+        }
+        if (Test-Path $DxgiSums) {
+            $expSenderSha = ((Get-Content $DxgiSums -TotalCount 1).Trim() -split '\s+')[0].ToLowerInvariant()
+            $gotSenderSha = (Get-FileHash -Path $DxgiPre -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($expSenderSha -and ($gotSenderSha -ne $expSenderSha)) {
+                throw "n3_dxgi_nvenc.exe SHA-256 mismatch (expected $expSenderSha, got $gotSenderSha). Rebuild with host\dxgi-nvenc-sender\build.ps1."
+            }
+        }
         $ExtraData += @("--add-data", "host\dxgi-nvenc-sender\n3_dxgi_nvenc.exe;bin")
     }
 
@@ -44,6 +62,7 @@ try {
         $WinFlag `
         --name "OpenN3Display" `
         --paths "src" `
+        --add-data "device\compatibility.json;device" `
         --add-data "device\prebuilt\mod_pc_display_exp.so;device\prebuilt" `
         --add-data "device\prebuilt\n3_video0_rx;device\prebuilt" `
         --add-data "device\prebuilt\SHA256SUMS.txt;device\prebuilt" `

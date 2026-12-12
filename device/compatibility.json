@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "min_app_version": "0.3.3",
+  "max_app_version": "0.9.99",
+  "targets": {
+    "e3t_zv300": {
+      "product_name": "DJI Goggles N3",
+      "supported_firmware": ["01.00.0900"],
+      "firmware_prop_keys": [
+        "ro.dji.version",
+        "ro.build.display.id",
+        "ro.build.version.incremental",
+        "ro.build.description"
+      ],
+      "prebuilt_manifests": {
+        "pc_display": "device/prebuilt/SHA256SUMS.txt",
+        "analog": "device/prebuilt/analog/SHA256SUMS.txt"
+      },
+      "memory_signatures": {
+        "omc_check": { "addr": "0x88c", "expected": "00028781" },
+        "l1c_band4_check": { "addr": "0x71047e3c", "expected": "0a8009eb" },
+        "l1c2_mute_lock_check": { "addr": "0x73029d94", "expected": "09122217" },
+        "l1c2_zero_seize_check": { "addr": "0x73052e1c", "expected": "f0084620" },
+        "cp_idle_check": { "addr": "0x70003bc4", "expected": "f7fdb000" }
+      }
+    }
+  }
+}
