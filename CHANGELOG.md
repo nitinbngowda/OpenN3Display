@@ -2,12 +2,14 @@
 
 All notable changes to **OpenN3Display** are documented in this file.
 
-## [0.3.3] — Crystal-Clear N3 Analog FPV (`0` Stalls, `0` Stripes, 44 dB HW RFIC AGC, 24 KiB USB TX, `640×480` Weave)
+## [0.3.3] — Crystal-Clear N3 Analog FPV (`0` Stripes, SHARERAM Ring Isolation, 44 dB HW RFIC AGC, 24 KiB USB TX, `640×480` Weave)
 
 ### Hardware & Firmware Breakthroughs (DJI Goggles N3 `e3t_zv300`, fw `01.00.0900`)
-- **Eliminated 7 ms/16 ms Eagle DSP RXDMA Seizes (`device/analog-sdr/s2_rf_switch.sh` + `device/analog-sdr/s2_ap_hook.c` → `device/prebuilt/analog/s2_ap_hook.bin` `24,272 B`):**
-  - Mapped N3's `rx_state==2` idle-scan IPC gate at `0x73029e54` and self-clearing slot doorbell bytes `[r4+0xe]` (`0x7124c502` / `0x7124c5a2`) in writable L1C DTCM.
-  - Applied a 1-word LK boot-time steady-state seize bypass (`0x73029e54 → 0x7800e092`, `b.n 0x73029f7c`) paired with `n3_kick_l1c2_doorbell()` in `tune_5g_sync()`, `restore_digital_stock()`, and `rxdfe_arm_dma_wait()` so steady-state RX suffers zero 7 ms seizes while channel tunes trigger cleanly with zero runtime instruction patching (`events: 528 → 0`, `conc%: 41–50% → 0%`, `holes=0`, `640/640` clean lines verified).
+- **Non-Starving SHARERAM Ring-Isolation Stub & Clean Live Retuning (`device/analog-sdr/s2_rf_switch.sh` + `device/analog-sdr/s2_ap_hook.c` + `s2_ap_hook.ld` → `device/prebuilt/analog/s2_ap_hook.bin` `23,728 B`):**
+  - Disassembled N3 L1C2's `0x730528ba` IPC builder (`0x712866fc`) and proved stock `0xc44b` (`to DSP RSCH`) messages carry four RXDFE DMA pointers (`0x7320f000..0x73269000`) while Eagle DSP enforces a strict monotonic SFN sequence on `0xc44b` (dropping even 7 consecutive `0xc44b` calls causes Eagle DSP to assert on retune).
+  - Installed a 44-byte (11-word) volatile SHARERAM stub at `0x73068000` (`0x73052e1e → 0x73068000`, `250 ms` retry-guarded `dw` pre-checks) gated by uncached L1C DTCM `0x7124fff0` (`0x2004fff0`): always forwards every `0xc44b` IPC to `0x7305bbf8` while redirecting `[r0+0x1c..+0x28]` to `0x73200000` during Analog RX so Eagle DSP can never overwrite `0x73240000..0x7330bfff`.
+  - Pinned `g_diag` at exact `0x61180000` (`KEEP(*(.bss.odji_diag))` in `s2_ap_hook.ld`) for accurate `stalllog` diagnostics, enabled `cp_idle_hint()` in `stop_warm_dma_if_active()` for N3 `ENABLE_CP_OFFLOAD`, added `VTASK_DELAY(2)` in N3 `set_bw_code()`, and updated `s2_sdr_daemon` (stripped via `llvm-strip` to `322,248 B`) to run `pipe_drain()` + `set_bw4_clean()` on live channel retunes.
+  - Verified live on N3 `01.00.0900` with **`ZERO_USB_ERRORS`** across 5 channel retunes (`R5 → A1 → A2 → A1 → R5 → A1`), `ANT2 → ANT3 → AUTO` diversity switches, `0x7124fff0..0x7124ffff` DTCM stability check, `0x712866fc` pointer check (`73200000 × 5`), `fills=45/45`, and clean `ANALOG_STOPPED` → stock O4 `dji_glasses` recovery.
 - **Eliminated Periodic Horizontal Stripes via Zero-Collision SHARERAM DMA Ring (`0x73240000..0x7330bfff`):**
   - Forensics (`readmem 0x731d8000 0x1e8000`) proved N3's stock RXDFE buffer at `0x73202000..0x7323bfff` was overwriting our old `0x731d8000..0x7330cfff` ring once every `10.30 ms` wrap.
   - Relocated N3's DMA ring to **`0x73240000..0x7330bfff`** (`0x000cc000` = `835,584 B`), 100% clear of both `0x73202000..0x7323bfff` below and `0x7330d000+` above while staying 100% inside CP MPU R10 L1 D-cache.

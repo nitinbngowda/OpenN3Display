@@ -281,13 +281,16 @@ static __attribute__((noinline)) uint32_t rxdfe_arm_dma_nowait(
 }
 
 #ifndef TARGET_G3_1400
-/* Kick N3 L1C2's self-clearing slot doorbell ([r4+#0xe] = 0x7124c502 / 0x7124c5a2)
- * so L1C2 executes its one-shot tune / RX-start Eagle DSP IPC even with 0x73029e54
- * steady-state seize bypass active. */
-static inline void n3_kick_l1c2_doorbell(void)
+/* Uncached L1C DTCM gate flag (L1C 0x2004fff0 == AP 0x7124fff0) read by our 44B
+ * SHARERAM ring-isolation stub at 0x73068000 (hooked at 0x73052e1e -> 0x7305bbf8):
+ *   0 = stock pass-through (boot, tune, digital O4 restore)
+ *   1 = redirect 0xc44b Eagle DSP RXDFE buffer pointers [r0+0x1c..+0x28] to 0x73200000
+ *       (strictly below our 0x73240000..0x7330bfff ring) while still forwarding every IPC
+ *       so Eagle DSP SFN stays 100% monotonic across live channel retunes. */
+#define N3_SEIZE_GATE_FLAG_ADDR  0x7124fff0u
+static inline void n3_set_seize_suppress(int suppress)
 {
-    *(volatile uint8_t *)0x7124c502u = 0xffu;
-    *(volatile uint8_t *)0x7124c5a2u = 0xffu;
+    REG32(N3_SEIZE_GATE_FLAG_ADDR) = suppress ? 1u : 0u;
     __asm__ volatile("dsb sy\n\t" ::: "memory");
 }
 #endif
@@ -298,11 +301,6 @@ static __attribute__((noinline)) int rxdfe_arm_dma_wait(
 {
     uint32_t old_wr = rxdfe_arm_dma_nowait(base, ring_base, ring_len, dma_cfg, 0xffffu, expected_ctl);
     for (uint32_t w = 0u; w < 200u; w++) {
-#ifndef TARGET_G3_1400
-        if (w == 4u || w == 40u) {
-            n3_kick_l1c2_doorbell();
-        }
-#endif
         uint32_t cur = REG32(base + 0x5cu);
         uint32_t dsf = (REG32(L1C_RXDFE_DUMP_CTL + 0x10u) >> 16) & 0xffffu;
         int ok_lo = (wait_span < ring_len) ? (cur > ring_base) : (cur >= ring_base);
@@ -321,8 +319,11 @@ static void stop_warm_dma_if_active(void)
         rxdfe_stop_dma(get_live_dump_base());
         g_warm_ctl = 0u;
     }
-#ifdef TARGET_G3_1400
+#if defined(TARGET_G3_1400) || defined(ENABLE_CP_OFFLOAD)
     cp_idle_hint();
+#endif
+#ifndef TARGET_G3_1400
+    n3_set_seize_suppress(0);
 #endif
 }
 
@@ -779,9 +780,11 @@ static uint32_t set_bw_code(uint32_t bw)
     }
     return REG32(L1C_RF_CUR_NF);
 #else
+    n3_set_seize_suppress(0);
     uint32_t cur = REG32(L1C_SCAN_BW);
     REG32(L1C_SCAN_BW) = (cur & 0x0000ffffu) | (bw << 16);
     __asm__ volatile("dsb sy\n\t" ::: "memory");
+    VTASK_DELAY(2);
     return REG32(L1C_SCAN_BW);
 #endif
 }
@@ -798,10 +801,10 @@ static void restore_digital_stock(void)
     REG32(G3_SCAN_SLOT0_B)  = 0x00040a00u;
     REG32(G3_SCAN_SLOT1_B)  = 0x00050856u;
 #else
+    n3_set_seize_suppress(0);
     set_bw_code(5u);
     REG32(L1C_SCAN_SLOT0) = 0x0a000200u;
     REG32(L1C_SCAN_SLOT1) = 0x00010856u;
-    n3_kick_l1c2_doorbell();
 #endif
     __asm__ volatile("dsb sy\n\t" ::: "memory");
 }
@@ -830,11 +833,11 @@ static uint32_t tune_5g_sync(uint32_t nf, uint32_t *out_ms)
     REG32(G3_SCAN_SLOT0_B) = bw0 | nf;
     REG32(G3_SCAN_SLOT1_B) = bw1 | nf;
 #else
+    n3_set_seize_suppress(0);
     uint32_t w0 = (REG32(L1C_SCAN_SLOT0) & 0x0000ffffu) | (nf << 16);
     uint32_t w1 = (REG32(L1C_SCAN_SLOT1) & 0xffff0000u) | nf;
     REG32(L1C_SCAN_SLOT0) = w0;
     REG32(L1C_SCAN_SLOT1) = w1;
-    n3_kick_l1c2_doorbell();
 #endif
     __asm__ volatile("dsb sy\n\t" ::: "memory");
     uint32_t cur = 0u;
@@ -2017,6 +2020,9 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
             }
         }
         g_warm_ctl = 0u;
+#ifndef TARGET_G3_1400
+        n3_set_seize_suppress(0);
+#endif
         uint32_t start_wr = 0u;
         if (!rxdfe_arm_dma_wait(base, ring_base, ring_len, 0x00103100u,
                                 expected_ctl, 0x00040000u, &start_wr)) {
@@ -2024,6 +2030,9 @@ static __attribute__((noinline)) void run_iq_field_fm(void *dev, uint32_t total_
             send_rsp(dev, CMD_IQ_FIELD_FM, 0xe0000005u, NULL, 0u);
             return;
         }
+#ifndef TARGET_G3_1400
+        n3_set_seize_suppress(1);
+#endif
         /* Wait 2 ms on dual_mrc cold start so L1C's 1 ms ISR latches the 0x0c mux into HW
          * before probing dup2 (otherwise ring[0..64K] can still contain a 0x04 subframe!). */
         if (dual_mrc) {

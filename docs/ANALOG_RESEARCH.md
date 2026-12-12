@@ -225,7 +225,7 @@ Dumping N3's live decrypted `L1C2` (`0x73018000..0x73078000`, `393,216 B` via `s
 
 ---
 
-## 11. v0.3.3 — Full G3-Class Parity on DJI Goggles N3 (`0` Stalls, `0%` Concealed, `0` Stripes, `60 FPS` Full Color)
+## 11. v0.3.3 — Full G3-Class Parity on DJI Goggles N3 (`0` Stripes, Ring Isolation, Instant Retune, `60 FPS` Full Color)
 
 Following the initial `cp=1` (`15.36 MSPS`) bring-up in `v0.3.2`, deep live-hardware debugging against a 25 mW NTSC VTX (`A1 5865 MHz`) uncovered and eliminated the final five N3 hardware/software bottlenecks — achieving **broadcast-clean, zero-glitch `60.0 FPS` full-color `640×480` analog video** on DJI Goggles N3 (`e3t_zv300`, fw `01.00.0900`).
 
@@ -243,16 +243,22 @@ Following the initial `cp=1` (`15.36 MSPS`) bring-up in `v0.3.2`, deep live-hard
 - **Anti-Hunting Hysteresis (`s2_sdr_daemon`):** Widened AGC thresholds (`up_thr=70, dn_thr=850`) + `2.5 s` step cooldown (`now_us()`) to eliminate `idx 4 ↔ 5 ↔ 6` oscillation on close-range VTXs.
 - **Result:** Eliminated close-range ADC saturation (`CVBS_E_WEAK: 458 → 1`) and FM clicks (`clk: 84 → 0`).
 
-### 11.3 Eagle DSP 7 ms/16 ms RXDMA Seize Elimination (`0x73029e54` + L1C2 Doorbell)
-- **Root Cause (`stalllog` proof):** Even with Mute-Lock active, N3 suffered periodic **6–7 ms RXDMA seizes every 16 ms** (`[stall] events=528..6464, ms=7 every 16ms`, causing `conc%=41–50%` video breaks whenever a strong 5.8 GHz VTX was nearby).
-- **L1C2 Disassembly Discovery:** In decrypted `n3_l1c2.bin` (`0x73018000..0x73078000`), the central Eagle DSP IPC builder `0x730528ba` is called from two paths in N3's `rx_state==2` idle-scan loop right below Mute-Lock (`r4` base literal `0x2004c4c0` → AP DTCM `0x7124c4c0`, giving `r4+0xe` = `0x7124c502` for slot `0` and `0x7124c5a2` for slot `1`):
-  - **One-shot tune/state-change path (`0x73029e3a..0x73029e74`):** Runs when `[r4+0xe] != 2`, sets `[r4+0xe] = 2`, sends the Eagle RX IPC at `0x73029e74` (`0xfd21f028`), and exits cleanly.
-  - **Steady-state idle-scan path (`0x73029e54 → 0x73029e5e` / `0x73029ebc`):** Checks `[0x2000006e] == 1` at `0x73029e54` (`0x78004817`) and loops back to call `0x730528ba` every 16 ms (`0x73029ebc`, `0xfcfdf028`), triggering the 7 ms RXDMA seizes.
-- **Why Naive Boot-Time Patching Failed (Negative Result):** NOPping `0x73052e1e` or `0x73029e74` at boot in LK dropped `events` to `0`, but also prevented L1C2 from sending the initial 5.8 GHz tune IPC (leaving Sparrow2 stuck on 2.4 GHz at `-79 dB`). Runtime SHARERAM patching of `0x73029e74`/`0x73029ebc` eliminated steady-state seizes (`events=0`, `conc%=0%`, `holes=0`, `640/640` perfect lines), but hit stale M7 instruction-cache coherency (`site=5` `0xe0000005`) across rapid retunes.
-- **Clean Architecture (`s2_rf_switch.sh` + `n3_kick_l1c2_doorbell()` in `device/analog-sdr/s2_ap_hook.c`):**
-  - At LK boot (`s2_rf_switch.sh`, guarded by `dw 0x73029e54` == `78004817`), patch the single SHARERAM word `0x73029e54 → 0x7800e092` (`b.n 0x73029f7c`) before L1C2 starts — completely bypassing the steady-state seize loop with zero runtime instruction writes.
-  - Inside `s2_ap_hook.c`, `n3_kick_l1c2_doorbell()` writes `0xff` to N3 L1C2's self-clearing `[r4+0xe]` byte (`0x7124c502` / `0x7124c5a2`) inside `tune_5g_sync()`, `restore_digital_stock()`, and fallback cold `rxdfe_arm_dma_wait()` so L1C2 runs the `0x73029e3c` one-shot Eagle tune IPC whenever changing channels or restoring digital O4.
-- **Live Result:** `n3_analog_launcher.sh` + `0x73029e54` + `rxdfe_arm_dma_wait()` doorbell live-booted and brought `A1 5865 MHz` RX online cleanly; `tune_5g_sync()` and `restore_digital_stock()` doorbell kicks await live `A1 → A2 → A1` retune confirmation on next goggles plug-in.
+### 11.3 Eagle DSP `0xc44b` IPC Forensics & Non-Starving SHARERAM Ring Isolation (`0x73052e1e → 0x73068000`)
+- **Root Cause (`stalllog` + `0x712866fc` IPC dump):** Disassembling decrypted `n3_l1c2.bin` (`0x73018000..0x73078000`) mapped the central Eagle DSP IPC builder at `0x730528ba` (dispatched from `0x73029e74`/`0x73029ebc`, sending via `0x73052e1e: bl 0x7305bbf8` → L1C ITCM `0x00045201`). Live `readmem 712866fc 60` showed `0x730528ba` building `0x58`-byte `0xc44b` (`to DSP RSCH`) messages with four stock RXDFE DMA buffer pointers at `[r0+0x1c..+0x28]` = **`0x7320f000`, `0x7322d000`, `0x7324b000`, `0x73269000`** (`0x1e000` stride, reaching `0x73287000` — inside our `0x73240000` ring!).
+- **Negative Results Proven Live (Do Not Repeat):**
+  - *Boot-time `0x73029e54 → 0x7800e092` branch* skipped counter increments `[r4+4]/[r4+8]/[r4+0xa]` needed before streaming and failed `CMD_IQ_FIELD_FM`.
+  - *Runtime SHARERAM patching of `0x73029e74`/`0x73029ebc`* hit stale Cortex-M7 L1C instruction-cache coherency (`site=5 0xe0000005`) across retunes.
+  - *Dropping `0xc44b` completely or throttling `1-in-N` (`N=8`)* eliminated 6–7 ms Eagle DSP seizes while staying on a single channel (`events=0`, `640/640`), **but** Eagle DSP enforces a strict monotonic SFN sequence on `0xc44b` (`[r0+0x10]/[r0+0x12]`): dropping even 7 consecutive `0xc44b` calls (`N=8`) or re-enabling `0xc44b` on `CMD_TUNE_5G` immediately caused Eagle DSP to assert (`rc=-71` / `0xe0000005` / `-19`).
+- **Final Live-Verified Solution (`s2_rf_switch.sh` + `s2_ap_hook.c` + `s2_ap_hook.ld`):**
+  - **44-byte (11-word) Non-Starving SHARERAM Ring-Isolation Stub at `0x73068000` (`0x73052e1e → 0x73068000`):** Installed strictly in volatile RAM during LK fastboot with `250 ms` retry-guarded `dw` pre-checks (`dw 0x73068000 == 0x00000000` and `dw 0x73052e1c == 0xf0084620`), controlled via uncached L1C DTCM word **`0x2004fff0`** (AP view `0x7124fff0`).
+  - Always tail-calls `b.w 0x7305bbf8` so Eagle DSP's SFN sequence never skips (zero retune deadlocks!). Whenever `0x7124fff0 != 0` (active Analog RX) and `msg_id == 0xc44b`, it redirects all four stock Eagle DSP RXDFE buffer pointers `[r0+0x1c..+0x28]` to **`0x73200000`** — strictly below our `0x73240000..0x7330bfff` capture ring — while `gap_fill` (FM flag `8192`) hides any 6–7 ms O4 detector stalls cleanly (matching AnalG3N v10 / djAI on G3).
+  - **Additional N3 Firmware Fixes Verified Live:**
+    - Pinned `g_diag` at exact `0x61180000` (`KEEP(*(.bss.odji_diag))` first in `.bss` in `s2_ap_hook.ld`) so `-fdata-sections` never shifts `stalllog` telemetry.
+    - Enabled `cp_idle_hint()` inside `stop_warm_dma_if_active()` for `ENABLE_CP_OFFLOAD` (previously guarded only under `TARGET_G3_1400`, which left `cp->active_hint=1` during N3 retunes), added `VTASK_DELAY(2)` to N3 `set_bw_code()` so `bw=5 → 4` crosses two 1 ms L1C ISR ticks, and updated `s2_sdr_daemon` (`llvm-strip` → `322,248 B`) to run `pipe_drain()` + `set_bw4_clean()` on live channel changes.
+- **Live Verification (`task-6627`, N3 `01.00.0900`):**
+  - `readmem 712866fc 30`: confirmed `[r0+0x1c..+0x2c] = 73200000 73200000 73200000 73200000 73200000`.
+  - `readmem 7124fff0 10`: confirmed top 16 bytes of L1C DTCM stay `00000001 00000000 00000000 00000000` across retunes and soak (L1C never overwrites `0x7124fff0..0x7124ffff`).
+  - **`ZERO_USB_ERRORS`** across 5 live channel retunes (`R5 → A1 → A2 → A1 → R5 → A1`), `ANT2 → ANT3 → AUTO` diversity switches, 10 s soak (`events=45, fills=45/45, ctl_undone=0`), and clean `ANALOG_STOPPED` → `dji_glasses=running`.
 
 ### 11.4 Zero-Collision N3 SHARERAM DMA Ring Map (`0x73240000..0x7330bfff`)
 - **Root Cause of Periodic Horizontal Stripes:** Even at `events=0` and `conc%=0%`, live frames showed periodic 5–12 line black/white horizontal bars repeating at the **exact DMA ring wrap period (`10.300 ms` = `0x00135000 / 8` samples)**.
