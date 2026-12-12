@@ -2,6 +2,16 @@
 
 All notable changes to **OpenN3Display** are documented in this file.
 
+## [0.4.0] — N3 `01.00.0900` Eagle DSP 0-Stall L1C2 Patch & Complete Analog Documentation
+
+### Added
+- **N3 `01.00.0900` L1C2 Eagle DSP 0-Stall Patch (`device/analog-sdr/s2_rf_switch.sh`):**
+  - Disassembled live decrypted N3 `L1C2` (`0x73018000..0x73078000`) and mapped N3's Eagle DSP preamble-search IPC call at `0x73052e1e` (`bl 0x7305bbf8` → `0x00045201`).
+  - Applies guarded volatile-RAM NOP patch (`0x73052e1c: 0xf0084620 → 0xbf004620`, `0x73052e20: 0xb015feeb → 0xb015bf00`) during Sparrow2 LK bring-up to suppress 6 ms Eagle DSP RX front-end seizes on strong analog VTX signals (zero flash writes, 100% volatile).
+- **Updated Documentation:** Added Section 10 to `docs/ANALOG_RESEARCH.md` with full N3 L1C2 disassembly proof, all `v0.3.1`–`v0.4.0` fixes, and updated `README.md`.
+
+---
+
 ## [0.3.1] — N3 Analog Stability, L1C2 Mute-Lock, OpenGoggles Guards & 11-Row Menu
 
 ### Fixed

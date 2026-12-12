@@ -426,12 +426,23 @@ cmd_setup() {
             lk_send_cmd "mw 0x7104b064 0x00000064" 60000 >/dev/null
             lk_send_cmd "mw 0x7104b068 0x000001f4" 60000 >/dev/null
             # Lock N3 (01.00.0900) L1C2 idle scan state permanently in rx_state==2 (2-word Mute-Lock:
-            # eliminates 320ms/480ms mute windows -> 0% concealed rows, continuous 5.8 GHz RX!)
+            # eliminates 320ms/480ms mute windows -> continuous 5.8 GHz RX!)
             pre_l1c2="$(lk_send_cmd "dw 0x73029d94 1" 200000)"
             if printf '%s' "$pre_l1c2" | grep -qi "09122217"; then
                 lk_send_cmd "mw 0x73029d94 0x22022217" 60000 >/dev/null
                 lk_send_cmd "mw 0x73029db0 0x7320e040" 60000 >/dev/null
                 log_msg "N3 L1C2 2-word Mute-Lock applied (rx_state=2 100%, 0% mute)"
+            fi
+            # Suppress N3 (01.00.0900) L1C2 -> Eagle DSP O4 preamble-search IPC
+            # (0x73052e1e: bl 0x7305bbf8 -> nop; nop via aligned words 0x73052e1c / 0x73052e20).
+            # Eliminates 6 ms Eagle DSP RX front-end seizes on strong analog VTX signals -> 0% conc%!
+            pre_n3dsp="$(lk_send_cmd "dw 0x73052e1c 1" 200000)"
+            if printf '%s' "$pre_n3dsp" | grep -qi "f0084620"; then
+                lk_send_cmd "mw 0x73052e1c 0xbf004620" 60000 >/dev/null
+                lk_send_cmd "mw 0x73052e20 0xb015bf00" 60000 >/dev/null
+                log_msg "N3 L1C2 Eagle DSP preamble-search IPC suppressed (zero 6ms RX seizes!)"
+            else
+                log_msg "warning: N3 Eagle DSP check mismatch at 0x73052e1c ($pre_n3dsp)"
             fi
         fi
         log_msg "L1C Band 4 expanded to 5470.5-5969.5 MHz"

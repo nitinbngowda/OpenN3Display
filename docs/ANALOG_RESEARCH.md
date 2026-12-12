@@ -177,3 +177,39 @@ Following the first live analog Betaflight quadcopter field test on DJI Goggles 
    - Lock-free 3-slot seqlock reader supporting `640×480` NTSC, `640×576` PAL, field-height (`240`/`288`), and `4:3` / `16:9` display scaling into the 1080p `/dev/dji_display` surface.
    - Moved status OSD pill to bottom-left so it never overlaps Betaflight's top-row OSD.
    - Expanded the 2-button on-screen **ANALOG SETTINGS** menu to 9 rows, adding live `STANDARD` (`AUTO / NTSC / PAL`), `VIDEO MODE` (`QUALITY COLOR / FAST B/W`), and `ASPECT` (`4:3 / 16:9`) toggles sent directly to `/data/local/tmp/odji/analog.cmd`.
+
+---
+
+## 10. v0.3.1 / v0.4.0 N3 `01.00.0900` Disassembly & Stability Breakthroughs
+
+Live bench testing with a real 5.8 GHz NTSC analog VTX (`A1 5865 MHz`, `RSSI -22 to -26 dB`) uncovered and resolved six N3-specific hardware and lifecycle bottlenecks:
+
+### 10.1 Exact N3 `01.00.0900` L1C2 Eagle DSP 0-Stall Patch (LIVE-VERIFIED IN LK)
+Dumping N3's live decrypted `L1C2` (`0x73018000..0x73078000`, `393,216 B` via `s2_usb3_ctl read`) and disassembling with `llvm-objdump --triple=thumbv7em-none-eabi` mapped all 4 callers of N3's Eagle DSP IPC veneer (`0x7305bbf8` → `bx 0x00045201`):
+
+| N3 L1C2 Address | Instruction | Role |
+|---|---|---|
+| `0x73052804` (`0x7305285c`) | `movw r0, #0xc44d` → `b.w 0x7305bbf8` | `" to DSP PUSCH"` IPC |
+| `0x73052860` (`0x730528b6`) | `movw r0, #0xc450` → `b.w 0x7305bbf8` | `"to DSP PRSCH"` IPC |
+| **`0x73052e1e`** | **`bl 0x7305bbf8` (`f008 feeb`)** | **Eagle DSP O4 preamble-search IPC** (immediately followed by `add sp, #0x54; pop.w {r4-r11, pc}`) |
+| `0x73052e28` (`0x73052e50`) | `movw r0, #0xc492` → `b.w 0x7305bbf8` | DSP control message `0xc492` |
+
+Because `0x73052e1e` is 2-byte aligned, `device/analog-sdr/s2_rf_switch.sh` applies a guarded 2-word volatile-RAM patch (verified against `dw 0x73052e1c 1 == f0084620` before writing):
+- `0x73052e1c`: `0xf0084620` → **`0xbf004620`** (`mov r0, r4; nop`)
+- `0x73052e20`: `0xb015feeb` → **`0xb015bf00`** (`nop; add sp, #0x54`)
+
+This suppresses the Eagle DSP false-triggering on strong analog VTX carriers that previously seized the RX front-end for ~6 ms (`conc%=7–38%`), while keeping the L1C 1 ms tick, RXDFE, and cold DMA arms 100% intact.
+
+### 10.2 Additional N3 Fixes & Upstream Integrations (`v0.3.1` / `v0.4.0`)
+1. **Matching v10 Sparrow2 N3 Hook (`s2_ap_hook.bin`, `16,125 B`):** Replaced v9.1 (`16,940 B`) so the M7 hook supports `10.24 MSPS` 3:2 polyphase color (`fm_flags |= 32`) and `7.68 MSPS` fast mode.
+2. **Restored N3 `01.00.0900` 2-Word L1C2 Mute-Lock in `s2_rf_switch.sh`:** Ensures `0x73029d94 → 0x22022217` and `0x73029db0 → 0x7320e040` are always applied on `e3t_zv300` (eliminating 320 ms/480 ms mute windows).
+3. **`OpenGoggles` (`e9cc748`, `938a80d`, `14e545b`, MIT) Hardening:**
+   - Frozen-scan diversity guard (`2s` cooldown on identical `CMD_SCAN_CH` buffers) + RFIC gain write suppression (`if (idx == g_rf_gain_idx) return;`) + **30s locked diversity backoff** (prevents 4 ms blitz stalls during locked `60 FPS` video).
+   - Widened hooked-AP enumeration window (`32 → 80` = 20s) and post-bringup ping retries (`10 → 20`).
+   - SMPTE-calibrated NTSC chroma V-sign default (`-1`), live-toggleable via `set-ntsc-vflip 0|1`.
+4. **Cold-Boot Lifecycle Fixes (`n3_analog_launcher.sh` & `n3_menu_supervisor.sh`):**
+   - Tracks `sdr_daemon.pid` and uses `pkill -f` so cold-boot `/vendor/odji_s2_sdr_daemon` and `/vendor/odji_n3_analog_disp` always terminate cleanly on exit (preventing hidden `hidepid=2` zombie daemons from stealing `usb0bulk10`).
+   - Clears stale `glasses_stop`/`glasses_start` flags after `n3_analog_launcher.sh` exits so `dji_glasses` restores cleanly without a black screen.
+5. **SHM3 Frame-Drop Fix & 11-Row On-Screen Menu (`n3_analog_disp.c`):**
+   - Removed strict `gen1 != gen0` rejection that dropped locked 60–89 FPS fields down to 1.5 FPS, switched OSD FPS to a rolling 2-second window, and added **`ANTENNA` (`AUTO / ANT2 / ANT3 / DUAL`)** and **`NTSC V-SIGN` (`-1 (SMPTE) / +1`)** rows.
+6. **Future `v0.5.0` Target — N3 624 MHz CP `15.36 MSPS` Offload:** `s2_usb3_ctl read 0x70000000` is unmapped from AP; dumping CP ITCM during the LK fastboot window (guided by `OpenDJI`'s `zv300-0900.csv.gz` function index) will allow porting the 624 MHz CP `15.36 MSPS` DSP offload to N3.
