@@ -231,6 +231,10 @@ rm -f glasses_start
 PERSIST_UNKNOWN = "Status check failed"  # check_persistent_root() got no answer: neither yes nor no
 _DJI_SERVICES_LOCK = threading.RLock()
 _LAST_ADB_RESTART_AT = 0.0
+# The blackbox RCE replies before its injected shell command finishes. Without the
+# adb-server cycle's delay (Windows), a rapidly following DUML call races and drops
+# it (persist rc1/rc2), so let the command land first.
+_DUML_SETTLE_SEC = 2.0
 _goggles_serial = ""  # stays empty while the goggles are the only device on adb
 _NAME_SH = "echo DEV=$(getprop ro.product.device)"
 
@@ -275,7 +279,7 @@ class DeviceController:
 
     def adb(self, *args: str, timeout: float = 20.0) -> subprocess.CompletedProcess:
         """Run one adb command. With several devices on adb it goes to the goggles only."""
-        if args[0] in ("kill-server", "start-server", "devices"):
+        if args[0] in ("kill-server", "start-server", "devices", "reconnect"):
             return self._adb([self.adb_exe, *args], timeout)
         used = _goggles_serial
         r = self._adb(self.adb_command(*args), timeout)
@@ -359,6 +363,10 @@ class DeviceController:
                 if st_r.returncode == 0 and "device" in (st_r.stdout or "").lower():
                     if _goggles_serial or not _is_another_device(_device_name(self.shell(_NAME_SH, timeout=2.0).stdout)):
                         return True
+                elif "offline" in ((st_r.stdout or "") + (st_r.stderr or "")).lower():
+                    # Linux leaves the transport offline after a DUML round-trip;
+                    # get-state alone never clears it, adb reconnect does.
+                    self.adb("reconnect", "offline", timeout=5.0)
             except Exception:
                 pass
             time.sleep(0.2)
@@ -456,15 +464,24 @@ class DeviceController:
             orig_find = usb.core.find
             usb.core.find = lambda *a, **kw: orig_find(*a, **{**kw, "backend": kw.get("backend") or backend})
 
-            self.adb("kill-server", timeout=15.0)
+            # Windows' WinUSB is exclusive: adb must let go of the device before the
+            # DUML helper can claim it. Linux exposes adb (interface ff/42/01) and DUML
+            # (MI_04, ff/43/01) separately, so they coexist; cycling the adb server there
+            # instead leaves the transport wedged "offline".
+            cycle = sys.platform == "win32"
+            if cycle:
+                self.adb("kill-server", timeout=15.0)
             try:
                 rc, _out, err = vp.rce_cmd(command, timeout=timeout)
             finally:
                 usb.core.find = orig_find
-                self.adb("start-server", timeout=20.0)
-                _LAST_ADB_RESTART_AT = time.monotonic()
+                if cycle:
+                    self.adb("start-server", timeout=20.0)
+                    _LAST_ADB_RESTART_AT = time.monotonic()
+                else:
+                    time.sleep(_DUML_SETTLE_SEC)
             if had_adb:
-                self.wait_for_adb_ready(timeout=4.0)
+                self.wait_for_adb_ready(timeout=30.0)
             return rc, err
 
     def ensure_scratch(self) -> tuple[bool, str]:

@@ -457,7 +457,8 @@ def test_query_analog_status_reuses_supplied_persist_armed() -> None:
     ctl.dev.check_persistent_root.assert_not_called()
 
 
-def test_run_in_dji_services_waits_for_adb_ready_when_connected(monkeypatch, tmp_path: Path) -> None:
+@pytest.mark.parametrize("platform,cycles", [("win32", True), ("linux", False)])
+def test_run_in_dji_services_adb_handling(monkeypatch, tmp_path: Path, platform: str, cycles: bool) -> None:
     import sys
     import types
 
@@ -479,6 +480,10 @@ def test_run_in_dji_services_waits_for_adb_ready_when_connected(monkeypatch, tmp
     monkeypatch.setitem(sys.modules, "usb", fake_usb)
     monkeypatch.setitem(sys.modules, "usb.core", fake_usb_core)
     monkeypatch.setattr("openn3display.device.find_opendji_root", lambda _p="": tmp_path)
+    monkeypatch.setattr("openn3display.device.sys.platform", platform)
+
+    slept: list[float] = []
+    monkeypatch.setattr("openn3display.device.time.sleep", lambda s: slept.append(s))
 
     dev = DeviceController(StreamConfig())
     adb_calls: list[tuple[str, ...]] = []
@@ -496,9 +501,12 @@ def test_run_in_dji_services_waits_for_adb_ready_when_connected(monkeypatch, tmp
     rc, err = dev.run_in_dji_services("echo ok")
     assert rc == 0
     assert err == ""
-    assert state_count["n"] == 3
-    assert ("kill-server",) in adb_calls
-    assert ("start-server",) in adb_calls
+    assert state_count["n"] == 3  # had_adb check + 2 readiness polls (2nd re-enumerating)
+    # Windows cycles the adb server (WinUSB is exclusive); Linux must not (it wedges offline).
+    assert (("kill-server",) in adb_calls) is cycles
+    assert (("start-server",) in adb_calls) is cycles
+    # Linux has no server-cycle delay, so it must settle to let the DUML command land.
+    assert (2.0 in slept) is (not cycles)
 
 
 def test_serialized_device_op_refreshes_only_after_fsm_idle() -> None:
