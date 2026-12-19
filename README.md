@@ -111,7 +111,7 @@ Measurements, dead ends and memory maps are in [ANALOG_RESEARCH.md](docs/ANALOG_
 
 1. Get `OpenN3Display-Portable-Windows-x64.zip` from [Releases](https://github.com/nitinbngowda/OpenN3Display/releases), or [build it](#build-the-app), and unzip it anywhere. Python, FFmpeg and ADB are not needed.
 2. Switch on the goggles, plug in the USB cable and open `OpenN3Display.exe`.
-3. Click **Install driver** if the app asks for it, then **Connect**.
+3. If prompted, click **Install driver**. In Zadig, check **Options → List All Devices** and install **WinUSB** only for **BULK Interface (Interface 4)**. Then click **Connect** in OpenN3Display.
 4. **PC screen:** open **Stream** and click **Start streaming**.<br>
    **Analog:** open **Analog**, click **Install** and restart the goggles when asked. The battery must be at 40 % or more.
 
