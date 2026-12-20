@@ -13,6 +13,9 @@
  *     - Channel       : 1 .. 8 (shows live MHz)
  *     - Before you fly: Picture shape, Recording, Status line (analog.conf)
  *     - Test picture  : button, 6 s
+ *   Settings > External OpenIPC
+ *     - Start External OpenIPC : writes menu_trigger for the external RTL8812AU
+ *     - WiFi channel           : 149 / 153 / 157 / 161 / 165 (default 161)
  *
  * "Start Analog" writes /data/local/tmp/odji/menu_trigger so the
  * supervisor requests guarded Analog with legacy stop/start fallback.
@@ -52,6 +55,11 @@
 #define ID_ANALOG_REC     0x407
 #define ID_ANALOG_STATUS  0x408
 #define ID_ANALOG_TEST    0x409
+#define ID_OPENIPC_MENU   0x420
+#define ID_OPENIPC_MODE   0x421
+#define ID_OPENIPC_CH     0x422
+#define ID_OPENIPC_START  0x423
+#define ID_OPENIPC_LABEL  0x424
 #define ID_OPTIONS        0x010   /* added to a list row's id: its page of options */
 
 /* Row types, from DuThemedControlsMenuItemProvider_NewItem */
@@ -70,6 +78,9 @@ enum { ROW_LABEL = 0x00, ROW_SWITCH = 0x02, ROW_LIST = 0x03, ROW_SUBMENU = 0x04,
 #define PATH_MENU_LOG     "/data/local/tmp/odji/n3_menu.log"
 #define PATH_CHOICE_CONF  "/data/dji/analog/choice.conf"
 #define PATH_ANALOG_CONF  "/data/dji/analog/analog.conf"
+#define PATH_OPENIPC_CONF "/data/dji/digital/openipc.conf"
+#define PATH_ANALOG_MARKER "/data/dji/analog/n3_analog_disp"
+#define PATH_DIGITAL_MARKER "/data/dji/digital/n3_openipc_rx"
 
 #include "n3_conf.h"
 
@@ -139,12 +150,17 @@ static uint64_t g_ds_vmt_ch[VMT_DS_QWORDS];
 static uint64_t g_ds_vmt_shape[VMT_DS_QWORDS];
 static uint64_t g_ds_vmt_rec[VMT_DS_QWORDS];
 static uint64_t g_ds_vmt_status[VMT_DS_QWORDS];
+static uint64_t g_ds_vmt_openipc_mode[VMT_DS_QWORDS];
+static uint64_t g_ds_vmt_openipc_ch[VMT_DS_QWORDS];
 static uint64_t g_ds_vmt_obj[VMT_DS_QWORDS];
 
 static int g_sel_band = 0; /* R */
 static int g_sel_ch   = 4; /* Ch 5 (5806 MHz) */
 static int g_sel_mode = 0; /* 0 = Off */
+static int g_sel_openipc_mode = 0;
 static int g_inited   = 0;
+
+static const int k_openipc_channels[5] = { 149, 153, 157, 161, 165 };
 
 static void mlog(const char *msg)
 {
@@ -208,6 +224,23 @@ static void *ds_mode_name(void *self, int idx)
     if (idx == 1) return g_ew_str("Launch Analog");
     if (idx == 2) return g_ew_str("Test Color Bars (6s)");
     return g_ew_str("Off (Digital O4)");
+}
+
+static int ds_openipc_mode_size(void *self) { (void)self; return 2; }
+static void *ds_openipc_mode_name(void *self, int idx)
+{
+    (void)self;
+    return g_ew_str(idx == 1 ? "Launch External OpenIPC" : "Off (Digital O4)");
+}
+
+static int ds_openipc_ch_size(void *self) { (void)self; return 5; }
+static void *ds_openipc_ch_name(void *self, int idx)
+{
+    (void)self;
+    if (idx < 0 || idx >= 5) idx = 3;
+    char buf[32];
+    snprintf(buf, sizeof buf, "Ch %d (20 MHz)", k_openipc_channels[idx]);
+    return g_ew_str(buf);
 }
 
 static int ds_band_size(void *self) { (void)self; return 5; }
@@ -296,6 +329,33 @@ static void start_test(void *obj, void *sender)
     write_trigger("synth 6\n");
 }
 
+static int openipc_channel_index(void)
+{
+    int ch = conf_get_int(PATH_OPENIPC_CONF, "channel", 161);
+    for (int i = 0; i < 5; i++)
+        if (k_openipc_channels[i] == ch) return i;
+    return 3;
+}
+
+static void start_openipc(void *obj, void *sender)
+{
+    (void)obj;
+    if (!press_taken(sender, "Starting OpenIPC...", START_AGAIN_SEC)) return;
+    const int ch = k_openipc_channels[openipc_channel_index()];
+    char cmd[48];
+    snprintf(cmd, sizeof cmd, "openipc %d\n", ch);
+    mlog("Settings > External OpenIPC > Start triggered!");
+    write_trigger(cmd);
+}
+
+static void *start_openipc_title(void)
+{
+    char buf[56];
+    snprintf(buf, sizeof buf, "Start External OpenIPC (Ch %d)",
+             k_openipc_channels[openipc_channel_index()]);
+    return g_ew_str(buf);
+}
+
 static void *start_title(void)
 {
     load_choice();
@@ -313,6 +373,29 @@ static void set_mode(void *obj, int val)
     if (val == 1) start_analog(obj, NULL);
     if (val == 2) start_test(obj, NULL);
     g_sel_mode = 0;
+}
+
+static int get_openipc_mode(void *obj)
+{
+    (void)obj;
+    return g_sel_openipc_mode;
+}
+static void set_openipc_mode(void *obj, int val)
+{
+    if (val == 1) start_openipc(obj, NULL);
+    g_sel_openipc_mode = 0;
+}
+
+static int get_openipc_ch(void *obj)
+{
+    (void)obj;
+    return openipc_channel_index();
+}
+static void set_openipc_ch(void *obj, int val)
+{
+    (void)obj;
+    if (val >= 0 && val < 5)
+        (void)conf_set_int(PATH_OPENIPC_CONF, "channel", k_openipc_channels[val]);
 }
 
 static int get_band(void *obj)
@@ -413,6 +496,10 @@ static const struct {
       (void *)get_rec, (void *)set_rec },
     { ID_ANALOG_STATUS, "Status line", g_ds_vmt_status, (void *)ds_status_size, (void *)ds_status_name,
       (void *)get_status_idx, (void *)set_status_idx },
+    { ID_OPENIPC_MODE, "OpenIPC Mode", g_ds_vmt_openipc_mode, (void *)ds_openipc_mode_size,
+      (void *)ds_openipc_mode_name, (void *)get_openipc_mode, (void *)set_openipc_mode },
+    { ID_OPENIPC_CH, "WiFi channel", g_ds_vmt_openipc_ch, (void *)ds_openipc_ch_size,
+      (void *)ds_openipc_ch_name, (void *)get_openipc_ch, (void *)set_openipc_ch },
 };
 
 /* Each SubMenuSelectorMenuItem (ROW_LIST) MUST have a child submenu containing a
@@ -460,36 +547,57 @@ static void hook_define_menu(void *tree)
         return;
     }
 
-    /* Avoid duplicate injection if DefineMenu runs twice */
+    /* Avoid duplicate injection if DefineMenu runs twice. */
+    int have_analog = 0, have_openipc = 0;
     int32_t n_items = *(int32_t *)((uint8_t *)settings_menu + 0x60);
     for (int32_t j = 0; j < n_items && j < 128; j++) {
         void *iw = g_arr_at((uint8_t *)settings_menu + 0x38, j);
         void *it = iw ? *(void **)((uint8_t *)iw + 0x20) : NULL;
-        if (it && *(int32_t *)((uint8_t *)it + 0x40) == ID_ANALOG_MENU) {
-            return;
-        }
+        const int32_t id = it ? *(int32_t *)((uint8_t *)it + 0x40) : 0;
+        if (id == ID_ANALOG_MENU) have_analog = 1;
+        if (id == ID_OPENIPC_MENU) have_openipc = 1;
     }
 
-    void *item_analog = g_add_item2(settings_menu, g_ew_str("Analog"), ID_ANALOG_MENU);
-    if (!item_analog) return;
-    void *sub_analog = g_add_submenu(item_analog, g_ew_str("Analog"), g_vmt_level3, g_ew_str("Analog FPV"));
-    if (!sub_analog) return;
+    const int analog_installed = access(PATH_ANALOG_MARKER, R_OK) == 0;
+    const int digital_installed = access(PATH_DIGITAL_MARKER, R_OK) == 0;
 
-    if (g_action4)
-        g_add_item2(sub_analog, g_ew_str("Start Analog"), ID_ANALOG_START);
-    else
-        add_list(sub_analog, "Analog Mode", ID_ANALOG_MODE);
-    add_list(sub_analog, "Band", ID_ANALOG_BAND);
-    add_list(sub_analog, "Channel", ID_ANALOG_CH);
-    if (g_label4) g_add_item2(sub_analog, g_ew_str("Before you fly"), ID_ANALOG_LABEL);
-    add_list(sub_analog, "Picture shape", ID_ANALOG_SHAPE);
-    add_list(sub_analog, "Recording", ID_ANALOG_REC);
-    if (g_switch4)
-        g_add_item2(sub_analog, g_ew_str("Status line"), ID_ANALOG_STATUS);
-    else
-        add_list(sub_analog, "Status line", ID_ANALOG_STATUS);
-    if (g_action4) g_add_item2(sub_analog, g_ew_str("Test picture"), ID_ANALOG_TEST);
-    mlog("Appended native Settings > Analog menu with RadioGroup submenus!");
+    if (analog_installed && !have_analog) {
+        void *item_analog = g_add_item2(settings_menu, g_ew_str("Analog"), ID_ANALOG_MENU);
+        if (!item_analog) return;
+        void *sub_analog = g_add_submenu(item_analog, g_ew_str("Analog"), g_vmt_level3, g_ew_str("Analog FPV"));
+        if (!sub_analog) return;
+
+        if (g_action4)
+            g_add_item2(sub_analog, g_ew_str("Start Analog"), ID_ANALOG_START);
+        else
+            add_list(sub_analog, "Analog Mode", ID_ANALOG_MODE);
+        add_list(sub_analog, "Band", ID_ANALOG_BAND);
+        add_list(sub_analog, "Channel", ID_ANALOG_CH);
+        if (g_label4) g_add_item2(sub_analog, g_ew_str("Before you fly"), ID_ANALOG_LABEL);
+        add_list(sub_analog, "Picture shape", ID_ANALOG_SHAPE);
+        add_list(sub_analog, "Recording", ID_ANALOG_REC);
+        if (g_switch4)
+            g_add_item2(sub_analog, g_ew_str("Status line"), ID_ANALOG_STATUS);
+        else
+            add_list(sub_analog, "Status line", ID_ANALOG_STATUS);
+        if (g_action4) g_add_item2(sub_analog, g_ew_str("Test picture"), ID_ANALOG_TEST);
+        mlog("Appended native Settings > Analog menu with RadioGroup submenus!");
+    }
+
+    if (digital_installed && !have_openipc) {
+        void *item_openipc = g_add_item2(settings_menu, g_ew_str("External OpenIPC"), ID_OPENIPC_MENU);
+        if (!item_openipc) return;
+        void *sub_openipc = g_add_submenu(item_openipc, g_ew_str("External OpenIPC"),
+                                          g_vmt_level3, g_ew_str("External OpenIPC"));
+        if (!sub_openipc) return;
+        if (g_action4)
+            g_add_item2(sub_openipc, g_ew_str("Start External OpenIPC"), ID_OPENIPC_START);
+        else
+            add_list(sub_openipc, "OpenIPC Mode", ID_OPENIPC_MODE);
+        add_list(sub_openipc, "WiFi channel", ID_OPENIPC_CH);
+        if (g_label4) g_add_item2(sub_openipc, g_ew_str("H.265 / RTL8812AU USB"), ID_OPENIPC_LABEL);
+        mlog("Appended native Settings > External OpenIPC menu!");
+    }
 }
 
 static void *hook_menu_item_data(void *coll, int id)
@@ -500,6 +608,14 @@ static void *hook_menu_item_data(void *coll, int id)
         return g_action4(coll, start_title(), ROW_ACTION, NULL, make_obj(), (void *)start_analog);
     if (id == ID_ANALOG_TEST && g_action4)
         return g_action4(coll, g_ew_str("Test picture (6 s)"), ROW_ACTION, NULL, make_obj(), (void *)start_test);
+    if (id == ID_OPENIPC_MENU)
+        return g_submenu3(coll, g_ew_str("External OpenIPC"), ROW_SUBMENU, NULL);
+    if (id == ID_OPENIPC_START && g_action4)
+        return g_action4(coll, start_openipc_title(), ROW_ACTION, NULL, make_obj(), (void *)start_openipc);
+    if (id == ID_OPENIPC_LABEL && g_label4) {
+        ew_ref_t ref = { make_obj(), (void *)get_no_text, NULL };
+        return g_label4(coll, g_ew_str("H.265 / RTL8812AU USB"), ROW_LABEL, &ref, NULL, NULL);
+    }
     if (id == ID_ANALOG_LABEL && g_label4) {
         ew_ref_t ref = { make_obj(), (void *)get_no_text, NULL };
         return g_label4(coll, g_ew_str("Before you fly"), ROW_LABEL, &ref, NULL, NULL);
@@ -588,6 +704,7 @@ static int check_crash_guard(void)
     return ok ? 1 : 0;
 }
 
+#define N3_GUARD_SUPPRESS_BG_RECORD_POLL 1
 #include "n3_guard.h"
 
 __attribute__((constructor))

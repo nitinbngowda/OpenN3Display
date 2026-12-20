@@ -9,7 +9,7 @@ OUT="${PREBUILT_DIR}/n3_video0_rx"
 MANIFEST="${PREBUILT_DIR}/SHA256SUMS.txt"
 CC="${NDK_CC:-aarch64-linux-android28-clang}"
 
-"$CC" -O2 -Wall -Wextra -fPIE -pie -Wl,--export-dynamic \
+"$CC" -O2 -Wall -Wextra -Wno-unused-function -fPIE -pie -Wl,--export-dynamic \
     "${SCRIPT_DIR}/n3_video0_rx.c" -o "$OUT" -ldl
 
 ls -lh "$OUT"

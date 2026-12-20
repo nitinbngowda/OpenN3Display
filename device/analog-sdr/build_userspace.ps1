@@ -48,7 +48,7 @@ try {
     }
     # Bundle stamp (audit P2-3): the binaries the native menu copies to /vendor,
     # sorted by name. Must match analog_stamp_text() in src/openn3display/analog.py.
-    $stampBody = (@('die_probe', 'mod_n3_menu.so', 'n3_analog_disp', 'n3_lk_load', 's2_sdr_daemon', 's2_usb3_ctl') | ForEach-Object {
+    $stampBody = (@('die_probe', 'mod_n3_menu.so', 'n3_analog_disp', 'n3_lk_load', 'n3_openipc_rx', 'n3_wifilink_display', 'odji_libsodium.so', 's2_sdr_daemon', 's2_usb3_ctl') | ForEach-Object {
         "$_=" + (Get-FileHash "$out/$_" -Algorithm SHA256).Hash.ToLowerInvariant()
     }) -join "`n"
     $stampBody += "`n"
@@ -59,7 +59,7 @@ try {
     $lines = foreach ($line in Get-Content $manifest) {
         $name = ($line -split '\s+')[1]
         $sha = (Get-FileHash "$out/$name" -Algorithm SHA256).Hash.ToLowerInvariant()
-        if ($name -notmatch '\.sh$|^(s2_sdr_daemon|n3_analog_disp|mod_n3_menu\.so|n3_lk_load|analog\.stamp)$' -and $sha -ne $line.Split(' ')[0]) {
+        if ($name -notmatch '\.sh$|^(s2_sdr_daemon|n3_analog_disp|mod_n3_menu\.so|n3_lk_load|n3_openipc_rx|n3_wifilink_display|odji_libsodium\.so|analog\.stamp)$' -and $sha -ne $line.Split(' ')[0]) {
             throw "Unexpected change to $name"
         }
         "$sha  $name"

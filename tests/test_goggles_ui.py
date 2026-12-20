@@ -89,6 +89,24 @@ def test_settings_follow_a_channel_changed_in_flight() -> None:
         assert "load_choice();" in _function(src, getter), getter
 
 
+def test_external_openipc_menu_and_trigger() -> None:
+    src = _source("mod_n3_menu.c")
+    define = _function(src, "hook_define_menu")
+    for title in ('"External OpenIPC"', '"Start External OpenIPC"', '"WiFi channel"',
+                  '"H.265 / RTL8812AU USB"'):
+        assert title in define, title
+    assert define.index('"Analog"') < define.index('"External OpenIPC"')
+    assert '#define PATH_OPENIPC_CONF "/data/dji/digital/openipc.conf"' in src
+    assert '#define PATH_ANALOG_MARKER "/data/dji/analog/n3_analog_disp"' in src
+    assert '#define PATH_DIGITAL_MARKER "/data/dji/digital/n3_openipc_rx"' in src
+    assert '"openipc %d\\n"' in _function(src, "start_openipc")
+    assert "k_openipc_channels" in _function(src, "openipc_channel_index")
+    setter = _function(src, "set_openipc_ch")
+    assert 'conf_set_int(PATH_OPENIPC_CONF, "channel"' in setter
+    # Without Action4 the OpenIPC entry still has a callable fallback list.
+    assert 'add_list(sub_openipc, "OpenIPC Mode", ID_OPENIPC_MODE)' in define
+
+
 # ---------------------------------------------------------------- font licence
 
 def test_font_licence_travels_with_the_font() -> None:

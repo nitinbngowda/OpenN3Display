@@ -92,7 +92,7 @@ the packaging machine.
 | `host/dxgi-nvenc-sender/nvEncodeAPI.h` (NVENC API 13.1) | MIT-style, NVIDIA | Reproduced in section 4.1 and kept in the header |
 | `device/pc-display/include/OMX_*.h` | MIT-style, The Khronos Group Inc. (2008) | Kept in each header |
 | `host/tools/zadig-2.9.exe` | GPL-3.0 | Section 2 |
-| `device/analog-sdr/n3_ui_font.h` (Roboto Medium 2.137 drawn as pixels, built into `n3_analog_disp`) | Apache-2.0, Copyright 2011 Google Inc. | `device/analog-sdr/LICENSE-Roboto.txt` and the header |
+| `device/analog-sdr/n3_ui_font.h` (Roboto Medium 2.137 drawn as pixels, built into `n3_analog_disp` and the OpenIPC `n3_video0_rx`/`n3_openipc_rx`) | Apache-2.0, Copyright 2011 Google Inc. | `device/analog-sdr/LICENSE-Roboto.txt` and the header |
 
 In the portable ZIP, `licenses/` holds the FFmpeg licence, its build notes with the
 source commit, the adb notice and both version outputs
@@ -105,7 +105,11 @@ earlier package count only when they belong to the same version of the program).
 |---|---|---|
 | `OpenN3Display.exe` (PyInstaller one-file) | **GPL-3.0-or-later** app (with the MIT `elf_validate.py`) + PSF Python runtime + PyInstaller bootloader (GPL-2.0 with bootloader exception). **Also embeds** every file under `device/prebuilt/analog/` (including the GPL-3.0-or-later daemon and hooks), `device/prebuilt/n3_video0_rx`, `device/prebuilt/mod_pc_display_exp.so`, `n3_dxgi_nvenc.exe`, PyUSB and `libusb-package` (with `libusb-1.0.dll`) | `src/openn3display/`; `build_exe.ps1` |
 | `bin/n3_dxgi_nvenc.exe` | **GPL-3.0-or-later** with the linking permission of section 1.1 (includes the NVIDIA header, section 4.1) | `host/dxgi-nvenc-sender/` |
-| `device/prebuilt/n3_video0_rx` | **GPL-3.0-or-later** with the linking permission of section 1.1 | `device/video0-rx/n3_video0_rx.c` |
+| `device/prebuilt/n3_video0_rx` | **GPL-3.0-or-later** with the linking permission of section 1.1 | `device/video0-rx/n3_video0_rx.c`, `v0_link.h`, `v0_rx_serve.h`; shared GPL menu/HUD headers and the Apache-2.0 font (section 1) |
+| `device/prebuilt/analog/n3_openipc_rx` | **GPL-3.0-or-later** with the linking permission of section 1.1 | `device/video0-rx/n3_video0_rx.c` (H.264/H.265 receiver with the 5D OpenIPC menu/HUD), `v0_link.h`, `v0_rx_serve.h`; shared `n3_conf.h`, `n3_menu.h`, `n3_hud.h`, `n3_ui_draw.h`, `n3_overlay_yuv.h`, `n3_ui_font.h` |
+| `device/prebuilt/analog/n3_wifilink_display` | **GPL-3.0-or-later** aggregate: OpenIPC PixelPilot + wfb-ng (GPL-3.0), devourer (GPL-2.0), libusb (LGPL-2.1-or-later); built from the companion `N3-WiFiLink-Research` sources | PixelPilot, wfb-ng, devourer and libusb upstreams; see `upstream/` in the research tree |
+| `device/prebuilt/analog/odji_libsodium.so` | **ISC** | libsodium shared library bundled by PixelPilot for arm64-v8a |
+| `device/prebuilt/analog/openipc_gs.key` | Default OpenIPC WFB-ng demo/pairing key asset | PixelPilot `app/src/main/assets/gs.key` |
 | `device/prebuilt/mod_pc_display_exp.so` | MIT | `device/pc-display/` (OpenDJI MIT + Khronos OMX headers) |
 | `device/prebuilt/analog/n3_analog_disp` | **GPL-3.0-or-later** with the linking permission of section 1.1, with the MIT `n3_mjdec.h` (section 4.2) and the Apache-2.0 font of section 1 | `n3_analog_disp.c`, `n3_shm.h`, `n3_menu.h`, `n3_hud.h`, `n3_channel.h`, `n3_ui_draw.h`, `n3_ui_font.h`, `n3_overlay_yuv.h`, `n3_dvr.h`, `n3_avc.h`, `n3_avc_queue.h`, `n3_mp4.h`, `n3_play.h`, `n3_mjdec.h`, `n3_scale_yuv.h` |
 | `device/prebuilt/analog/mod_n3_menu.so` | **GPL-3.0-or-later** with the linking permission of section 1.1 | `mod_n3_menu.c`, `n3_conf.h`, `n3_guard.h` |

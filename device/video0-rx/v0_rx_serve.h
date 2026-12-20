@@ -73,6 +73,7 @@ typedef struct {
  * error reported since the last call. log may be NULL. */
 typedef struct {
     void *user;
+    int  codec;                  /* 0 = H.264 Annex-B, 1 = HEVC Annex-B */
     int  (*acquire)(void *user, uint8_t **buf, size_t *cap);
     void (*release)(void *user, int idx);
     int  (*submit)(void *user, int idx, uint32_t len);
@@ -327,7 +328,8 @@ static inline int v0_rx_serve_client(const v0_rx_io_t *io, const v0_rx_sink_t *s
             sink->release(sink->user, sidx);
             break;
         }
-        if (!v0_gate_admit(&gate, v0_au_kind(buf, len))) {
+        const int kind = sink->codec ? v0_au_kind_hevc(buf, len) : v0_au_kind(buf, len);
+        if (!v0_gate_admit(&gate, kind)) {
             sink->release(sink->user, sidx);
             st->gated++;
             v0_rx_maybe_request_idr(sink, st, cfd, &gate);

@@ -245,11 +245,14 @@ def test_receiver_reconnect_and_idr_backchannel() -> None:
     assert "v0_rx_serve_client(&io, &sink, &c->link, cfd, lfd) == V0_W_HANDOVER" in client
     loop = SERVE_H[SERVE_H.index("static inline int v0_rx_serve_client("):]
     assert "v0_rx_send_bc(st, cfd, V0_BC_HELLO, V0_BC_VERSION)" in loop
-    assert "v0_gate_admit(&gate, v0_au_kind(" in loop
+    assert "sink->codec ? v0_au_kind_hevc(buf, len) : v0_au_kind(buf, len)" in loop
+    assert "v0_gate_admit(&gate, kind)" in loop
     assert "v0_gate_on_loss(&gate, V0_IDR_REASON_DROP" in loop
     # Self-restore never runs after a stop signal (the host drives that teardown).
     main = RX_SRC[RX_SRC.index("int main("):]
-    assert "serve_tcp(c, port, grace_ms, restore_ui) && !g_stop_by_signal" in main
+    assert "const int restore = serve_tcp(c, port, grace_ms, restore_ui);" in main
+    assert "} else if (restore && !g_stop_by_signal) {" in main
+    assert "int codec = 0;" in main and "int openipc_menu = 0;" in main
 
 
 def test_link_protocol_constants() -> None:

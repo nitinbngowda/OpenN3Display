@@ -44,6 +44,10 @@ enum { UI_SMALL, UI_TEXT, UI_LARGE };                     /* 12, 16, 21 units hi
 #define UI_HUD_H 24
 #define UI_RIGHT 620
 
+typedef enum {
+    OVIDEO_LIVE, OVIDEO_STARTING, OVIDEO_RADIO_UNKNOWN, OVIDEO_NO_SIGNAL, OVIDEO_NO_VIDEO, OVIDEO_INTERRUPTED,
+} openipc_video_state;
+
 typedef struct {
     const n3_menu *menu; const hud_view *hud;
     const char *channel; unsigned mhz; int db;            /* "A1"; mhz 0: unknown */
@@ -52,6 +56,9 @@ typedef struct {
     const char *notice; int notice_bad;                   /* shown with WARN_NOTICE; bad: something failed */
     const char *clip;                                     /* Play clips row */
     const char *value[SET_COUNT];
+    char detail[OPENIPC_DETAIL_ROWS][48];                 /* OpenIPC link details page */
+    openipc_video_state openipc_video;
+    int openipc_target;                                  /* requested channel; 0 if no retune pending */
     unsigned anim_ms;
 } ui_view;
 
@@ -301,6 +308,16 @@ static void ui_time(char out[16], int s)
     snprintf(out, 16, "%02d:%02d", s / 60 % 100, s % 60);
 }
 
+static void ui_draw_hints(ui_list *l, int x, int base, const ui_hint *hints)
+{
+    for (; hints->key; hints++) {
+        ui_text(l, x, base, UI_SMALL, hints->key, UI_FG);
+        x += ui_text_width(UI_SMALL, hints->key) + 4;
+        ui_text(l, x, base, UI_SMALL, hints->does, UI_MUTED);
+        x += ui_text_width(UI_SMALL, hints->does) + 12;
+    }
+}
+
 /* Panel with title, right-hand note and key hints. Returns the y below the title. */
 static int ui_panel(ui_list *l, int w, int body_h, const char *title, const char *note, const ui_hint *hints)
 {
@@ -309,24 +326,24 @@ static int ui_panel(ui_list *l, int w, int body_h, const char *title, const char
     ui_round(l, x, y, w, h, UI_PANEL);
     ui_text(l, x + UI_PAD, y + 22, UI_TEXT, title, UI_FG);
     ui_text_right(l, x + w - UI_PAD, y + 22, UI_SMALL, note, UI_MUTED);
-    int hx = x + UI_PAD;
-    for (; hints->key; hints++) {
-        ui_text(l, hx, y + h - 9, UI_SMALL, hints->key, UI_FG);
-        hx += ui_text_width(UI_SMALL, hints->key) + 4;
-        ui_text(l, hx, y + h - 9, UI_SMALL, hints->does, UI_MUTED);
-        hx += ui_text_width(UI_SMALL, hints->does) + 12;
-    }
+    ui_draw_hints(l, x + UI_PAD, y + h - 9, hints);
     return y + UI_HEAD_H;
+}
+
+static void ui_row_sized(ui_list *l, int y, int height, const char *label, const char *value, int selected)
+{
+    const int right = UI_PANEL_X + UI_PANEL_W - UI_PAD;
+    const int base = y + (height + 11) / 2;
+    if (selected) ui_round(l, UI_PANEL_X + 6, y, UI_PANEL_W - 12, height, UI_PICK);
+    ui_text(l, UI_PANEL_X + UI_PAD, base, UI_TEXT, label, selected ? UI_DARK : UI_FG);
+    char fit[64];
+    ui_fit(fit, sizeof fit, UI_TEXT, value, right - (UI_PANEL_X + UI_PAD + ui_text_width(UI_TEXT, label) + 8));
+    ui_text_right(l, right, base, UI_TEXT, fit, selected ? UI_DARK : UI_MUTED);
 }
 
 static void ui_row(ui_list *l, int y, const char *label, const char *value, int selected)
 {
-    const int right = UI_PANEL_X + UI_PANEL_W - UI_PAD;
-    if (selected) ui_round(l, UI_PANEL_X + 6, y, UI_PANEL_W - 12, UI_ROW_H, UI_PICK);
-    ui_text(l, UI_PANEL_X + UI_PAD, y + 19, UI_TEXT, label, selected ? UI_DARK : UI_FG);
-    char fit[64];
-    ui_fit(fit, sizeof fit, UI_TEXT, value, right - (UI_PANEL_X + UI_PAD + ui_text_width(UI_TEXT, label) + 8));
-    ui_text_right(l, right, y + 19, UI_TEXT, fit, selected ? UI_DARK : UI_MUTED);
+    ui_row_sized(l, y, UI_ROW_H, label, value, selected);
 }
 
 static const char *ui_record_value(const ui_view *v, char out[32])
@@ -340,6 +357,33 @@ static const char *ui_record_value(const ui_view *v, char out[32])
 
 static void ui_main_page(ui_list *l, const ui_view *v, const char *note)
 {
+    if (v->menu->profile == MENU_OPENIPC) {
+        static const char *labels[OMAIN_ROWS] = { "Channel", "Link details", "Status line", "Leave OpenIPC" };
+        const int status_selected = v->menu->row == OMAIN_STATUS;
+        const ui_hint hints[] = {
+            { "OK", status_selected ? "toggle" : "select" }, { "Back", "close" }, { "Hold Back", "leave" }, { 0 }
+        };
+        char ch[32], toggle[32];
+        int y = ui_panel(l, UI_PANEL_W, OMAIN_ROWS * UI_ROW_H + 8, "OpenIPC", note, hints);
+        if (v->menu->cur_ch >= 0 && v->menu->cur_ch < MENU_OPENIPC_CHANNELS)
+            snprintf(ch, sizeof ch, "%d ›", k_menu_openipc_channels[v->menu->cur_ch]);
+        else
+            snprintf(ch, sizeof ch, "%s", "--");
+        const char *status = v->value[SET_STATUS_LINE] ? v->value[SET_STATUS_LINE] : "--";
+        snprintf(toggle, sizeof toggle, "‹ %s ›", status);
+        for (int i = 0; i < OMAIN_ROWS; i++, y += UI_ROW_H) {
+            if (i == OMAIN_LEAVE) {
+                ui_fill(l, UI_PANEL_X + UI_PAD, y + 3, UI_PANEL_W - 2 * UI_PAD, 1, UI_LINE);
+                y += 8;
+            }
+            const char *value = i == OMAIN_CHANNEL ? ch
+                              : i == OMAIN_DETAILS ? "›"
+                              : i == OMAIN_STATUS ? (status_selected ? toggle : status)
+                              : "";
+            ui_row(l, y, labels[i], value, i == v->menu->row);
+        }
+        return;
+    }
     static const char *labels[MAIN_ROWS] = { "Record", "Channel", "Find my channel", "Picture", "Recordings",
                                              "Advanced", "Leave Analog" };
     static const ui_hint hints[] = { { "OK", "select" }, { "Back", "close" }, { 0 } };
@@ -395,6 +439,37 @@ static void ui_channel_page(ui_list *l, const ui_view *v)
 {
     const n3_menu *m = v->menu;
     char note[32], name[32], keep[32];
+    if (m->profile == MENU_OPENIPC) {
+        const int current = m->cur_ch >= 0 && m->cur_ch < MENU_OPENIPC_CHANNELS
+                          ? k_menu_openipc_channels[m->cur_ch] : 0;
+        const int selected = m->ch >= 0 && m->ch < MENU_OPENIPC_CHANNELS
+                           ? k_menu_openipc_channels[m->ch] : 0;
+        const int changed = selected != current;
+        snprintf(note, sizeof note, "Active: %d", current);
+        const ui_hint hints[] = {
+            { "‹ ›", "pick" }, { "OK", changed ? "apply" : "done" },
+            { "Back", changed ? "cancel" : m->quick ? "close" : "menu" }, { 0 }
+        };
+        int y = ui_panel(l, UI_PANEL_W, UI_ROW_H + 38, m->quick ? "Quick channel" : "Channel", note, hints);
+        const int cell_w = 40, gap = 8;
+        const int x0 = UI_PANEL_X + (UI_PANEL_W - (MENU_OPENIPC_CHANNELS * cell_w +
+                                                   (MENU_OPENIPC_CHANNELS - 1) * gap)) / 2;
+        for (int c = 0; c < MENU_OPENIPC_CHANNELS; c++) {
+            const int x = x0 + c * (cell_w + gap);
+            const int cursor = c == m->ch, tuned = c == m->cur_ch;
+            char ch[8];
+            snprintf(ch, sizeof ch, "%d", k_menu_openipc_channels[c]);
+            ui_round(l, x, y, cell_w, 26, cursor || tuned ? UI_PICK : UI_CELL);
+            if (tuned && !cursor) ui_rounded(l, x + 1, y + 1, cell_w - 2, 24, 2, UI_CELL);
+            ui_text(l, x + (cell_w - ui_text_width(UI_TEXT, ch)) / 2, y + 19, UI_TEXT, ch,
+                    cursor ? UI_DARK : tuned ? UI_PICK : UI_FG);
+        }
+        snprintf(name, sizeof name, "%u MHz", menu_openipc_mhz(selected));
+        ui_text(l, UI_PANEL_X + UI_PAD, y + 52, UI_LARGE, name, UI_FG);
+        if (!changed)
+            ui_text_right(l, UI_PANEL_X + UI_PANEL_W - UI_PAD, y + 52, UI_SMALL, "Current channel", UI_MUTED);
+        return;
+    }
     snprintf(note, sizeof note, "Now on %s", v->channel);
     snprintf(keep, sizeof keep, "keep %s", v->channel);
     const ui_hint hints[] = { { "OK", "switch to it" }, { "Back", keep }, { 0 } };
@@ -424,9 +499,10 @@ static void ui_text_page(ui_list *l, const ui_view *v, const char *note)
     static const ui_hint scan[] = { { "OK", "search" }, { "Back", "no" }, { 0 } };
     static const ui_hint leave[] = { { "OK", "leave" }, { "Back", "no" }, { 0 } };
     const menu_page_t page = v->menu->page;
+    const int openipc = v->menu->profile == MENU_OPENIPC;
     const int x = UI_PANEL_X + UI_PAD, w = UI_PANEL_W - 2 * UI_PAD;
     if (page == MP_LOADING) {
-        const int y = ui_panel(l, UI_PANEL_W, 70, "Analog", note, close), part = 80, way = w - part;
+        const int y = ui_panel(l, UI_PANEL_W, 70, openipc ? "OpenIPC" : "Analog", note, close), part = 80, way = w - part;
         int at = (int)(v->anim_ms / 8 % (unsigned)(2 * way));
         if (at > way) at = 2 * way - at;
         ui_text(l, x, y + 19, UI_TEXT, "Loading menu", UI_FG);
@@ -435,20 +511,54 @@ static void ui_text_page(ui_list *l, const ui_view *v, const char *note)
         ui_text(l, x, y + 60, UI_SMALL, "Your video keeps running", UI_MUTED);
         return;
     }
-    const int nostick = page == MP_NOSTICK, row = nostick ? UI_ROW_H + 4 : 0;
+    const int nostick = page == MP_NOSTICK, row = nostick && !openipc ? UI_ROW_H + 4 : 0;
+    const ui_hint *hints = nostick ? (openipc ? close : pick)
+                         : page == MP_ASK_SCAN ? scan : leave;
     const int y = ui_panel(l, UI_PANEL_W, row + 52,
-                           nostick ? "Analog" : page == MP_ASK_SCAN ? "Find my channel?" : "Leave Analog?",
-                           nostick ? note : "", nostick ? pick : page == MP_ASK_SCAN ? scan : leave);
+                           nostick ? (openipc ? "OpenIPC" : "Analog")
+                                   : page == MP_ASK_SCAN ? "Find my channel?"
+                                   : openipc ? "Leave OpenIPC?" : "Leave Analog?",
+                           nostick ? note : "", hints);
     char rec[32];
-    if (nostick) ui_row(l, y, "Record", ui_record_value(v, rec), 1);
+    if (nostick && !openipc) ui_row(l, y, "Record", ui_record_value(v, rec), 1);
     static const char *text[3][2] = {
         { "The joystick is not available.", "Change channels in the PC app." },
         { "The picture goes away while", "the goggles search." },
         { "The picture goes away and the", "normal DJI screen returns." },
     };
     const char **lines = text[nostick ? 0 : page == MP_ASK_SCAN ? 1 : 2];
+    const char *second = nostick && openipc ? "Hold Back for 1.2 s to leave." : lines[1];
     ui_text(l, x, y + row + 18, UI_TEXT, lines[0], UI_MUTED);
-    ui_text(l, x, y + row + 38, UI_TEXT, lines[1], UI_MUTED);
+    ui_text(l, x, y + row + 38, UI_TEXT, second, UI_MUTED);
+}
+
+/* Link telemetry is read-only. Split radio and decoder readings into two groups. */
+static void ui_openipc_details_page(ui_list *l, const ui_view *v)
+{
+    static const struct { int kind; const char *label; } rows[] = {
+        { ROW_OPENIPC_RSSI, "Antenna RSSI" },
+        { ROW_OPENIPC_WFB, "RTP packets" },
+        { ROW_OPENIPC_LOST, "Lost packets" },
+        { ROW_OPENIPC_FEC, "FEC recovered" },
+        { ROW_OPENIPC_VIDEO, "Incoming video" },
+        { ROW_OPENIPC_HEVC, "Dropped / gaps" },
+        { ROW_OPENIPC_DECODER, "Decoded frames" },
+        { ROW_OPENIPC_ERRORS, "Decoder errors" },
+    };
+    static const ui_hint hints[] = { { "Back", "menu" }, { 0 } };
+    const int h = 22, section_h = 19;
+    int y = ui_panel(l, UI_PANEL_W, OPENIPC_DETAIL_ROWS * h + 2 * section_h + 4,
+                     "Link details", v->channel, hints);
+    for (unsigned i = 0; i < sizeof rows / sizeof rows[0]; i++, y += h) {
+        if (i == 0 || i == 4) {
+            const int x = UI_PANEL_X + UI_PAD;
+            ui_fill(l, x, y, UI_PANEL_W - 2 * UI_PAD, 1, UI_LINE);
+            ui_text(l, x, y + 14, UI_SMALL, i == 0 ? "RADIO LINK" : "VIDEO DECODER", UI_MUTED);
+            y += section_h;
+        }
+        const char *value = v->detail[rows[i].kind - ROW_OPENIPC_RSSI];
+        ui_row_sized(l, y, h, rows[i].label, *value ? value : "--", 0);
+    }
 }
 
 /* ---- HUD ---- */
@@ -468,6 +578,44 @@ static void ui_card(ui_list *l, const ui_view *v)
     }
     ui_text(l, tx, y + 108, UI_TEXT, "OK", UI_FG);
     ui_text(l, tx + ui_text_width(UI_TEXT, "OK") + 8, y + 108, UI_TEXT, "menu or scan", UI_MUTED);
+}
+
+static const char *ui_openipc_state_title(const ui_view *v)
+{
+    if (v->openipc_target) return "Switching channel";
+    switch (v->openipc_video) {
+    case OVIDEO_STARTING: return "Starting receiver";
+    case OVIDEO_RADIO_UNKNOWN: return "Radio status unavailable";
+    case OVIDEO_NO_SIGNAL: return "Waiting for signal";
+    case OVIDEO_NO_VIDEO: return "Waiting for video";
+    case OVIDEO_INTERRUPTED: return "Video interrupted";
+    default: return NULL;
+    }
+}
+
+static void ui_openipc_card(ui_list *l, const ui_view *v, const char *title)
+{
+    const int w = 332, h = 111, x = ((int)CANVAS_W - w) / 2, y = ((int)CANVAS_H - h) / 2;
+    const int tx = x + UI_PAD;
+    static const ui_hint hints[] = { { "OK", "menu" }, { "Move 5D", "channel" }, { "Hold Back", "leave" }, { 0 } };
+    ui_area(l, x, y, w, h);
+    ui_round(l, x, y, w, h, UI_CARD);
+    ui_text(l, tx, y + 29, UI_LARGE, title, UI_FG);
+    char frequency[48];
+    if (v->openipc_target)
+        snprintf(frequency, sizeof frequency, "CH %d  /  %u MHz", v->openipc_target, menu_openipc_mhz(v->openipc_target));
+    else
+        snprintf(frequency, sizeof frequency, "%s  /  %u MHz", v->channel, v->mhz);
+    ui_text(l, tx, y + 51, UI_TEXT, frequency, UI_MUTED);
+    const char *tip = v->openipc_target ? "Waiting for the receiver to confirm."
+                    : v->openipc_video == OVIDEO_STARTING ? "Opening the USB receiver."
+                    : v->openipc_video == OVIDEO_RADIO_UNKNOWN ? "Check the USB adapter and reopen OpenIPC."
+                    : v->openipc_video == OVIDEO_NO_VIDEO ? "Radio signal detected. Check the video feed."
+                    : v->openipc_video == OVIDEO_INTERRUPTED ? "Check the transmitter and radio link."
+                    : "Check that the transmitter is on this channel.";
+    ui_text(l, tx, y + 72, UI_SMALL, tip, UI_MUTED);
+    ui_fill(l, tx, y + 82, w - 2 * UI_PAD, 1, UI_LINE);
+    ui_draw_hints(l, tx, y + 101, hints);
 }
 
 /* Centred in what the panel leaves free. */
@@ -546,24 +694,43 @@ static void ui_search_card(ui_list *l, const ui_view *v)
 static void ui_draw(ui_list *l, const ui_view *v)
 {
     const menu_page_t page = v->menu->page;
+    const int openipc = v->menu->profile == MENU_OPENIPC;
+    const char *state_title = openipc ? ui_openipc_state_title(v) : NULL;
     char note[32];
     l->areas = l->count = 0;
-    snprintf(note, sizeof note, "%s  %d dB", v->channel, v->db);
+    if (openipc) {
+        if (v->db > -120) snprintf(note, sizeof note, "%s  %d dBm", v->channel, v->db);
+        else snprintf(note, sizeof note, "%s", v->channel);
+    } else {
+        snprintf(note, sizeof note, "%s  %d dB", v->channel, v->db);
+    }
     switch (page) {
     case MP_CLOSED:
         if (v->searching) ui_search_card(l, v);
-        else if (v->hud->card) ui_card(l, v);
+        else if (openipc && state_title && v->openipc_video != OVIDEO_LIVE) ui_openipc_card(l, v, state_title);
+        else if (!openipc && v->hud->card) ui_card(l, v);
         break;
     case MP_MAIN: ui_main_page(l, v, note); break;
     case MP_CHANNEL: ui_channel_page(l, v); break;
     case MP_PICTURE: case MP_RECORDINGS: case MP_ADVANCED: ui_settings_page(l, v); break;
+    case MP_OPENIPC_DETAILS: ui_openipc_details_page(l, v); break;
     default: ui_text_page(l, v, note); break;
     }
     const int panel_right = page == MP_CLOSED ? 0 : (int)l->area[0].right;
     hud_warn warn = v->hud->warn;
-    if (warn == WARN_NONE && v->hud->card && page != MP_CLOSED) warn = WARN_NO_SIGNAL;
+    if (!openipc && warn == WARN_NONE && v->hud->card && page != MP_CLOSED) warn = WARN_NO_SIGNAL;
     if (warn == WARN_NOTICE && v->notice)
         ui_warning(l, v->notice, v->notice_bad ? UI_DARK : UI_FG, v->notice_bad ? UI_RED : UI_PANEL, panel_right);
+    else if (state_title && (page != MP_CLOSED || v->openipc_video == OVIDEO_LIVE)) {
+        char switching[32];
+        if (v->openipc_target) {
+            snprintf(switching, sizeof switching, "Switching to CH %d", v->openipc_target);
+            state_title = switching;
+        }
+        const int bad = !v->openipc_target &&
+                        (v->openipc_video == OVIDEO_INTERRUPTED || v->openipc_video == OVIDEO_RADIO_UNKNOWN);
+        ui_warning(l, state_title, bad ? UI_DARK : UI_FG, bad ? UI_RED : UI_PANEL, panel_right);
+    }
     else if (warn == WARN_NO_SIGNAL) ui_warning(l, "No signal", UI_DARK, UI_RED, panel_right);
     else if (warn == WARN_WEAK) ui_warning(l, "Weak signal", UI_DARK, UI_PICK, panel_right);
     ui_corners(l, v);
