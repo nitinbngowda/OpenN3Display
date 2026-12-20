@@ -100,6 +100,7 @@ class StreamConfig:
     adb_path: str = ""
     opendji_root: str = ""
     backup_dir: str = r"C:\n3-backup"
+    gs_key_path: str = ""  # empty: bundled PixelPilot-compatible default key
     csv_log_path: str = ""
     update_checks: bool = True  # look for a new version of this app on GitHub
     update_channel: str = "stable"  # "stable" or "prerelease"

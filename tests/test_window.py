@@ -21,7 +21,7 @@ from openn3display.state import AppState
 from openn3display.streamer import StreamStats
 from openn3display.ui import sprites
 from openn3display.ui.widgets import Text
-from test_flow import NEW, OLD, goggles
+from test_flow import NEW, OLD, goggles, split_goggles
 
 
 def wait(condition: Callable[[], object], timeout: float = 5.0) -> None:
@@ -118,7 +118,7 @@ def test_install_goes_on_to_the_restart_check() -> None:
         ins.run.return_value = Outcome(True, "ok", changed=True)
         app._on_install()
         wait(lambda: app.m.setup == "restart" and app._fsm.is_idle)
-    ins.run.assert_called_once_with(reinstall=False)
+    ins.run.assert_called_once_with(components=("analog",), reinstall=False)
     assert app.m.first_time
 
     app._restart_seen(0, "starting", None)  # an answer from before the install
@@ -127,6 +127,32 @@ def test_install_goes_on_to_the_restart_check() -> None:
     assert app.m.setup == "restart" and app.m.restart == "starting"
     app._restart_seen(app._status_epoch, "ready", reading())
     assert app.m.setup == "done"
+
+
+@pytest.mark.parametrize(
+    ("target", "expected"),
+    [("analog", ("analog",)), ("digital", ("digital",))],
+)
+def test_install_buttons_pass_the_selected_components(target: str, expected: tuple[str, ...]) -> None:
+    app = headless_app()
+    app.m.goggles = NEW
+    with stand_ins() as ins:
+        ins.run.return_value = Outcome(True, "ok")
+        app._on_install(target=target)
+        wait(lambda: app.m.setup == "restart" and app._fsm.is_idle)
+    ins.run.assert_called_once_with(components=expected, reinstall=False)
+    assert app.m.install_target == target
+
+
+def test_uninstall_button_removes_only_the_selected_component() -> None:
+    app = headless_app()
+    app.m.goggles = split_goggles("same", "same")
+    with stand_ins() as ins:
+        ins.analog_cls.return_value.uninstall_component.return_value = (True, "Digital uninstalled.")
+        app._on_uninstall_component("digital")
+        wait(lambda: app.m.analog_busy == "" and app._fsm.is_idle)
+    ins.analog_cls.return_value.uninstall_component.assert_called_once_with("digital")
+    assert app.m.notices["Digital"].title == "Digital uninstalled"
 
 
 def test_failed_update_keeps_its_steps_on_screen_and_can_be_retried() -> None:
@@ -167,6 +193,103 @@ def test_install_runs_as_a_step_that_closing_waits_for() -> None:
         assert not app._tasks.cancel_event.is_set()
         hold.set()
         wait(lambda: app._fsm.is_idle)
+
+
+def test_choose_gs_key_saves_a_valid_file_and_rejects_a_bad_one(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    app = headless_app()
+    good = tmp_path / "custom-gs.key"
+    good.write_bytes(bytes(range(64)))
+    bad = tmp_path / "wrong.key"
+    bad.write_bytes(b"short")
+    picker = MagicMock(return_value=str(good))
+    monkeypatch.setattr(app_mod.filedialog, "askopenfilename", picker)
+    with patch.object(app_mod, "save_settings") as save:
+        app._on_choose_gs_key()
+    assert app.cfg.gs_key_path == str(good)
+    assert app.m.gs_key_path == str(good) and app.m.gs_key_valid
+    assert app.m.notices["Digital"].title == "GS key selected"
+    save.assert_called_once()
+
+    picker.return_value = str(bad)
+    with patch.object(app_mod, "save_settings") as save:
+        app._on_choose_gs_key()
+    assert app.cfg.gs_key_path == str(good)
+    assert app.m.notices["Digital"].title == "Invalid GS key"
+    save.assert_not_called()
+
+
+def test_choosing_a_gs_key_applies_it_when_the_goggles_are_already_installed(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = headless_app()
+    app.m.goggles = goggles()
+    key = tmp_path / "gs.key"
+    key.write_bytes(bytes(range(64)))
+    monkeypatch.setattr(app_mod.filedialog, "askopenfilename", lambda **_k: str(key))
+    app._analog_op = MagicMock()
+    with patch.object(app_mod, "save_settings"):
+        app._on_choose_gs_key()
+    app._analog_op.assert_called_once()
+    assert app._analog_op.call_args.args[0] == "gs_key"
+
+
+def test_choosing_a_gs_key_only_saves_it_when_digital_is_not_installed(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = headless_app()
+    app.m.goggles = split_goggles("same", "none")
+    key = tmp_path / "gs.key"
+    key.write_bytes(bytes(range(64)))
+    monkeypatch.setattr(app_mod.filedialog, "askopenfilename", lambda **_k: str(key))
+    app._analog_op = MagicMock()
+    with patch.object(app_mod, "save_settings"):
+        app._on_choose_gs_key()
+    app._analog_op.assert_not_called()
+    assert app.m.notices["Digital"].title == "GS key selected"
+    assert app.cfg.gs_key_path == str(key)
+
+
+def test_use_default_gs_key_clears_the_custom_choice(tmp_path) -> None:
+    app = headless_app()
+    app.cfg.gs_key_path = str(tmp_path / "gs.key")
+    app.m.gs_key_path = app.cfg.gs_key_path
+    with patch.object(app_mod, "save_settings"):
+        app._on_use_default_gs_key()
+    assert app.cfg.gs_key_path == ""
+    assert app.m.gs_key_path == "" and app.m.gs_key_valid
+
+
+def test_apply_gs_key_uses_the_saved_custom_file(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    app = headless_app()
+    app.m.goggles = goggles()
+    key = tmp_path / "gs.key"
+    key.write_bytes(bytes(range(64)))
+    app.cfg.gs_key_path = app.m.gs_key_path = str(key)
+    app._analog_op = MagicMock()
+    app._on_apply_gs_key()
+    app._analog_op.assert_called_once()
+    assert app._analog_op.call_args.args[0] == "gs_key"
+
+
+def test_worker_callbacks_run_from_the_tk_queue() -> None:
+    app = headless_app()
+    app._destroyed = False
+    app._tk_thread = threading.current_thread()
+    app._ui_lock = threading.Lock()
+    app._ui_callbacks = []
+    app.after = MagicMock()
+    seen: list[int] = []
+    worker = threading.Thread(
+        target=lambda: app_mod.OpenN3DisplayApp._safe_after(app, 0, lambda: seen.append(1))
+    )
+    worker.start()
+    worker.join()
+    assert seen == [] and len(app._ui_callbacks) == 1
+    app.after.assert_not_called()
+
+    app_mod.OpenN3DisplayApp._pump_ui_callbacks(app)
+    assert seen == [1]
+    app.after.assert_called_once()
 
 
 @pytest.mark.parametrize("battery", [39, None])
