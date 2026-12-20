@@ -153,3 +153,17 @@ def test_goggles_on_usb(control: Any, goggles: Any, plugged: set[str], state: st
         lambda hw: iter(control if "MI_04" in hw else goggles), lambda ident: ident in plugged
     )
     assert found == state
+
+
+@pytest.mark.parametrize(
+    ("text", "state"),
+    [
+        ('"idVendor" = 11427\n"idProduct" = 32\n"USB Product Name" = "Goggles_N3 -8HAXN170A15847"', "ready"),
+        ('"idVendor" = 11427\n"idProduct" = 32', "ready"),
+        ('"idVendor" = 0x2ca3\n"idProduct" = 0x20', "ready"),
+        ('"idVendor" = 0x05ac\n"idProduct" = 0x1234', "absent"),
+        ("", "unknown"),
+    ],
+)
+def test_goggles_on_usb_macos(text: str, state: str) -> None:
+    assert usb_state.goggles_on_usb(platform="darwin", mac_ioreg=lambda: text) == state

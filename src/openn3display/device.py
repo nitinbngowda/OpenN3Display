@@ -40,6 +40,10 @@ DEVICE_LOCK = f"{DEVICE_SCRATCH}/pc-display.lock"
 DEVICE_ARM = f"{DEVICE_SCRATCH}/pc-display-arm"
 DEVICE_LOG = f"{DEVICE_SCRATCH}/pc-display.log"
 DEVICE_UI_OUT = f"{DEVICE_SCRATCH}/ui.out"
+# The blackbox helper can handle one injected command at a time. Back-to-back
+# calls inside the same process were observed to drop all but the first one;
+# this settle keeps the next request behind the one currently being handled.
+RCE_SETTLE_SEC = 0.6
 PERSIST_DIR = "/cache/upgrade_test"
 PERSIST_ARMED_CMD = "/system/bin/sh /cache/upgrade_test/persist.sh # upgrade_test"
 PERSIST_SCRIPT = """#!/system/bin/sh
@@ -541,26 +545,37 @@ class DeviceController:
         import vendor_push as vp  # type: ignore
 
         with _DJI_SERVICES_LOCK:
+            # On Windows the libusb driver for MI4 can conflict with a running
+            # ADB server, so the original Windows path stops and restarts it.
+            # On macOS/Linux ADB and MI4 are separate interfaces and coexist;
+            # needlessly restarting the server there loses the USB session
+            # whenever the device re-enumerates.
+            restart_adb = sys.platform == "win32"
             had_adb = False
-            try:
-                st_r = self.adb("get-state", timeout=2.0)
-                had_adb = st_r.returncode == 0 and "device" in (st_r.stdout or "").lower()
-            except Exception:
-                had_adb = False
+            if restart_adb:
+                try:
+                    st_r = self.adb("get-state", timeout=2.0)
+                    had_adb = st_r.returncode == 0 and "device" in (st_r.stdout or "").lower()
+                except Exception:
+                    had_adb = False
 
             backend = libusb_package.get_libusb1_backend()
             orig_find = usb.core.find
             usb.core.find = lambda *a, **kw: orig_find(*a, **{**kw, "backend": kw.get("backend") or backend})
 
-            self.adb("kill-server", timeout=15.0)
+            if restart_adb:
+                self.adb("kill-server", timeout=15.0)
             try:
                 rc, _out, err = vp.rce_cmd(command, timeout=timeout)
             finally:
                 usb.core.find = orig_find
-                self.adb("start-server", timeout=20.0)
-                _LAST_ADB_RESTART_AT = time.monotonic()
-            if had_adb:
+                if restart_adb:
+                    self.adb("start-server", timeout=20.0)
+                    _LAST_ADB_RESTART_AT = time.monotonic()
+            if restart_adb and had_adb:
                 self.wait_for_adb_ready(timeout=4.0)
+            if rc == 0:
+                time.sleep(RCE_SETTLE_SEC)
             return rc, err
 
     def ensure_scratch(self) -> tuple[bool, str]:
@@ -590,11 +605,15 @@ class DeviceController:
             rc, err = 1, str(exc) or type(exc).__name__
         if rc != 0:
             return False, f"The goggles block {DEVICE_SCRATCH}, and unlocking it failed: {err or f'rc={rc}'}"
-        r = self.shell(create)
-        if r.returncode != 0:
-            why = (r.stderr or r.stdout or "Permission denied").strip()
-            return False, f"The goggles still block {DEVICE_SCRATCH} after unlocking it: {why}"
-        return True, ""
+        deadline = time.monotonic() + 3.0
+        why = "Permission denied"
+        while time.monotonic() < deadline:
+            r = self.shell(create)
+            if r.returncode == 0:
+                return True, ""
+            why = (r.stderr or r.stdout or why).strip()
+            time.sleep(0.1)
+        return False, f"The goggles still block {DEVICE_SCRATCH} after unlocking it: {why}"
 
     def sync_launcher_script(self) -> tuple[bool, str]:
         """Push LF-normalized `run_pcd_exp.sh` to `/data/local/tmp/odji/` and verify SHA-256."""
@@ -1223,18 +1242,39 @@ class DeviceController:
             "Do NOT modify MI_00 (RNDIS) or MI_08 (ADB)."
         )
 
-    def check_persistent_root(self) -> tuple[bool, str]:
+    def check_persistent_root(self, timeout: float = 20.0) -> tuple[bool, str]:
         """Check whether `/cache/upgrade_test/persist.sh` boot persistence is armed."""
-        probe_out = f"{DEVICE_SCRATCH}/pchk"
+        # The USB helper replies before its device command and may reap the
+        # outer shell after an external binary finishes. Use a unique status
+        # file and poll the actual result instead of treating the reply as
+        # completion.
+        probe_out = f"{DEVICE_SCRATCH}/pchk_{os.urandom(3).hex()}"
+        try:
+            self.shell(f"rm -f {probe_out}", timeout=2.0)
+        except Exception:
+            pass
         # Keep command compact (<160 bytes) for dji_mb_ctrl payload size limit
         cmd = (
             f"P={PERSIST_DIR}; [ -f $P/persist.sh ] && [ -f $P/UP_INFO_BLK_UP_TEST_SAVED_CMD ] && "
             f"[ -s $P/upgrade_info ] && echo ARMED > {probe_out} || echo NO > {probe_out}"
         )
-        rc, err = self.run_in_dji_services(cmd)
+        rc, err = self.run_in_dji_services(cmd, timeout=min(timeout, 10.0))
         if rc != 0:
             return False, f"{PERSIST_UNKNOWN} (rc={rc}): {err}"
-        raw = self.shell(f"cat {probe_out} 2>/dev/null").stdout.strip()
+        raw = ""
+        deadline = time.monotonic() + max(1.0, min(timeout, 10.0))
+        while time.monotonic() < deadline:
+            try:
+                raw = self.shell(f"cat {probe_out} 2>/dev/null", timeout=2.0).stdout.strip()
+            except Exception:
+                raw = ""
+            if raw in ("ARMED", "NO"):
+                break
+            time.sleep(0.15)
+        try:
+            self.shell(f"rm -f {probe_out}", timeout=2.0)
+        except Exception:
+            pass
         if raw.startswith("ARMED"):
             tail = self.shell(f"tail -n 3 {DEVICE_SCRATCH}/persist.log 2>/dev/null").stdout.strip()
             summary = " | ".join(ln.strip() for ln in tail.splitlines() if ln.strip())
@@ -1377,14 +1417,21 @@ class DeviceController:
 
         rc2, err2 = self.run_in_dji_services(
             f"cp {DEVICE_SCRATCH}/blk.stage {PERSIST_DIR}/UP_INFO_BLK_UP_TEST_SAVED_CMD; "
-            f"cp {DEVICE_SCRATCH}/tag.stage {PERSIST_DIR}/upgrade_info; sync"
+            f"cp {DEVICE_SCRATCH}/tag.stage {PERSIST_DIR}/upgrade_info"
         )
         if rc2 != 0:
             return False, f"Failed arming upgrade_test trigger (rc={rc2}): {err2}"
-
-        armed, detail = self.check_persistent_root()
+        armed, detail = False, "NOT INSTALLED"
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            armed, detail = self.check_persistent_root(timeout=3.0)
+            if armed:
+                break
+            time.sleep(0.25)
         if not armed:
             return False, f"Post-install verification failed: {detail}"
+        if self.shell("sync", timeout=30.0).returncode != 0:
+            return False, "Failed syncing the Persistent Root to the goggles."
         self.shell(f"echo {PERSIST_HASH} $(cat /proc/sys/kernel/random/boot_id) > {PERSIST_RECORD}")
         self._log(f"Persistent root installed and verified: {detail}")
         b_note = f" Pre-install backup saved to {backup_dir}." if backup_dir else ""
@@ -1405,7 +1452,7 @@ class DeviceController:
         rc, err = self.run_in_dji_services(
             # persist.sh goes first: its re-arm loop stops when the file is gone.
             f"cd {PERSIST_DIR} || exit 0; rm -f persist.sh; "
-            "rm -f UP_INFO_BLK_UP_TEST_SAVED_CMD upgrade_info persist.log early_boots; sync"
+            "rm -f UP_INFO_BLK_UP_TEST_SAVED_CMD upgrade_info persist.log early_boots"
         )
         if rc != 0:
             return False, f"Failed removing persistence files (rc={rc}): {err}"
@@ -1414,10 +1461,18 @@ class DeviceController:
             f"{DEVICE_SCRATCH}/tag.stage {DEVICE_SCRATCH}/pchk {DEVICE_SCRATCH}/persist.log {PERSIST_RECORD} 2>/dev/null || true"
         )
 
-        armed, detail = self.check_persistent_root()
+        armed, detail = True, ""
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            armed, detail = self.check_persistent_root(timeout=3.0)
+            if not armed:
+                break
+            time.sleep(0.25)
         if armed:
             return False, f"Persistence still appears armed after removal: {detail}"
         if detail.startswith(PERSIST_UNKNOWN):
             return False, f"Could not confirm that Persistent Root is gone: {detail}"
+        if self.shell("sync", timeout=30.0).returncode != 0:
+            return False, "Failed syncing the Persistent Root removal to the goggles."
         self._log("Persistent root uninstalled; goggles will boot 100% stock.")
         return True, "Persistent root removed (goggles will boot 100% stock on next reboot)"
