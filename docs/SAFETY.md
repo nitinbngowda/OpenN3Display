@@ -46,7 +46,7 @@ Expected output: `1` and `running`. If the PC link drops, the receiver brings th
 **Safety & Verification:**
 1. **Firmware Check & Pre-Install Backup:** Before writing, OpenN3Display verifies `e3t_zv300` / `01.00.0900` compatibility and snapshots any existing `/cache/upgrade_test/` trigger files into `~/.openn3display/persist-backups/<timestamp>/` (with `manifest.json` + `RECOVERY.txt`).
 2. **Post-Install Reboot Verification:** After installing, reboot your goggles once untethered, reconnect USB-C, and run `openn3display persist-status` (or click **Check again** on the **Device** page) to confirm `ARMED` and a fresh `rearmed_boot_*` entry in `persist.log`.
-3. **Uninstall:** the app removes Persistent Root together with Analog (**Uninstall** on the **Device** page). To remove only Persistent Root, run:
+3. **Uninstall:** Persistent Root is the shared cold-start service for the Analog and Digital goggles menus. Uninstalling either feature keeps it while the other remains installed. Uninstalling the last feature removes it automatically; **Uninstall everything** removes it together with every other app file. To remove only Persistent Root, run:
 ```powershell
 openn3display uninstall-persist
 ```

@@ -460,6 +460,16 @@ def test_the_portable_build_copies_the_licences() -> None:
     assert build.index("Copy-Item $OldLicenses $KeptLicenses") < build.index("Remove-Item $TargetDir -Recurse")
 
 
+def test_both_windows_packages_include_the_opendji_install_helper() -> None:
+    build = (REPO / "build_exe.ps1").read_text(encoding="utf-8")
+    ci = (REPO / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    assert 'Join-Path $Root "OpenDJI"' in build
+    assert "$OdjiRootSrc;opendji\\tools\\root" in build
+    assert "$OdjiDumlSrc;opendji\\tools\\duml\\duml" in build
+    assert "cannot install the goggles menu or Persistent Root" in build
+    assert "LAP87/OpenDJI.git" in ci and "-StrictRelease" in ci
+
+
 @windows_only
 @pytest.mark.parametrize("script", ["build_exe.ps1", "tools/copy_tool_licenses.ps1"])
 def test_the_packaging_scripts_parse(script: str) -> None:

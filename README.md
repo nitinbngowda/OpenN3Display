@@ -26,8 +26,9 @@ OpenN3Display does two things with your DJI Goggles N3:
 |---|---|
 | 🖥️ **PC screen on the goggles** | Plug in USB-C, click **Start streaming** and fly your simulator in the goggles. 1080p at 60 fps, **25–30 ms** from screen to goggles. |
 | 📡 **Analog FPV without a module** | The goggles' own radio receives 5.8 GHz analog video at **59.9–60.0 fps** in color. It only receives; transmitting is blocked in software. |
+| 📶 **External OpenIPC video** | The **Digital** page installs an RTL8812AU/OpenIPC receiver, a selected GS key and **Settings → External OpenIPC** on the goggles. |
 
-Neither needs a change to the goggles' system partitions while a PC is connected. To use Analog without a PC, the app adds a menu to the goggles, and you can remove it again.
+PC streaming changes no goggles partitions. Analog and Digital can each be installed, updated, repaired or removed from their own App page; standalone use adds a shared goggles menu and Persistent Root, managed automatically by the App.
 
 > [!IMPORTANT]
 > This works on **firmware `01.00.0900` only**. Don't update the goggles to `01.00.1000` or later: that closes the access the app needs.
@@ -113,7 +114,8 @@ Measurements, dead ends and memory maps are in [ANALOG_RESEARCH.md](docs/ANALOG_
 2. Switch on the goggles, plug in the USB cable and open `OpenN3Display.exe`.
 3. Click **Install driver** if the app asks for it, then **Connect**.
 4. **PC screen:** open **Stream** and click **Start streaming**.<br>
-   **Analog:** open **Analog**, click **Install** and restart the goggles when asked. The battery must be at 40 % or more.
+   **Analog:** open **Analog**, click **Install** and restart the goggles when asked. The battery must be at 40 % or more.<br>
+   **Digital:** choose the GS key on **Digital**, click **Install Digital** and restart. The App installs the boot service, verifies the cold-start menu and offers **Repair** if either side is missing.
 
 The [setup guide](docs/SETUP.md) explains every step.
 
