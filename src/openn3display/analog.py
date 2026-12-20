@@ -14,13 +14,14 @@ from __future__ import annotations
 import hashlib
 import re
 import subprocess
+import tempfile
 import time
 import uuid
 from pathlib import Path
 from typing import Callable
 
 from . import bundle as _bundle
-from .bundle import ANALOG_FILES, DEVICE_ANALOG_HOME, SUMS_NAME, Installed
+from .bundle import ANALOG_FILES, BUNDLE_FILES, DEVICE_ANALOG_HOME, SUMS_NAME, Installed
 from .compat import check_device_compatibility
 from .config import StreamConfig
 from .device import PERSIST_UNKNOWN, DeviceController
@@ -37,13 +38,15 @@ FPV_BANDS: dict[str, list[int]] = {
 # Bundle stamp (audit P2-3): identifies the set of binaries the native menu
 # copies to /vendor. build_userspace.ps1 writes it next to the binaries; the
 # launcher compares the /vendor copy with the /data one before every session.
-STAMP_NAME = "analog.stamp"
-VENDOR_STAMP_NAME = "odji_analog.stamp"
+STAMP_NAME = _bundle.STAMP_NAME
+VENDOR_STAMP_NAME = _bundle.VENDOR_STAMP_NAME
 STAMP_FORMAT = 1
 
 DEVICE_LAUNCHER = f"{DEVICE_ANALOG_HOME}/n3_analog_launcher.sh"
 START_LOG = "/data/local/tmp/odji/analog_start.log"
-DEVICE_MENU_SUPERVISOR = f"{DEVICE_ANALOG_HOME}/n3_menu_supervisor.sh"
+DEVICE_COMMON_HOME = _bundle.DEVICE_COMMON_HOME
+DEVICE_DIGITAL_HOME = _bundle.DEVICE_DIGITAL_HOME
+DEVICE_MENU_SUPERVISOR = f"{DEVICE_COMMON_HOME}/n3_menu_supervisor.sh"
 DEVICE_MENU_SO = "/vendor/mod_n3_menu.so"
 DVR_ROOTS = (
     "/mnt/media_rw/sdcard0/DCIM/100MEDIA",
@@ -56,31 +59,34 @@ DVR_ROOTS = (
 )
 
 
-MENU_BINARIES = {
-    "die_probe": "odji_die_probe",
-    "s2_usb3_ctl": "odji_s2_usb3_ctl",
-    "s2_sdr_daemon": "odji_s2_sdr_daemon",
-    "n3_analog_disp": "odji_n3_analog_disp",
-    "n3_lk_load": "odji_n3_lk_load",
-    "mod_n3_menu.so": "mod_n3_menu.so",
-}
+MENU_BINARIES = dict(_bundle.VENDOR_FILES)
 # Everything the /vendor transaction stages, verifies, renames and removes.
 MENU_FILES = {**MENU_BINARIES, STAMP_NAME: VENDOR_STAMP_NAME}
 
 
-def analog_stamp_text(bundle_dir: Path | None = None) -> str:
-    """Return the stamp for the bundle's /vendor binaries.
+def _parse_stamp_hashes(text: str) -> dict[str, str]:
+    return dict(re.findall(r"^([a-zA-Z0-9_.-]+)=([0-9a-f]{64})$", text, re.M))
 
-    Format (ASCII, LF): ``format=1``, ``set=<sha256 of the per-file lines>``,
-    then ``<name>=<sha256>`` for each binary in sorted order. build_userspace.ps1
-    produces the same bytes.
-    """
-    d = bundle_dir or bundled_analog_dir()
-    body = "".join(
-        f"{name}={hashlib.sha256((d / name).read_bytes()).hexdigest()}\n" for name in sorted(MENU_BINARIES)
+
+def _parse_install_versions(text: str) -> dict[str, str]:
+    values = dict(
+        line.split("=", 1)
+        for line in text.splitlines()
+        if "=" in line
     )
-    digest = hashlib.sha256(body.encode("ascii")).hexdigest()
-    return f"format={STAMP_FORMAT}\nset={digest}\n{body}"
+    fallback = values.get("version", "")
+    versions: dict[str, str] = {}
+    for name in ("analog", "digital"):
+        if values.get(name) != "1":
+            continue
+        key = f"{name}_version"
+        versions[name] = values[key] if key in values else fallback
+    return versions
+
+
+def analog_stamp_text(bundle_dir: Path | None = None) -> str:
+    """Return the full-package stamp (Analog + Digital + common menu)."""
+    return _bundle.component_stamp_text(("analog", "digital"), bundle_dir)
 
 
 MENU_COMMIT_SCRIPT = "/data/dji/.n3_menu_commit.sh"
@@ -98,11 +104,17 @@ VENDOR_RW_MAX_SEC = 180
 MENU_IDLE_CHECK = (
     "cd /data/local/tmp/odji 2>/dev/null; busy=0; "
     "pgrep -f '[n]3_analog_disp|[s]2_sdr_daemon|[n]3_avc' >/dev/null && busy=1; "
+    "{ pgrep -x n3_openipc_rx >/dev/null || pgrep -x odji_n3_openipc >/dev/null || "
+    "pgrep -x n3_wifilink_dis >/dev/null || pgrep -x odji_n3_wifilin >/dev/null; } && busy=1; "
     "[ -e analog-on ] && busy=1; "
-    "for f in disp.pid sdr_daemon.pid; do p=$(cat $f 2>/dev/null); "
+    "[ -e openipc-on ] && busy=1; "
+    "[ -e digital/openipc-on ] && busy=1; "
+    "for f in disp.pid sdr_daemon.pid openipc_rx.pid openipc_wfb.pid "
+    "digital/openipc_rx.pid digital/openipc_wfb.pid; do p=$(cat $f 2>/dev/null); "
     '[ -n "$p" ] && [ -d "/proc/$p" ] && busy=1; done; '
     "if [ -f analog.status ]; then "
-    "a=$(( $(date +%s) - $(stat -c %Y analog.status 2>/dev/null || echo 0) )); "
+    "ts=$(stat -c %Y analog.status 2>/dev/null || stat -f %m analog.status 2>/dev/null || echo 0); "
+    "a=$(( $(date +%s) - $ts )); "
     '[ "$a" -lt 10 ] && busy=1; fi; '
     '[ "$busy" = 0 ] && echo IDLE'
 )
@@ -133,7 +145,8 @@ B=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)
 now=$(date +%s)
 if ! mkdir "$L" 2>/dev/null; then
     ob=$(cat "$L/boot_id" 2>/dev/null); op=$(cat "$L/pid" 2>/dev/null)
-    age=$(( now - $(stat -c %Y "$L" 2>/dev/null || echo 0) ))
+    ts=$(stat -c %Y "$L" 2>/dev/null || stat -f %m "$L" 2>/dev/null || echo 0)
+    age=$(( now - ts ))
     if [ "$ob" = "$B" ] && [ -n "$op" ] && kill -0 "$op" 2>/dev/null; then echo BUSY; exit 3; fi
     if [ "$ob" = "$B" ] && [ -z "$op" ] && [ "$age" -lt 30 ]; then echo BUSY; exit 3; fi
     rm -rf "$L"
@@ -162,9 +175,80 @@ exit 0
 """
 
 
-def _menu_transaction(remove: bool = False) -> str:
-    """Stage and verify every file before renaming. Keep backups through UI validation."""
-    names = " ".join(MENU_FILES.values())
+def _menu_change_sets(
+    remove: bool,
+    components: str | tuple[str, ...] | list[str] | None,
+    *,
+    active_components: str | tuple[str, ...] | list[str] | None,
+    added_components: str | tuple[str, ...] | list[str] | None,
+    removed_components: str | tuple[str, ...] | list[str] | None,
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    """Return (final_active, added, removed), keeping the legacy defaults."""
+    selected = _bundle.normalize_components(components)
+    active = (
+        _bundle.normalize_components(active_components)
+        if active_components is not None
+        else (() if remove else selected)
+    )
+    added = (
+        _bundle.normalize_components(added_components)
+        if added_components is not None
+        else (() if remove else selected)
+    )
+    removed = (
+        _bundle.normalize_components(removed_components)
+        if removed_components is not None
+        else (selected if remove else ())
+    )
+    if not set(added) <= set(active) or set(removed) & set(active) or set(removed) & set(added):
+        raise ValueError("A component cannot be both added and removed in one transaction")
+    return active, added, removed
+
+
+def _menu_transaction(
+    remove: bool = False,
+    components: str | tuple[str, ...] | list[str] | None = None,
+    *,
+    active_components: str | tuple[str, ...] | list[str] | None = None,
+    added_components: str | tuple[str, ...] | list[str] | None = None,
+    removed_components: str | tuple[str, ...] | list[str] | None = None,
+    stamp_text: str | None = None,
+) -> str:
+    """Stage changed /vendor files and preserve untouched component binaries."""
+    active, added, removed = _menu_change_sets(
+        remove,
+        components,
+        active_components=active_components,
+        added_components=added_components,
+        removed_components=removed_components,
+    )
+    staged: dict[str, str] = {}
+    if added:
+        staged.update(_bundle.VENDOR_BY_COMPONENT["common"])
+        for name in added:
+            staged.update(_bundle.VENDOR_BY_COMPONENT[name])
+    deleted = {
+        dst
+        for name in removed
+        for dst in _bundle.VENDOR_BY_COMPONENT[name].values()
+    }
+    if not active:
+        deleted.update(_bundle.VENDOR_BY_COMPONENT["common"].values())
+    targets = [*staged.values(), *sorted(deleted - set(staged.values()))]
+    if active or deleted:
+        targets.append(VENDOR_STAMP_NAME)
+    targets = list(dict.fromkeys(targets))
+    names = " ".join(targets)
+    final_stamp = (
+        stamp_text
+        if stamp_text is not None
+        else (_bundle.component_stamp_text(active) if active else "")
+    )
+    plan_text = (
+        "active=" + ",".join(active) + "\n"
+        + "added=" + ",".join(added) + "\n"
+        + "removed=" + ",".join(removed) + "\n"
+    )
     script = """#!/system/bin/sh
 cd /vendor || exit 1
 names='""" + names + """'
@@ -179,6 +263,7 @@ rollback() {
         fi
         rm -f ".odji_stage_$name" ".odji_absent_$name" || rc=1
     done
+    rm -f """ + _bundle.VENDOR_PLAN_NAME + """ || rc=1
     sync
     return "$rc"
 }
@@ -188,12 +273,13 @@ case "$1" in
         for name in $names; do
             rm -f ".odji_prev_$name" ".odji_absent_$name" ".odji_stage_$name" || exit 1
         done
-        rm -f .odji_stage_menu.so .odji_stage_die_probe .odji_stage_s2_usb3_ctl .odji_stage_s2_sdr_daemon .odji_stage_n3_analog_disp || exit 1
+        rm -f """ + _bundle.VENDOR_PLAN_NAME + """ || exit 1
         sync
         exit $? ;;
     apply) ;;
     *) exit 1 ;;
 esac
+[ ! -e """ + _bundle.VENDOR_PLAN_NAME + """ ] || exit 1
 for name in $names; do
     for f in "$name" ".odji_prev_$name" ".odji_absent_$name" ".odji_stage_$name"; do
         [ ! -L "$f" ] || exit 1
@@ -202,15 +288,35 @@ for name in $names; do
 done
 trap 'rollback; exit 1' EXIT HUP INT TERM
 """
+    if (active or deleted) and plan_text:
+        script += (
+            f"rm -f {_bundle.VENDOR_PLAN_NAME} || exit 1\n"
+            f"cat > {_bundle.VENDOR_PLAN_NAME} << 'ODJI_PLAN'\n{plan_text}ODJI_PLAN\n"
+        )
     checks = []
-    if not remove:
-        for asset, name in MENU_FILES.items():
-            digest = hashlib.sha256((bundled_analog_dir() / asset).read_bytes()).hexdigest()
-            mode = "755" if asset in MENU_BINARIES else "644"
-            script += f"cp {DEVICE_ANALOG_HOME}/{asset} .odji_stage_{name} && chmod {mode} .odji_stage_{name} || exit 1\n"
-            check = f'[ "$(sha256sum {name} | cut -d " " -f1)" = {digest} ] || exit 1\n'
-            checks.append(check)
-            script += check.replace(f"sha256sum {name}", f"sha256sum .odji_stage_{name}")
+    for asset, name in staged.items():
+        digest = hashlib.sha256((bundled_analog_dir() / asset).read_bytes()).hexdigest()
+        component = _bundle.vendor_source_component(asset)
+        source = f"{_bundle.DEVICE_COMPONENT_HOME[component]}/{asset}"
+        script += f"cp {source} .odji_stage_{name} && chmod 755 .odji_stage_{name} || exit 1\n"
+        script += f'[ "$(sha256sum .odji_stage_{name} | cut -d " " -f1)" = {digest} ] || exit 1\n'
+        checks.append(f'[ "$(sha256sum {name} | cut -d " " -f1)" = {digest} ] || exit 1\n')
+    if active:
+        stamp_block = final_stamp if final_stamp.endswith("\n") else final_stamp + "\n"
+        stamp_digest = hashlib.sha256(stamp_block.encode("ascii")).hexdigest()
+        script += (
+            f"cat > .odji_stage_{VENDOR_STAMP_NAME} << 'ODJI_STAMP'\n"
+            f"{stamp_block}ODJI_STAMP\n"
+            f"chmod 644 .odji_stage_{VENDOR_STAMP_NAME} || exit 1\n"
+            f'[ "$(sha256sum .odji_stage_{VENDOR_STAMP_NAME} | cut -d " " -f1)" = {stamp_digest} ] || exit 1\n'
+        )
+        checks.append(
+            f'[ "$(sha256sum {VENDOR_STAMP_NAME} | cut -d " " -f1)" = {stamp_digest} ] || exit 1\n'
+        )
+    if deleted:
+        checks.append(
+            "for name in " + " ".join(sorted(deleted)) + "; do [ ! -e \"$name\" ] || exit 1; done\n"
+        )
     script += """sync || exit 1
 for name in $names; do
     if [ -e "$name" ]; then
@@ -218,9 +324,10 @@ for name in $names; do
     else
         : > ".odji_absent_$name" || exit 1
     fi
+    if [ -f ".odji_stage_$name" ]; then
+    mv ".odji_stage_$name" "$name" || exit 1
+    fi
 """
-    if not remove:
-        script += '    mv ".odji_stage_$name" "$name" || exit 1\n'
     return script + "done\n" + "".join(checks) + "sync || exit 1\ntrap - EXIT HUP INT TERM\n"
 
 
@@ -240,7 +347,7 @@ def channel_freq_mhz(band: str, ch: int) -> int:
 
 
 def verify_analog_bundle(bundle_dir: Path | None = None) -> tuple[bool, str]:
-    """Verify all bundled N3 analog binaries against SHA256SUMS.txt."""
+    """Verify all bundled N3 feature files and the full-package stamp."""
     d = bundle_dir or bundled_analog_dir()
     sums_file = d / SUMS_NAME
     if not sums_file.is_file():
@@ -250,10 +357,10 @@ def verify_analog_bundle(bundle_dir: Path | None = None) -> tuple[bool, str]:
         parts = line.strip().split()
         if len(parts) == 2:
             expected[parts[1]] = parts[0].lower()
-    for name in ANALOG_FILES:
+    for name in _bundle.BUNDLE_FILES:
         fp = d / name
         if not fp.is_file():
-            return False, f"Missing analog asset: {fp}"
+            return False, f"Missing gadget asset: {fp}"
         exp = expected.get(name)
         if not exp:
             return False, f"Missing SHA-256 entry for {name}"
@@ -262,7 +369,7 @@ def verify_analog_bundle(bundle_dir: Path | None = None) -> tuple[bool, str]:
             return False, f"SHA-256 mismatch for {name}: expected {exp[:12]}, got {got[:12]}"
     if (d / STAMP_NAME).read_bytes() != analog_stamp_text(d).encode("ascii"):
         return False, f"{STAMP_NAME} does not describe the bundled binaries; rerun build_userspace.ps1"
-    return True, f"All {len(ANALOG_FILES)} N3 analog assets verified"
+    return True, f"All {len(_bundle.BUNDLE_FILES)} N3 assets verified"
 
 
 class AnalogController:
@@ -270,6 +377,14 @@ class AnalogController:
         self.cfg = cfg
         self.dev = DeviceController(cfg, on_log=on_log)
         self.on_log = on_log or (lambda _m: None)
+        self._menu_plan: tuple[
+            bool,
+            tuple[str, ...],
+            tuple[str, ...],
+            tuple[str, ...],
+            tuple[str, ...],
+            str | None,
+        ] | None = None
 
     def _has_adb(self) -> bool:
         try:
@@ -291,8 +406,16 @@ class AnalogController:
             return self.dev.enable_adb_session()
         return False, "ADB not connected. Enable ADB or install Persistent Root first."
 
-    def install_bundle(self, *, enable_boot_sync: bool = True) -> tuple[bool, str]:
-        """Stage SHA-256-verified N3 analog bundle into /data/dji/analog (zero /vendor writes)."""
+    def install_bundle(
+        self,
+        *,
+        components: str | tuple[str, ...] | list[str] | None = None,
+        enable_boot_sync: bool = True,
+    ) -> tuple[bool, str]:
+        """Stage verified feature files into their own /data directories."""
+        enabled = _bundle.normalize_components(components)
+        if not enabled:
+            return False, "Choose Analog or Digital."
         ok, msg = verify_analog_bundle()
         if not ok:
             return False, msg
@@ -308,24 +431,526 @@ class AnalogController:
         ok, msg = self.undo_unfinished_install()
         if not ok:
             return False, msg
-        self.on_log("Copying the Analog files next to the installed ones (zero /vendor writes)...")
-        for step in (_bundle.stage_bundle, _bundle.verify_stage):
-            ok, msg = step(self.dev)
-            if not ok:
-                return False, msg
-        ok, msg = self.swap_bundle(enable_boot_sync=enable_boot_sync)
+        active = self._active_components(enabled)
+        try:
+            gs_key = self._configured_gs_key() if "digital" in enabled else None
+        except ValueError as exc:
+            return False, str(exc)
+        self.on_log("Copying the selected feature files next to the installed ones (zero /vendor writes)...")
+        ok, msg = _bundle.stage_bundle(
+            self.dev,
+            components=enabled,
+            active_components=active,
+            gs_key=gs_key,
+            installed_hashes=self._vendor_hashes(active),
+            installed_versions=self._installed_versions(),
+        )
+        if ok:
+            ok, msg = _bundle.verify_stage(
+                self.dev,
+                components=enabled,
+                active_components=active,
+                gs_key=gs_key,
+                installed_hashes=self._vendor_hashes(active),
+                installed_versions=self._installed_versions(),
+            )
+        if not ok:
+            return False, msg
+        ok, msg = self.swap_bundle(
+            components=enabled, active_components=active, enable_boot_sync=enable_boot_sync
+        )
         if not ok:
             return False, msg
         _bundle.finish_swap(self.dev)
-        self.on_log("Analog bundle installed cleanly to /data/dji/analog/ (zero /vendor writes).")
-        return True, "Analog bundle installed to /data/dji/analog/ (zero /vendor writes)."
+        label = "Digital" if enabled == ("digital",) else "Analog" if enabled == ("analog",) else "Analog + Digital"
+        self.on_log(f"{label} installed cleanly (zero /vendor writes).")
+        return True, f"{label} installed cleanly (zero /vendor writes)."
 
-    def swap_bundle(self, *, enable_boot_sync: bool = True) -> tuple[bool, str]:
-        """Switch to the staged files. undo_bundle() goes back until finish_swap()."""
-        ok, msg = _bundle.swap_bundle(self.dev)
+    def _configured_gs_key(self) -> bytes | None:
+        """The custom GS key selected on this PC, or None for the bundled default."""
+        path = (self.cfg.gs_key_path or "").strip()
+        return _bundle.read_gs_key(path) if path else None
+
+    def _active_components(self, components: tuple[str, ...]) -> tuple[str, ...]:
+        """Return the final active set without adding other files to this transaction."""
+        try:
+            present = set(self.inspect().components)
+        except Exception:
+            present = set()
+        wanted = present | set(components)
+        return tuple(name for name in ("analog", "digital") if name in wanted)
+
+    def install_gs_key(self, gs_key: bytes | None = None) -> tuple[bool, str]:
+        """Atomically replace the OpenIPC GS key without touching the rest of the bundle."""
+        if gs_key is None:
+            try:
+                gs_key = _bundle.bundled_gs_key()
+            except ValueError as exc:
+                return False, str(exc)
+        if len(gs_key) != _bundle.GS_KEY_BYTES:
+            return False, f"GS key must be exactly {_bundle.GS_KEY_BYTES} bytes"
+        adb_ok, adb_msg = self._ensure_adb()
+        if not adb_ok:
+            return False, adb_msg
+        compat = check_device_compatibility(self.dev, allow_unknown_firmware=False)
+        if not compat.ok:
+            return False, compat.reason
+        if not self.is_idle():
+            return False, "Leave OpenIPC and stop Analog before changing the GS key."
+        target = f"{DEVICE_DIGITAL_HOME}/{_bundle.GS_KEY_NAME}"
+        tmp = f"{DEVICE_DIGITAL_HOME}/.{_bundle.GS_KEY_NAME}.new"
+        if not self.dev.shell(f"[ -d {DEVICE_DIGITAL_HOME} ] && echo OK").stdout.strip().endswith("OK"):
+            return False, "Install Digital before applying a GS key."
+        digest = hashlib.sha256(gs_key).hexdigest()
+        with tempfile.TemporaryDirectory() as local_dir:
+            local = Path(local_dir) / _bundle.GS_KEY_NAME
+            local.write_bytes(gs_key)
+            pushed = self.dev.adb("push", str(local), tmp, timeout=25.0)
+        if pushed.returncode:
+            return False, f"The GS key was not copied: {(pushed.stderr or pushed.stdout).strip()}"
+        script = (
+            "set -e; "
+            f"T='{tmp}'; K='{target}'; "
+            "trap 'rm -f \"$T\"' EXIT; "
+            "[ -f \"$T\" ]; "
+            "n=$(wc -c < \"$T\" | tr -d ' '); [ \"$n\" = 64 ]; "
+            f"h='{digest}'; "
+            "[ \"$(sha256sum \"$T\" | cut -d ' ' -f1)\" = \"$h\" ]; "
+            "chmod 600 \"$T\"; "
+            "mv -f \"$T\" \"$K\"; "
+            "chmod 600 \"$K\"; "
+            "sync; "
+            "[ \"$(sha256sum \"$K\" | cut -d ' ' -f1)\" = \"$h\" ]; "
+            "echo KEY_OK"
+        )
+        r = self.dev.shell(script, timeout=20.0)
+        if r.returncode or "KEY_OK" not in (r.stdout or ""):
+            return False, f"The GS key was not changed: {(r.stderr or r.stdout or '').strip()}"
+        self.on_log("OpenIPC GS key updated on the goggles.")
+        return True, "GS key updated. Start OpenIPC to use the new key."
+
+    def _uninstall_target_metadata(
+        self, remaining: tuple[str, ...]
+    ) -> tuple[bytes, bytes]:
+        """Snapshot the final metadata before any installed file moves."""
+        if not remaining:
+            return b"", b""
+        live_versions = self._installed_versions()
+        info = _bundle.install_info_text(
+            analog="analog" in remaining,
+            digital="digital" in remaining,
+            analog_version=(
+                live_versions.get("analog", "") if "analog" in remaining else ""
+            ),
+            digital_version=(
+                live_versions.get("digital", "") if "digital" in remaining else ""
+            ),
+        ).encode("ascii")
+        stamp = _bundle.component_stamp_text_from_hashes(
+            remaining, self._vendor_hashes(remaining)
+        ).encode("ascii")
+        return info, stamp
+
+    def _stage_uninstall_target(
+        self, remaining: tuple[str, ...], backup: str, info: bytes, stamp: bytes
+    ) -> tuple[bool, str]:
+        """Prepare final metadata without placing it in the live common folder.
+
+        The vendor transaction is the commit point. Until it is verified, the
+        live metadata must continue to describe the old installation so an
+        interrupted removal restores the old component cleanly.
+        """
+        r = self.dev.shell(f"rm -rf '{backup}' && mkdir -p '{backup}/common'")
+        if r.returncode:
+            return False, f"Could not prepare the uninstall: {(r.stderr or r.stdout).strip()}"
+        if not remaining:
+            return True, ""
+        with tempfile.TemporaryDirectory() as tmp:
+            files = (
+                (Path(tmp) / "target.info", info, "target.install.info"),
+                (Path(tmp) / "target.stamp", stamp, "target.analog.stamp"),
+            )
+            for local, data, name in files:
+                local.write_bytes(data)
+                pushed = self.dev.adb(
+                    "push", str(local), f"{backup}/{name}", timeout=20.0
+                )
+                if pushed.returncode:
+                    self.dev.shell(f"rm -rf '{backup}'")
+                    return False, (
+                        "The uninstall metadata was not copied: "
+                        f"{(pushed.stderr or pushed.stdout).strip()}"
+                    )
+        checks = [
+            f"[ -f '{backup}/target.install.info' ]",
+            f"[ -f '{backup}/target.analog.stamp' ]",
+            (
+                f'[ "$(sha256sum {backup}/target.install.info | cut -d " " -f1)" '
+                f'= {hashlib.sha256(info).hexdigest()} ]'
+            ),
+            (
+                f'[ "$(sha256sum {backup}/target.analog.stamp | cut -d " " -f1)" '
+                f'= {hashlib.sha256(stamp).hexdigest()} ]'
+            ),
+        ]
+        r = self.dev.shell("set -e; " + "; ".join(checks))
+        if r.returncode:
+            self.dev.shell(f"rm -rf '{backup}'")
+            return False, "The saved uninstall metadata did not verify."
+        return True, ""
+
+    def _apply_uninstall_target(
+        self, remaining: tuple[str, ...], backup: str
+    ) -> tuple[bool, str]:
+        """Make the already-verified target metadata live after vendor commits."""
+        if not remaining:
+            return self._remove_common_metadata()
+        r = self.dev.shell(
+            "set -e; "
+            f"mkdir -p '{DEVICE_COMMON_HOME}'; "
+            f"cp -p '{backup}/target.install.info' '{DEVICE_COMMON_HOME}/.uninstall-install.info'; "
+            f"cp -p '{backup}/target.analog.stamp' '{DEVICE_COMMON_HOME}/.uninstall-analog.stamp'; "
+            f"chmod 644 '{DEVICE_COMMON_HOME}/.uninstall-install.info' "
+            f"'{DEVICE_COMMON_HOME}/.uninstall-analog.stamp'; "
+            f"mv -f '{DEVICE_COMMON_HOME}/.uninstall-install.info' "
+            f"'{DEVICE_COMMON_HOME}/{_bundle.INFO_NAME}'; "
+            f"mv -f '{DEVICE_COMMON_HOME}/.uninstall-analog.stamp' "
+            f"'{DEVICE_COMMON_HOME}/{_bundle.STAMP_NAME}'; sync"
+        )
+        if r.returncode:
+            return False, f"Common metadata was not updated: {(r.stderr or r.stdout).strip()}"
+        return True, ""
+
+    def _installed_versions(self) -> dict[str, str]:
+        """Read each component's own version from the separated common metadata."""
+        r = self.dev.shell(f"cat '{DEVICE_COMMON_HOME}/{_bundle.INFO_NAME}' 2>/dev/null")
+        if r.returncode or not r.stdout:
+            return {}
+        return _parse_install_versions(r.stdout)
+
+    def _vendor_hashes(self, components: tuple[str, ...] | None = None) -> dict[str, str]:
+        """Read hashes for the live /vendor copies without modifying them."""
+        wanted = _bundle.vendor_for(components)
+        paths = " ".join(f"/vendor/{dst}" for dst in wanted.values())
+        if not paths:
+            return {}
+        r = self.dev.shell(f"sha256sum {paths} 2>/dev/null")
+        if r.returncode:
+            return {}
+        reverse = {dst: src for src, dst in wanted.items()}
+        out: dict[str, str] = {}
+        for line in (r.stdout or "").splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[0].isalnum():
+                path = parts[-1].rsplit("/", 1)[-1]
+                source = reverse.get(path)
+                if source and re.fullmatch(r"[0-9a-fA-F]{64}", parts[0]):
+                    out[source] = parts[0].lower()
+        return out
+
+    def _planned_common_stamp(
+        self,
+        components: tuple[str, ...],
+        *,
+        bump: tuple[str, ...],
+        installed_hashes: dict[str, str] | None = None,
+    ) -> str:
+        """Build the stamp that the transaction is about to put in /vendor.
+
+        On an install the changed component comes from the data file we are
+        about to copy.  On an update the component is already replaced in
+        /data, so its package hash is the target.  For a component that was
+        not changed, use the live /vendor hash and keep its version intact.
+        """
+        d = bundled_analog_dir()
+        changed = set(_bundle.normalize_components(bump))
+        hashes = dict(installed_hashes or self._vendor_hashes(components))
+        for source, _dst in _bundle.vendor_for(components).items():
+            owner = _bundle.vendor_source_component(source)
+            if owner in changed or owner == "common":
+                hashes[source] = hashlib.sha256((d / source).read_bytes()).hexdigest()
+        return _bundle.component_stamp_text_from_hashes(components, hashes, d)
+
+    def _uninstall_backup_dir(self) -> str | None:
+        """Return the existing uninstall transaction directory, if any."""
+        for backup in (_bundle.UNINSTALL_STAGE_DIR, _bundle.UNINSTALL_PREV_DIR):
+            r = self.dev.shell(f"[ -d '{backup}' ] && echo PRESENT")
+            if r.returncode == 0 and (r.stdout or "").strip().endswith("PRESENT"):
+                return backup
+        return None
+
+    def _uninstall_plan(self, backup: str) -> dict[str, str] | None:
+        """Read the final component set saved before an uninstall changed /vendor."""
+        r = self.dev.shell(f"cat '{backup}/remaining' 2>/dev/null")
+        if r.returncode:
+            return None
+        text = (r.stdout or "").strip()
+        if not text:
+            return None
+        lines = dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
+        remaining = _bundle.normalize_components(
+            tuple(name for name in lines.get("remaining", "").split(",") if name)
+        )
+        removed = _bundle.normalize_components(
+            tuple(name for name in lines.get("removed", "").split(",") if name)
+        )
+        if len(removed) != 1 or (remaining and removed[0] in remaining):
+            return None
+        return {"remaining": ",".join(remaining), "removed": removed[0]}
+
+    @staticmethod
+    def _uninstall_marker(remaining: tuple[str, ...], name: str) -> str:
+        return (
+            f"remaining={','.join(remaining)}\n"
+            f"removed={name}\n"
+        )
+
+    def _restore_uninstall_backup(self, component: str, backup: str) -> bool:
+        home = _bundle.DEVICE_COMPONENT_HOME[component]
+        r = self.dev.shell(
+            f"set -e; "
+            f"if [ -d '{backup}/component' ]; then rm -rf '{home}'; mv '{backup}/component' '{home}'; fi; "
+            f"for f in {_bundle.INFO_NAME} {_bundle.STAMP_NAME}; do "
+            f"  if [ -f '{backup}/common/$f' ]; then mkdir -p '{DEVICE_COMMON_HOME}'; "
+            f"    cp -p '{backup}/common/$f' '{DEVICE_COMMON_HOME}/$f'; "
+            f"  else rm -f '{DEVICE_COMMON_HOME}/$f'; fi; "
+            f"done; rm -rf '{backup}'; sync"
+        )
+        return r.returncode == 0
+
+    def _vendor_components_match(
+        self, components: tuple[str, ...], backup: str
+    ) -> bool:
+        """Check /vendor against the metadata saved before this removal."""
+        expected: dict[str, str] = {}
+        checks = ["cd /vendor || exit 1"]
+        if components:
+            r = self.dev.shell(
+                f"cat '{backup}/target.analog.stamp' 2>/dev/null"
+            )
+            text = r.stdout or ""
+            match = re.fullmatch(
+                r"format=1\nset=([0-9a-f]{64})\n((?:[a-zA-Z0-9_.-]+=[0-9a-f]{64}\n)+)",
+                text,
+            )
+            if r.returncode or match is None:
+                return False
+            body = match.group(2)
+            if hashlib.sha256(body.encode("ascii")).hexdigest() != match.group(1):
+                return False
+            expected = dict(
+                line.split("=", 1) for line in body.splitlines() if "=" in line
+            )
+            if set(expected) != set(_bundle.vendor_for(components)):
+                return False
+            checks.append(
+                f'[ -f {VENDOR_STAMP_NAME} ] && '
+                f'[ "$(sha256sum {VENDOR_STAMP_NAME} | cut -d " " -f1)" '
+                f'= "$(sha256sum {backup}/target.analog.stamp | cut -d " " -f1)" ] || exit 1;'
+            )
+        else:
+            checks.append(f"[ ! -e {VENDOR_STAMP_NAME} ] || exit 1;")
+        for source, destination in _bundle.VENDOR_FILES.items():
+            if source in expected:
+                checks.append(
+                    f'[ -f {destination} ] && '
+                    f'[ "$(sha256sum {destination} | cut -d " " -f1)" = '
+                    f'{expected[source]} ] || exit 1;'
+                )
+            else:
+                checks.append(f"[ ! -e {destination} ] || exit 1;")
+        checks.append("echo VENDOR_MATCH")
+        r = self.dev.shell(" ".join(checks))
+        return r.returncode == 0 and "VENDOR_MATCH" in (r.stdout or "")
+
+    def _recover_uninstall_backup(
+        self, name: str | None = None, *, phase: str | None = None
+    ) -> tuple[bool, str]:
+        """Recover an uninstall after its /vendor transaction is resolved.
+
+        The data backup is deliberately left until the host has finished, or
+        rolled back, the /vendor half.  Restoring it first can turn a verified
+        removal back into a half-uninstalled pair.
+        """
+        backup = self._uninstall_backup_dir()
+        if backup is None:
+            return True, ""
+        pending_name = self.dev.shell(f"cat '{backup}/name' 2>/dev/null").stdout.strip() or name
+        if pending_name not in ("analog", "digital"):
+            # A cut while building .uninstall_new happens before the component
+            # folder is moved.  There is nothing to restore in that case.
+            has_component = self.dev.shell(f"[ -d '{backup}/component' ] && echo PRESENT")
+            if backup == _bundle.UNINSTALL_STAGE_DIR and "PRESENT" not in (has_component.stdout or ""):
+                self.dev.shell(f"rm -rf '{backup}'")
+                return True, "Discarded an unfinished uninstall before any file changed."
+            return False, "An earlier uninstall is unfinished and its component record is unreadable."
+        plan = self._uninstall_plan(backup)
+        if plan is None:
+            return False, "An earlier uninstall is unfinished and its final component record is unreadable."
+        if phase is None:
+            try:
+                phase = self._pending_menu_transaction()
+            except Exception as exc:
+                return False, str(exc)
+        final = _bundle.normalize_components(
+            tuple(name for name in plan["remaining"].split(",") if name)
+        )
+        committed = phase == "finish" or (
+            phase is None and self._vendor_components_match(final, backup)
+        )
+        if committed:
+            ok, msg = self._apply_uninstall_target(final, backup)
+            if not ok:
+                # /vendor has passed its commit point. Keep the backup and
+                # retry metadata instead of restoring the removed component.
+                return False, msg
+            self.dev.shell(
+                f"rm -rf '{backup}'"
+                + (
+                    f" {DEVICE_COMMON_HOME} {_bundle.BOOT_HOOK}"
+                    if not final else ""
+                )
+            )
+            self.dev.shell(self._runtime_cleanup(pending_name))
+            return True, f"Finished removing {pending_name}."
+        self.on_log(f"Restoring {pending_name} from an unfinished uninstall...")
+        if not self._restore_uninstall_backup(pending_name, backup):
+            return False, "Could not restore the feature from an unfinished uninstall."
+        return True, f"Restored {pending_name} from an unfinished uninstall."
+
+    def _remove_common_metadata(self) -> tuple[bool, str]:
+        r = self.dev.shell(
+            f"rm -rf {DEVICE_COMMON_HOME} {_bundle.BOOT_HOOK} "
+            f"{_bundle.DIGITAL_RUN_DIR} /data/local/tmp/odji/openipc* "
+            "/data/local/tmp/odji/n3_menu_supervisor.sh "
+            "/data/local/tmp/odji/mod_n3_menu.so"
+        )
+        if r.returncode:
+            return False, f"Common metadata could not be removed: {(r.stderr or r.stdout).strip()}"
+        return True, ""
+
+    @staticmethod
+    def _runtime_cleanup(name: str) -> str:
+        if name == "digital":
+            return "rm -rf /data/local/tmp/odji/digital /data/local/tmp/odji/openipc*"
+        return (
+            "rm -rf /data/local/tmp/die_probe /data/local/tmp/s2_usb3_ctl "
+            "/data/local/tmp/odji/s2_* /data/local/tmp/odji/n3_analog_disp "
+            "/data/local/tmp/odji/analog.* /data/local/tmp/odji/sdr-shm.bin"
+        )
+
+    def uninstall_component(self, component: str) -> tuple[bool, str]:
+        """Remove one feature without touching the other feature or the common menu."""
+        enabled = _bundle.normalize_components(component)
+        if len(enabled) != 1:
+            return False, "Choose one component to uninstall."
+        name = enabled[0]
+        label = "Digital" if name == "digital" else "Analog"
+        adb_ok, adb_msg = self._ensure_adb()
+        if not adb_ok:
+            return False, adb_msg
+        compat = check_device_compatibility(self.dev, allow_unknown_firmware=False)
+        if not compat.ok:
+            return False, compat.reason
+        if not self.is_idle():
+            return False, "Leave OpenIPC and stop Analog before uninstalling."
+        ok, msg = self.undo_unfinished_install()
         if not ok:
             return False, msg
-        self._sync_runtime_copies()
+        found = self.inspect()
+        if name not in found.components:
+            return True, f"{label} is already not installed."
+        home = _bundle.DEVICE_COMPONENT_HOME[name]
+        if not self.dev.shell(f"[ -d '{home}' ] && echo OK").stdout.strip().endswith("OK"):
+            return False, f"{label} is in the old combined layout. Run Update first."
+        remaining = tuple(c for c in ("analog", "digital") if c in found.components and c != name)
+        backup = _bundle.UNINSTALL_PREV_DIR
+        target_info, target_stamp = self._uninstall_target_metadata(remaining)
+        ok, msg = self._stage_uninstall_target(
+            remaining, backup, target_info, target_stamp
+        )
+        if not ok:
+            return False, msg
+        marker = self._uninstall_marker(remaining, name)
+        backup_script = (
+            f"set -e; mkdir -p '{backup}/common'; "
+            f"cat > '{backup}/name' << 'ODJI_NAME'\n{name}\nODJI_NAME\n"
+            f"cat > '{backup}/remaining' << 'ODJI_REMAINING'\n{marker}ODJI_REMAINING\n"
+            f"mv '{home}' '{backup}/component'; "
+            f"for f in {_bundle.INFO_NAME} {_bundle.STAMP_NAME}; do "
+            f"  if [ -f '{DEVICE_COMMON_HOME}/$f' ]; then cp -p '{DEVICE_COMMON_HOME}/$f' '{backup}/common/$f'; "
+            f"  else : > '{backup}/absent_$f'; fi; "
+            f"done; sync"
+        )
+        r = self.dev.shell(backup_script, timeout=20.0)
+        if r.returncode:
+            return False, f"Could not stage the uninstall: {(r.stderr or r.stdout).strip()}"
+        r = self.dev.shell(
+            "set -e; "
+            f"mv -f '{backup}' '{_bundle.UNINSTALL_STAGE_DIR}'; sync"
+        )
+        if r.returncode:
+            self._restore_uninstall_backup(name, backup)
+            return False, "Could not record the uninstall state; the feature was restored."
+        backup = _bundle.UNINSTALL_STAGE_DIR
+        try:
+            ok, msg = self._change_menu_for(
+                True,
+                remaining or ("analog", "digital"),
+                active=remaining,
+                added=(),
+                removed=(name,),
+                stamp_text=target_stamp.decode("ascii") if target_stamp else None,
+            )
+        except Exception as exc:
+            ok, msg = False, str(exc) or type(exc).__name__
+        if not ok:
+            try:
+                phase = self._pending_menu_transaction()
+            except Exception as exc:
+                return False, f"{msg} Could not inspect the menu transaction: {exc}"
+            if phase == "finish":
+                # /vendor was verified and committed before cleanup failed.
+                # Finish the cleanup instead of putting /data back under it.
+                committed, commit_msg = self._recover_uninstall_backup(
+                    name, phase="finish"
+                )
+                return committed, commit_msg or msg
+            else:
+                restored = self._restore_uninstall_backup(name, backup)
+                return False, msg if restored else f"{msg} Could not restore the previous files."
+        committed, commit_msg = self._recover_uninstall_backup(name, phase="finish")
+        if not committed:
+            return False, commit_msg
+        if not remaining:
+            persist_ok, persist_msg = self.dev.uninstall_persistent_root()
+            if not persist_ok:
+                self.on_log(
+                    f"{label} was uninstalled, but Persistent Root cleanup was not finished: {persist_msg}"
+                )
+                return (
+                    True,
+                    f"{label} uninstalled, but Persistent Root cleanup was not finished. "
+                    "Use Uninstall everything to finish cleaning it up.",
+                )
+        self.on_log(f"{label} uninstalled.")
+        return True, f"{label} uninstalled."
+
+    def swap_bundle(
+        self,
+        *,
+        components: str | tuple[str, ...] | list[str] | None = None,
+        active_components: str | tuple[str, ...] | list[str] | None = None,
+        enable_boot_sync: bool = True,
+    ) -> tuple[bool, str]:
+        """Switch to the staged files. undo_bundle() goes back until finish_swap()."""
+        enabled = _bundle.normalize_components(components)
+        ok, msg = _bundle.swap_bundle(
+            self.dev, components=enabled, active_components=active_components
+        )
+        if not ok:
+            return False, msg
+        active = enabled if active_components is None else _bundle.normalize_components(active_components)
         if enable_boot_sync:
             r = self.dev.shell(
                 f"cat > {_bundle.BOOT_HOOK} << 'EOF'\n{_bundle.BOOT_HOOK_TEXT}EOF\nchmod 755 {_bundle.BOOT_HOOK}"
@@ -333,9 +958,16 @@ class AnalogController:
             if r.returncode:
                 _ok, why = self.undo_bundle()
                 return False, f"Could not write the boot hook: {(r.stderr or r.stdout).strip()} {why}".strip()
+        self._sync_runtime_copies(active)
         return True, msg
 
-    def _sync_runtime_copies(self) -> None:
+    def _sync_runtime_copies(
+        self, components: str | tuple[str, ...] | list[str] | None = None
+    ) -> None:
+        enabled = _bundle.normalize_components(components)
+        if "analog" not in enabled:
+            return
+        self.dev.shell("mkdir -p /data/local/tmp/odji")
         self.dev.shell(
             f"[ -f {DEVICE_ANALOG_HOME}/s2_sdr_daemon ] || exit 0; "
             f"cp {DEVICE_ANALOG_HOME}/die_probe /data/local/tmp/die_probe; "
@@ -349,10 +981,7 @@ class AnalogController:
 
     def undo_bundle(self) -> tuple[bool, str]:
         """Put the previous /data files and boot hook back."""
-        ok, msg = _bundle.undo_swap(self.dev)
-        if ok:
-            self._sync_runtime_copies()
-        return ok, msg
+        return _bundle.undo_swap(self.dev)
 
     def inspect(self) -> Installed:
         """Compare the installed files with this app's. Raises if the goggles can't be read."""
@@ -363,10 +992,22 @@ class AnalogController:
 
     def undo_unfinished_install(self) -> tuple[bool, str]:
         """Undo an install that was cut off, or tidy up one that only missed its last step."""
-        r = self.dev.shell(f"[ -e {_bundle.PREV_DIR} ] && echo CUT=1; true")
-        if r.returncode:
-            return False, f"Could not look for an unfinished install: {(r.stderr or r.stdout or '').strip()}"
-        cut, phase = "CUT=1" in (r.stdout or ""), self._pending_menu_transaction()
+        probe = self.dev.shell(
+            "{ [ -e " + _bundle.PREV_DIR + " ] || "
+            f"[ -e {_bundle.UNINSTALL_STAGE_DIR} ] || [ -e {_bundle.UNINSTALL_PREV_DIR} ]; }} "
+            "&& echo STATE=1; "
+            f"[ -e {MENU_VERIFIED_MARK} ] && echo STATE=1; "
+            "cd /vendor 2>/dev/null || exit 0; "
+            'for f in .odji_prev_* .odji_absent_* .odji_stage_* '
+            + _bundle.VENDOR_PLAN_NAME
+            + '; do [ ! -e "$f" ] || { echo STATE=1; break; }; done; true'
+        )
+        if probe.returncode:
+            return False, f"Could not look for an unfinished operation: {(probe.stderr or probe.stdout or '').strip()}"
+        if "STATE=1" not in (probe.stdout or ""):
+            return True, ""
+
+        phase = self._pending_menu_transaction()
         if phase is not None:
             # /vendor first: both halves have to end up with the same version.
             ok, msg = self.menu_preflight(check_backup=False)
@@ -374,10 +1015,14 @@ class AnalogController:
                 ok, msg = self._recover_menu_transaction()
             if not ok:
                 return False, msg
+        ok, msg = self._recover_uninstall_backup(phase=phase)
+        if not ok:
+            return False, msg or "Could not recover an unfinished uninstall."
+        pending_after = self.inspect()
+        cut = any(pending_after.pending_for(component) for component in pending_after.components)
         if not cut:
             return True, ""
-        found = self.inspect()
-        if phase != "rollback" and found.data == "same" and found.menu in ("same", "none"):
+        if phase != "rollback" and pending_after.data == "same" and pending_after.menu in ("same", "none"):
             _bundle.finish_swap(self.dev)
             return True, "Finished an earlier install."
         self.on_log("An earlier install was cut off; putting the previous files back first...")
@@ -394,11 +1039,16 @@ class AnalogController:
         )
         self.dev.shell("setprop dji.glasses_service 0")
         for _ in range(25):
-            if self.dev.shell("getprop init.svc.dji_glasses").stdout.strip() == "stopped":
-                break
+            prop = self.dev.shell("getprop init.svc.dji_glasses").stdout.strip()
+            sockets = self.dev.shell("grep -c 0x1c00 /proc/net/unix 2>/dev/null").stdout.strip()
+            if prop == "stopped" and sockets == "0":
+                return
             time.sleep(0.2)
         # su cannot see dji_services/start_dji_system processes (hidepid=2).
         # Old helpers and supervisors also retire once their pid file is gone.
+        # Only use the USB helper when the stock process actually outlived
+        # init's clean stop; restarting ADB here can drop the session during a
+        # /vendor transaction.
         self.dev.run_in_dji_services(
             "pkill -f '[n]3_menu_supervisor.sh' 2>/dev/null; "
             "pkill -x dji_glasses 2>/dev/null; killall dji_glasses 2>/dev/null"
@@ -486,7 +1136,9 @@ class AnalogController:
     def _pending_menu_transaction(self) -> str | None:
         """Return "finish", "rollback" or None for leftovers of an interrupted /vendor transaction."""
         r = self.dev.shell(
-            "cd /vendor || exit 1; for f in .odji_prev_* .odji_absent_* .odji_stage_*; do "
+            "cd /vendor || exit 1; for f in .odji_prev_* .odji_absent_* .odji_stage_* "
+            + _bundle.VENDOR_PLAN_NAME
+            + "; do "
             '[ -e "$f" ] && { echo TXN_PENDING; break; }; done; '
             f"[ -e {MENU_VERIFIED_MARK} ] && echo TXN_VERIFIED; true"
         )
@@ -499,9 +1151,27 @@ class AnalogController:
             return None
         return "finish" if "TXN_VERIFIED" in out else "rollback"
 
-    def _stage_commit_script(self, remove: bool) -> bool:
+    def _stage_commit_script(
+        self,
+        remove: bool,
+        components: str | tuple[str, ...] | list[str] | None = None,
+        *,
+        active_components: str | tuple[str, ...] | list[str] | None = None,
+        added_components: str | tuple[str, ...] | list[str] | None = None,
+        removed_components: str | tuple[str, ...] | list[str] | None = None,
+        stamp_text: str | None = None,
+    ) -> bool:
         stage = self.dev.shell(
-            f"cat > {MENU_COMMIT_SCRIPT} << 'EOF'\n" + _menu_transaction(remove) +
+            f"cat > {MENU_COMMIT_SCRIPT} << 'EOF'\n"
+            + _menu_transaction(
+                remove,
+                components,
+                active_components=active_components,
+                added_components=added_components,
+                removed_components=removed_components,
+                stamp_text=stamp_text,
+            )
+            +
             f"EOF\nchmod 700 {MENU_COMMIT_SCRIPT}"
         )
         return stage.returncode == 0
@@ -517,7 +1187,37 @@ class AnalogController:
         if phase is None:
             return True, ""
         self.on_log(f"Found an interrupted /vendor menu transaction; running {phase}...")
-        if not self._stage_commit_script(remove=True):
+        plan = self.dev.shell(f"sed 's/^/P /' /vendor/{_bundle.VENDOR_PLAN_NAME} 2>/dev/null")
+        plan_text = plan.stdout or ""
+        plan_values = dict(
+            line[2:].split("=", 1)
+            for line in plan_text.splitlines()
+            if line.startswith("P ") and "=" in line
+        )
+        if plan_values:
+            active = _bundle.normalize_components(
+                tuple(name for name in plan_values.get("active", "").split(",") if name)
+            )
+            added = _bundle.normalize_components(
+                tuple(name for name in plan_values.get("added", "").split(",") if name)
+            )
+            removed = _bundle.normalize_components(
+                tuple(name for name in plan_values.get("removed", "").split(",") if name)
+            )
+            staged = self._stage_commit_script(
+                remove=bool(removed),
+                components=active,
+                active_components=active,
+                added_components=added,
+                removed_components=removed,
+            )
+        else:
+            # A transaction from before component plans existed always carried
+            # every menu file together.
+            staged = self._stage_commit_script(
+                remove=True, components=("analog", "digital")
+            )
+        if not staged:
             return False, "Failed staging the menu recovery script."
         if phase == "rollback":
             # The old files come back under their live names; keep no UI mapped to them.
@@ -568,7 +1268,29 @@ class AnalogController:
         idle = self.dev.shell(MENU_IDLE_CHECK)
         return not idle.returncode and idle.stdout.strip() == "IDLE"
 
-    def _change_menu(self, remove: bool) -> tuple[bool, str]:
+    def _change_menu(
+        self,
+        remove: bool,
+        components: str | tuple[str, ...] | list[str] | None = None,
+        *,
+        active_components: str | tuple[str, ...] | list[str] | None = None,
+        added_components: str | tuple[str, ...] | list[str] | None = None,
+        removed_components: str | tuple[str, ...] | list[str] | None = None,
+        stamp_text: str | None = None,
+    ) -> tuple[bool, str]:
+        plan = self._menu_plan
+        selected = _bundle.normalize_components(components)
+        if plan is not None and plan[0] == remove:
+            active_components = plan[2]
+            added_components = plan[3]
+            removed_components = plan[4]
+            if stamp_text is None:
+                stamp_text = plan[5]
+        active = (
+            _bundle.normalize_components(active_components)
+            if active_components is not None
+            else (() if remove else selected)
+        )
         ok, msg = self.menu_preflight(remove)
         if not ok:
             return False, msg
@@ -578,7 +1300,14 @@ class AnalogController:
             recovered, recover_msg = False, str(exc)
         if not recovered:
             return False, recover_msg
-        if not self._stage_commit_script(remove):
+        if not self._stage_commit_script(
+            remove,
+            selected,
+            active_components=active,
+            added_components=added_components,
+            removed_components=removed_components,
+            stamp_text=stamp_text,
+        ):
             return False, "Failed staging menu transaction."
         self.dev.shell(f"rm -f {MENU_VERIFIED_MARK}")
         applied = verified = success = False
@@ -599,20 +1328,82 @@ class AnalogController:
                 if pending.returncode or pending.stdout.strip() != "CLEAR":
                     detail += " Rollback incomplete; it will be retried before the next menu change."
                 raise RuntimeError(detail)
-            paths = " ".join(f"/vendor/{n}" for n in MENU_FILES.values())
             if remove:
+                removed = (
+                    _bundle.normalize_components(removed_components)
+                    if removed_components is not None
+                    else (selected if active_components is None else selected)
+                )
+                gone = [
+                    dst
+                    for name in removed
+                    for dst in _bundle.VENDOR_BY_COMPONENT[name].values()
+                ]
+                if not active:
+                    gone.extend(
+                        dst
+                        for group in (_bundle.VENDOR_BY_COMPONENT["common"],)
+                        for dst in group.values()
+                    )
+                paths = " ".join(f"/vendor/{n}" for n in gone if n)
                 check = self.dev.shell(f'for f in {paths}; do [ ! -e "$f" ] || exit 1; done; echo GONE')
                 if check.returncode or check.stdout.strip() != "GONE":
                     raise RuntimeError("Menu removal verification failed.")
-                ok, msg = self.dev.restore_stock_ui()
-                if not ok:
-                    raise RuntimeError(msg)
+                stamp_check = self.dev.shell(
+                    f'if [ -e /vendor/{VENDOR_STAMP_NAME} ]; then '
+                    f'sha256sum /vendor/{VENDOR_STAMP_NAME}; else echo GONE; fi'
+                )
+                stamp_got = (stamp_check.stdout or "").split()[:1]
+                if stamp_got == ["GONE"]:
+                    stamp_got = []
+                if active:
+                    expected_stamp = stamp_text or self._planned_common_stamp(
+                        active, bump=tuple(removed) if removed else ()
+                    )
+                    stamp_want = hashlib.sha256(
+                        (
+                            expected_stamp
+                            if expected_stamp.endswith("\n")
+                            else expected_stamp + "\n"
+                        ).encode("ascii")
+                    ).hexdigest()
+                    if stamp_got != [stamp_want]:
+                        raise RuntimeError("Remaining menu stamp verification failed.")
+                elif stamp_got:
+                    raise RuntimeError("Menu stamp was not removed.")
+                if not active:
+                    ok, msg = self.dev.restore_stock_ui()
+                    if not ok:
+                        raise RuntimeError(msg)
             else:
+                added = (
+                    _bundle.normalize_components(added_components)
+                    if added_components is not None
+                    else active
+                )
+                vendor = _bundle.vendor_for(added)
+                vendor_targets = (*vendor.values(), VENDOR_STAMP_NAME)
+                paths = " ".join(f"/vendor/{n}" for n in vendor_targets)
                 check = self.dev.shell(f"sha256sum {paths}")
                 expected = [
                     [hashlib.sha256((bundled_analog_dir() / src).read_bytes()).hexdigest(), f"/vendor/{dst}"]
-                    for src, dst in MENU_FILES.items()
+                    for src, dst in vendor.items()
                 ]
+                expected.append([
+                    hashlib.sha256(
+                        (
+                            (
+                                stamp_text
+                                or self._planned_common_stamp(
+                                    active, bump=tuple(added)
+                                )
+                            )
+                            .removesuffix("\n")
+                            + "\n"
+                        ).encode("ascii")
+                    ).hexdigest(),
+                    f"/vendor/{VENDOR_STAMP_NAME}",
+                ])
                 if check.returncode or [line.split() for line in check.stdout.splitlines()] != expected:
                     raise RuntimeError("Menu SHA-256 verification failed.")
                 self._start_single_menu_ui()
@@ -643,7 +1434,37 @@ class AnalogController:
             self.dev.shell(f"rm -f {MENU_COMMIT_SCRIPT} /data/dji/.n3_menu_stage")
         if error or not success:
             return False, error or "Menu change failed."
-        return True, "Removed Analog menu and restored stock UI." if remove else "Native Settings > Analog menu installed."
+        if remove and not active:
+            return True, "Removed Analog menu and restored stock UI."
+        if remove:
+            whose = " + ".join(name.title() for name in removed)
+            return True, f"Removed {whose} from the /vendor menu; the remaining feature was kept."
+        return True, "Native Settings > Analog menu installed."
+
+    def _change_menu_for(
+        self,
+        remove: bool,
+        components: str | tuple[str, ...] | list[str] | None,
+        *,
+        active: str | tuple[str, ...] | list[str] | None = None,
+        added: tuple[str, ...],
+        removed: tuple[str, ...],
+        stamp_text: str | None = None,
+    ) -> tuple[bool, str]:
+        """Use a component-specific plan while keeping the two-argument hook for tests."""
+        previous = self._menu_plan
+        self._menu_plan = (
+            remove,
+            _bundle.normalize_components(components),
+            _bundle.normalize_components(active) if active is not None else (),
+            _bundle.normalize_components(added),
+            _bundle.normalize_components(removed),
+            stamp_text,
+        )
+        try:
+            return self._change_menu(remove, components)
+        finally:
+            self._menu_plan = previous
 
     def _menu_ui_counts(self) -> tuple[int, int, int]:
         """Return (0x1c00 sockets, 'N3 guard ready' lines, 'initialized cleanly' lines)."""
@@ -698,12 +1519,19 @@ class AnalogController:
         if counts != (1, 1, 1):
             raise RuntimeError(f"More than one menu UI instance detected (sockets, guards, inits = {counts}).")
 
-    def install_native_menu(self) -> tuple[bool, str]:
-        """Install or update the Analog files and the goggles menu together, or change neither."""
+    def install_native_menu(
+        self, components: str | tuple[str, ...] | list[str] | None = None
+    ) -> tuple[bool, str]:
+        """Install the selected features and the goggles menu together, or change neither."""
+        enabled = _bundle.normalize_components(components)
+        if not enabled:
+            return False, "Choose Analog or Digital."
         ok, msg = self.validate_menu_binaries()
         if not ok:
             return False, msg
         ok, msg = verify_analog_bundle()
+        if not ok:
+            return False, msg
         if ok:
             ok, msg = self._ensure_adb()
         if ok:
@@ -711,31 +1539,83 @@ class AnalogController:
         if ok:
             ok, msg = self.undo_unfinished_install()
         if ok:
-            ok, msg = _bundle.stage_bundle(self.dev)
+            active = self._active_components(enabled)
+        gs_key: bytes | None = None
+        if ok and "digital" in enabled:
+            try:
+                gs_key = self._configured_gs_key()
+            except ValueError as exc:
+                ok, msg = False, str(exc)
         if ok:
-            ok, msg = _bundle.verify_stage(self.dev)
-        return self.switch_version() if ok else (False, msg)
+            ok, msg = _bundle.stage_bundle(
+                self.dev,
+                components=enabled,
+                active_components=active,
+                gs_key=gs_key,
+                installed_hashes=self._vendor_hashes(active),
+                installed_versions=self._installed_versions(),
+            )
+        if ok:
+            ok, msg = _bundle.verify_stage(
+                    self.dev,
+                    components=enabled,
+                    active_components=active,
+                    gs_key=gs_key,
+                    installed_hashes=self._vendor_hashes(active),
+                    installed_versions=self._installed_versions(),
+            )
+        return (
+            self.switch_version(components=enabled, active_components=active)
+            if ok else (False, msg)
+        )
 
     def validate_menu_binaries(self) -> tuple[bool, str]:
         from .elf_validate import validate_executable, validate_library
 
         try:
             for asset in MENU_BINARIES:
-                validator = validate_library if asset.endswith(".so") else validate_executable
-                validator(bundled_analog_dir() / asset)
+                path = bundled_analog_dir() / asset
+                if asset == "odji_libsodium.so":
+                    validate_library(path, require_entry=False)
+                elif asset.endswith(".so"):
+                    validate_library(path)
+                else:
+                    validate_executable(path)
         except Exception as exc:
             return False, f"ELF64 validation failed before /vendor write: {exc}"
         return True, ""
 
-    def switch_version(self) -> tuple[bool, str]:
+    def switch_version(
+        self,
+        components: str | tuple[str, ...] | list[str] | None = None,
+        *,
+        active_components: str | tuple[str, ...] | list[str] | None = None,
+        installed_hashes: dict[str, str] | None = None,
+        installed_versions: dict[str, str] | None = None,
+    ) -> tuple[bool, str]:
         """Swap the staged files in and install the menu. Undo both if either fails."""
-        ok, msg = self.swap_bundle()
+        enabled = _bundle.normalize_components(components)
+        active = enabled if active_components is None else _bundle.normalize_components(active_components)
+        ok, msg = self.swap_bundle(
+            components=enabled, active_components=active
+        )
         if not ok:
             return False, msg
         try:
             # The goggles leave this behind when they switch the Analog page off after quick restarts.
             self.dev.shell("rm -f /data/local/tmp/odji/no_menu", timeout=8.0)
-            ok, msg = self._change_menu(False)
+            ok, msg = self._change_menu_for(
+                False,
+                active,
+                active=active,
+                added=enabled,
+                removed=(),
+                stamp_text=self._planned_common_stamp(
+                    active,
+                    bump=enabled,
+                    installed_hashes=installed_hashes,
+                ),
+            )
         except Exception as exc:
             ok, msg = False, str(exc) or type(exc).__name__
         if ok:
@@ -758,20 +1638,31 @@ class AnalogController:
 
     def remove_native_menu(self) -> tuple[bool, str]:
         ok, msg = self._ensure_adb()
-        return self._change_menu(True) if ok else (False, msg)
+        return (
+            self._change_menu_for(
+                True,
+                ("analog", "digital"),
+                active=(),
+                added=(),
+                removed=("analog", "digital"),
+            )
+            if ok else (False, msg)
+        )
 
     def uninstall_bundle(self) -> tuple[bool, str]:
         adb_ok, adb_msg = self._ensure_adb()
         if not adb_ok:
             return False, adb_msg
-        self.on_log("Stopping analog & removing /data/dji/analog/...")
+        self.on_log("Stopping Analog & removing installed feature files...")
         stop_ok, stop_msg = self.stop_analog()
         if not stop_ok:
             return False, f"Failed stopping Analog / restoring stock UI before uninstall: {stop_msg}"
         r = self.dev.shell(
-            f"rm -rf {DEVICE_ANALOG_HOME} {_bundle.PREV_DIR} {_bundle.STAGE_DIR} /data/dji/on_boot.sh "
+            f"rm -rf {DEVICE_ANALOG_HOME} {DEVICE_DIGITAL_HOME} {DEVICE_COMMON_HOME} "
+            f"{_bundle.PREV_DIR} {_bundle.STAGE_DIR} /data/dji/on_boot.sh "
             "/data/local/tmp/die_probe /data/local/tmp/s2_usb3_ctl "
-            "/data/local/tmp/odji/s2_* /data/local/tmp/odji/n3_analog_disp "
+            "/data/local/tmp/odji/s2_* /data/local/tmp/odji/n3_analog_disp /data/local/tmp/odji/openipc* "
+            "/data/local/tmp/odji/digital "
             "/data/local/tmp/odji/analog.* /data/local/tmp/odji/sdr-shm.bin"
         )
         if r.returncode != 0:
@@ -799,6 +1690,10 @@ class AnalogController:
             "|| /data/dji/analog/s2_usb3_ctl ping >/dev/null 2>&1 "
             "|| /data/local/tmp/s2_usb3_ctl ping >/dev/null 2>&1) && echo RUN=1 || echo RUN=0; "
             "pgrep -f '[n]3_video0_rx' >/dev/null 2>&1 && echo V0=1 || echo V0=0; "
+            "{ pgrep -x n3_openipc_rx >/dev/null 2>&1 || pgrep -x odji_n3_openipc >/dev/null 2>&1 || "
+            "pgrep -x n3_wifilink_dis >/dev/null 2>&1 || pgrep -x odji_n3_wifilin >/dev/null 2>&1; } "
+            "&& echo OPENIPC=1 || echo OPENIPC=0; "
+            "[ -e /data/local/tmp/odji/digital/openipc-on ] && echo OPENIPC=1; "
             "pgrep -f '[n]3_menu_supervisor.sh' >/dev/null 2>&1 && echo SUP=1 || echo SUP=0",
             timeout=12.0,
         )
@@ -808,7 +1703,8 @@ class AnalogController:
             + " ".join(f"/vendor/{n}" for n in MENU_FILES.values() if n != "mod_n3_menu.so")
             + ' /vendor/.odji_stage_* /vendor/.odji_prev_* /vendor/.odji_absent_*; do [ ! -e "$f" ] || echo ODJI_V=1; done; '
             "[ -e /vendor/mod_pc_display_exp.so ] && echo EXP=1 || echo EXP=0; "
-            "([ -d /data/dji/analog ] || [ -f /data/dji/on_boot.sh ] || [ -f /data/dji/.n3_menu_commit.sh ] "
+            "([ -d /data/dji/analog ] || [ -d /data/dji/digital ] || [ -d /data/dji/common ] "
+            "|| [ -f /data/dji/on_boot.sh ] || [ -f /data/dji/.n3_menu_commit.sh ] "
             "|| [ -f /data/dji/.n3_menu_stage ] || [ -f /data/dji/glasses_menu.log ] "
             f"|| [ -e {_bundle.PREV_DIR} ] || [ -e {_bundle.STAGE_DIR} ]) && echo BUNDLE=1 || echo BUNDLE=0; "
             "([ -d /data/local/tmp/odji ] || [ -e /data/local/tmp/die_probe ] || [ -e /data/local/tmp/s2_usb3_ctl ] "
@@ -824,6 +1720,7 @@ class AnalogController:
         out = (running.stdout or "") + (probe.stdout or "")
         has_run = "RUN=1" in out
         has_v0 = "V0=1" in out
+        has_openipc = "OPENIPC=1" in out
         has_sup = "SUP=1" in out
         has_menu = ("MENU=1" in out) or ("ODJI_V=1" in out)
         has_exp = "EXP=1" in out
@@ -868,6 +1765,33 @@ class AnalogController:
                 )
             removed.append("Active PC VIDEO0 receiver stopped")
 
+        if has_openipc:
+            self.on_log("Active External OpenIPC session detected — stopping before uninstall...")
+            self.dev.shell(
+                "mkdir -p /data/local/tmp/odji /data/local/tmp/odji/digital 2>/dev/null; "
+                ": > /data/local/tmp/odji/openipc_stop; "
+                ": > /data/local/tmp/odji/digital/openipc_stop; "
+                "p=$(cat /data/local/tmp/odji/openipc_rx.pid 2>/dev/null); [ -z \"$p\" ] || kill \"$p\" 2>/dev/null; "
+                "p=$(cat /data/local/tmp/odji/openipc_wfb.pid 2>/dev/null); [ -z \"$p\" ] || kill \"$p\" 2>/dev/null; "
+                "p=$(cat /data/local/tmp/odji/digital/openipc_rx.pid 2>/dev/null); [ -z \"$p\" ] || kill \"$p\" 2>/dev/null; "
+                "p=$(cat /data/local/tmp/odji/digital/openipc_wfb.pid 2>/dev/null); [ -z \"$p\" ] || kill \"$p\" 2>/dev/null; true",
+                timeout=8.0,
+            )
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                chk = self.dev.shell(
+                    "{ pgrep -x n3_openipc_rx >/dev/null 2>&1 || pgrep -x odji_n3_openipc >/dev/null 2>&1 || "
+                    "pgrep -x n3_wifilink_dis >/dev/null 2>&1 || pgrep -x odji_n3_wifilin >/dev/null 2>&1; } "
+                    "&& echo ACTIVE || echo STOPPED",
+                    timeout=4.0,
+                )
+                if "ACTIVE" not in (chk.stdout or ""):
+                    break
+                time.sleep(0.2)
+            else:
+                return False, "Safety abort: could not stop the External OpenIPC session before removing files."
+            removed.append("Active External OpenIPC session stopped")
+
         if has_menu:
             self.on_log("Removing native Settings > Analog menu (/vendor/mod_n3_menu.so + /vendor/odji_*)...")
             ok_m, msg_m = self.remove_native_menu()
@@ -905,11 +1829,16 @@ class AnalogController:
                 errors.append(f"Remove Persistent Root: {msg_p}")
 
         if has_bundle or has_scratch or has_persist or has_menu or has_exp or has_sup:
-            self.on_log("Removing /data/dji/analog/, /data/dji/on_boot.sh, and scratch files...")
+            self.on_log("Removing installed feature files, boot hook and scratch files...")
             r_rm = self.dev.shell(
                 "pkill -f '[n]3_menu_supervisor.sh' 2>/dev/null || true; "
                 "pkill -f '[n]3_video0_rx' 2>/dev/null || true; "
-                f"rm -rf {DEVICE_ANALOG_HOME} /data/dji/on_boot.sh /data/dji/glasses_menu.log "
+                "pkill -x n3_openipc_rx 2>/dev/null || true; "
+                "pkill -x odji_n3_openipc 2>/dev/null || true; "
+                "pkill -x n3_wifilink_dis 2>/dev/null || true; "
+                "pkill -x odji_n3_wifilin 2>/dev/null || true; "
+                f"rm -rf {DEVICE_ANALOG_HOME} {DEVICE_DIGITAL_HOME} {DEVICE_COMMON_HOME} "
+                "/data/dji/on_boot.sh /data/dji/glasses_menu.log "
                 "/data/dji/.n3_menu_stage /data/dji/.n3_menu_commit.sh "
                 f"{MENU_VERIFIED_MARK} {VENDOR_GUARD_SCRIPT} {_bundle.PREV_DIR} {_bundle.STAGE_DIR} "
                 "/data/local/tmp/die_probe /data/local/tmp/s2_usb3_ctl "
@@ -923,7 +1852,7 @@ class AnalogController:
             )
             if r_rm.returncode == 0:
                 if has_bundle:
-                    removed.append("Analog bundle & boot hook (/data/dji/analog, /data/dji/on_boot.sh)")
+                    removed.append("Feature files & boot hook (/data/dji, /data/dji/on_boot.sh)")
                 if has_scratch:
                     removed.append("Temporary runtime files (/data/local/tmp/odji)")
             else:

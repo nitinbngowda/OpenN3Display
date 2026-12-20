@@ -332,15 +332,24 @@ def test_menu_transaction_reverts_partial_and_failed_verification(tmp_path: Path
     vendor = tmp_path / "vendor"
     bundle = tmp_path / "bundle"
     vendor.mkdir()
-    bundle.mkdir()
+    for component in ("common", "analog", "digital"):
+        (bundle / component).mkdir(parents=True)
     original = {"mod_n3_menu.so": b"old", "odji_die_probe": b"old probe", "unrelated": b"keep"}
     for name, data in original.items():
         (vendor / name).write_bytes(data)
-    for name in MENU_FILES:
-        shutil.copyfile(bundled_analog_dir() / name, bundle / name)
+    from openn3display import bundle as _bundle
+    for src in (*MENU_FILES, _bundle.STAMP_NAME):
+        component = "common" if src in ("mod_n3_menu.so", _bundle.STAMP_NAME) else _bundle.vendor_source_component(src)
+        shutil.copyfile(bundled_analog_dir() / src, bundle / component / src)
 
     def invoke(phase, remove=False, interrupt=False):
-        script = _menu_transaction(remove).replace("cd /vendor", "cd vendor").replace("/data/dji/analog", "../bundle")
+        script = (
+            _menu_transaction(remove)
+            .replace("cd /vendor", "cd vendor")
+            .replace("/data/dji/common", "../bundle/common")
+            .replace("/data/dji/analog", "../bundle/analog")
+            .replace("/data/dji/digital", "../bundle/digital")
+        )
         if interrupt:
             script = script.replace('    mv ".odji_stage_$name"', '    [ "$name" != odji_s2_sdr_daemon ] || exit 1\n    mv ".odji_stage_$name"')
         return subprocess.run([_posix_shell(), "-s", "--", phase], input=script.encode(), cwd=tmp_path, timeout=30).returncode
@@ -350,10 +359,10 @@ def test_menu_transaction_reverts_partial_and_failed_verification(tmp_path: Path
 
     assert invoke("apply", interrupt=True)
     assert contents() == original
-    (bundle / "die_probe").write_bytes(b"damaged")
+    (bundle / "analog" / "die_probe").write_bytes(b"damaged")
     assert invoke("apply")
     assert contents() == original
-    shutil.copyfile(bundled_analog_dir() / "die_probe", bundle / "die_probe")
+    shutil.copyfile(bundled_analog_dir() / "die_probe", bundle / "analog" / "die_probe")
     assert not invoke("apply")
     assert invoke("apply")  # Never overwrite a rollback in progress.
     assert not invoke("rollback")
@@ -361,7 +370,14 @@ def test_menu_transaction_reverts_partial_and_failed_verification(tmp_path: Path
     assert not invoke("apply")
     assert not invoke("finish")
     installed = contents()
-    assert installed == {"unrelated": b"keep", **{v: (bundle / k).read_bytes() for k, v in MENU_FILES.items()}}
+    expected = {"unrelated": b"keep"}
+    for src, dst in MENU_FILES.items():
+        if src == _bundle.STAMP_NAME:
+            component = "common"
+        else:
+            component = _bundle.vendor_source_component(src)
+        expected[dst] = (bundle / component / src).read_bytes()
+    assert installed == expected
     assert not invoke("apply", remove=True)
     assert not invoke("rollback", remove=True)
     assert contents() == installed

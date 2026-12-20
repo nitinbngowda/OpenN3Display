@@ -27,6 +27,7 @@ import pytest
 from openn3display import analog as analog_mod
 from openn3display.analog import (
     ANALOG_FILES,
+    BUNDLE_FILES,
     MENU_BINARIES,
     MENU_FILES,
     STAMP_NAME,
@@ -469,7 +470,7 @@ def test_launcher_checks_stamp_once_per_session_start_and_reports_it() -> None:
     assert 'echo "vendor_stamp=$(vendor_stamp_state)"' in status[:status.index(";;")]
     # The /vendor and /data stamp names match the Python transaction.
     assert f'VENDOR_STAMP="/vendor/{VENDOR_STAMP_NAME}"' in launcher
-    assert f'DATA_STAMP="$ANALOG_HOME/{STAMP_NAME}"' in launcher
+    assert f'DATA_STAMP="$COMMON_HOME/{STAMP_NAME}"' in launcher
     names = re.search(r'^STAMPED_BINS="([^"]+)"$', launcher, re.M)
     assert names and names.group(1).split() == sorted(MENU_BINARIES)
 
@@ -486,7 +487,7 @@ def test_shipped_stamp_describes_the_bundled_binaries() -> None:
     assert lines[0] == "format=1" and re.fullmatch(r"set=[0-9a-f]{64}", lines[1])
     assert [ln.split("=")[0] for ln in lines[2:]] == sorted(MENU_BINARIES)
     assert hashlib.sha256("".join(ln + "\n" for ln in lines[2:]).encode()).hexdigest() == lines[1][4:]
-    assert STAMP_NAME in ANALOG_FILES and MENU_FILES[STAMP_NAME] == VENDOR_STAMP_NAME
+    assert STAMP_NAME in BUNDLE_FILES and MENU_FILES[STAMP_NAME] == VENDOR_STAMP_NAME
     assert set(MENU_BINARIES).issubset(MENU_FILES)
 
 
@@ -533,19 +534,35 @@ def test_build_userspace_regenerates_the_stamp() -> None:
 def test_install_bundle_puts_the_stamp_in_place(ctl: AnalogController, goggles: Any) -> None:
     ok, msg = ctl.install_bundle(enable_boot_sync=False)
     assert ok, msg
-    installed = goggles.path(f"/data/dji/analog/{STAMP_NAME}").read_bytes()
+    installed = goggles.path(f"/data/dji/common/{STAMP_NAME}").read_bytes()
     assert installed == (bundled_analog_dir() / STAMP_NAME).read_bytes()
 
 
 def _vendor_txn(tmp_path: Path) -> tuple[Path, Path, Any]:
     vendor, bundle = tmp_path / "vendor", tmp_path / "bundle"
     vendor.mkdir()
-    bundle.mkdir()
-    for name in MENU_FILES:
-        shutil.copyfile(bundled_analog_dir() / name, bundle / name)
+    for component in ("common", "analog", "digital"):
+        (bundle / component).mkdir(parents=True)
+    from openn3display import bundle as _bundle
+    for src in (*MENU_FILES, STAMP_NAME):
+        component = "common" if src in (STAMP_NAME, "mod_n3_menu.so") else _bundle.vendor_source_component(src)
+        shutil.copyfile(bundled_analog_dir() / src, bundle / component / src)
 
-    def invoke(phase: str, remove: bool = False, break_at: str | None = None) -> int:
-        script = _menu_transaction(remove).replace("cd /vendor", "cd vendor").replace("/data/dji/analog", "../bundle")
+    def invoke(
+        phase: str, remove: bool = False, break_at: str | None = None, components: Any = None
+    ) -> int:
+        if components is not None and not remove:
+            from openn3display.bundle import component_stamp_text
+            (bundle / "common" / STAMP_NAME).write_text(
+                component_stamp_text(components), encoding="ascii"
+            )
+        script = (
+            _menu_transaction(remove, components)
+            .replace("cd /vendor", "cd vendor")
+            .replace("/data/dji/common", "../bundle/common")
+            .replace("/data/dji/analog", "../bundle/analog")
+            .replace("/data/dji/digital", "../bundle/digital")
+        )
         if break_at:
             script = script.replace('    mv ".odji_stage_$name"',
                                     f'    [ "$name" != {break_at} ] || exit 1\n    mv ".odji_stage_$name"')
@@ -565,14 +582,17 @@ def test_vendor_transaction_installs_verifies_and_removes_the_stamp(tmp_path: Pa
         return {f.name: f.read_bytes() for f in vendor.iterdir()}
 
     assert invoke("apply") == 0
-    assert (vendor / VENDOR_STAMP_NAME).read_bytes() == (bundle / STAMP_NAME).read_bytes()
+    assert (vendor / VENDOR_STAMP_NAME).read_bytes() == analog_stamp_text().encode()
     assert invoke("rollback") == 0  # unverified: back to the stampless legacy state
     assert contents() == legacy
-    # A damaged stamp fails the staged SHA-256 check before anything is renamed.
-    (bundle / STAMP_NAME).write_bytes(b"format=1\nset=0\n")
-    assert invoke("apply") != 0
+    # The transaction embeds the exact final stamp, so damaged /data metadata
+    # cannot make it describe the wrong binaries.
+    (bundle / "common" / STAMP_NAME).write_bytes(b"format=1\nset=0\n")
+    assert invoke("apply") == 0
+    assert (vendor / VENDOR_STAMP_NAME).read_bytes() == analog_stamp_text().encode()
+    assert invoke("rollback") == 0
     assert contents() == legacy
-    shutil.copyfile(bundled_analog_dir() / STAMP_NAME, bundle / STAMP_NAME)
+    shutil.copyfile(bundled_analog_dir() / STAMP_NAME, bundle / "common" / STAMP_NAME)
     # Interrupted after earlier renames: the rollback trap restores the legacy files.
     assert invoke("apply", break_at=VENDOR_STAMP_NAME) != 0
     assert contents() == legacy
@@ -598,6 +618,18 @@ def test_vendor_transaction_stamp_is_not_executable() -> None:
     assert f'[ "$(sha256sum {VENDOR_STAMP_NAME} | cut -d " " -f1)" = {digest} ] || exit 1' in script
 
 
+def test_vendor_transaction_for_one_feature_preserves_the_other(tmp_path: Path) -> None:
+    vendor, _bundle, invoke = _vendor_txn(tmp_path)
+    (vendor / "odji_die_probe").write_bytes(b"existing analog binary")
+    assert invoke("apply", components=("digital",)) == 0
+    assert (vendor / "odji_die_probe").read_bytes() == b"existing analog binary"
+    assert (vendor / "odji_n3_openipc_rx").is_file()
+    assert not (vendor / "odji_s2_sdr_daemon").exists()
+    stamp = (vendor / VENDOR_STAMP_NAME).read_text(encoding="ascii")
+    assert "mod_n3_menu.so=" in stamp and "n3_openipc_rx=" in stamp
+    assert "s2_sdr_daemon=" not in stamp
+
+
 def _change_ctl() -> tuple[Any, list[str]]:
     ctl = AnalogController(StreamConfig())
     commands: list[str] = []
@@ -606,6 +638,8 @@ def _change_ctl() -> tuple[Any, list[str]]:
         commands.append(cmd)
         if "echo IDLE" in cmd:
             return MagicMock(returncode=0, stdout="IDLE\n", stderr="")
+        if cmd.startswith(f"sha256sum /vendor/{VENDOR_STAMP_NAME}"):
+            return MagicMock(returncode=0, stdout="", stderr="")
         if cmd.startswith("sha256sum /vendor/"):
             lines = [
                 f"{hashlib.sha256((bundled_analog_dir() / s).read_bytes()).hexdigest()}  /vendor/{d}"
@@ -635,7 +669,10 @@ def test_menu_change_verifies_the_vendor_stamp(remove: bool) -> None:
         ok, msg = ctl._change_menu(remove)
     assert ok, msg
     marker = "echo GONE" if remove else "sha256sum /vendor/"
-    check = next(c for c in commands if marker in c)
+    check = next(
+        c for c in commands
+        if marker in c and f"/vendor/{VENDOR_STAMP_NAME}" in c
+    )
     assert f"/vendor/{VENDOR_STAMP_NAME}" in check
     staged = [c for c in commands if c.startswith(f"cat > {analog_mod.MENU_COMMIT_SCRIPT}")]
     assert staged and VENDOR_STAMP_NAME in staged[-1]
@@ -683,7 +720,8 @@ def test_uninstall_everything_sees_a_leftover_vendor_stamp() -> None:
 def test_install_native_menu_validates_only_the_binaries_as_elf(ctl: AnalogController) -> None:
     seen: list[str] = []
     with patch("openn3display.elf_validate.validate_executable", side_effect=lambda p: seen.append(Path(p).name)), \
-         patch("openn3display.elf_validate.validate_library", side_effect=lambda p: seen.append(Path(p).name)):
+         patch("openn3display.elf_validate.validate_library",
+               side_effect=lambda p, **kw: seen.append(Path(p).name)):
         ctl.menu_preflight = MagicMock(return_value=(True, ""))  # type: ignore[method-assign]
         ctl._change_menu = MagicMock(return_value=(True, "installed"))  # type: ignore[method-assign]
         ok, msg = ctl.install_native_menu()

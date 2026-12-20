@@ -43,9 +43,74 @@ class Goggles:
             return "repair"
         return "update" if state == "older" or self.persist == "older" else "current"
 
+    def component_state(self, component: str) -> str:
+        """The state of one feature, with compatibility for old combined readings."""
+        state = getattr(self.installed, component, "none")
+        if state == "none" and not self.installed.components and self.installed.data != "none":
+            return self.installed.data
+        return state
+
+    def component_menu_state(self, component: str) -> str:
+        """The /vendor state for one feature, never inferred from its sibling."""
+        return self.installed.component_menu_state(component)
+
+    def component_pending(self, component: str) -> bool:
+        """Whether this feature has an unfinished install, update or removal."""
+        return self.installed.pending_for(component)
+
+    def component_action(self, component: str) -> Action:
+        if self.component_pending(component):
+            return "repair"
+        state = self.component_state(component)
+        if self.installed.component_newer(component) or state == "newer":
+            return "newer"
+        if (
+            not self.installed.components
+            and self.component_state(component) != "none"
+            and self.installed.newer
+        ):
+            return "newer"
+        if state == "none":
+            return "install"
+        if state == "damaged":
+            return "repair"
+        menu = self.component_menu_state(component)
+        if menu == "none":
+            # Analog may deliberately run with files on this PC only. Digital
+            # has no such mode, so existing Digital files without their menu
+            # binary need a repair instead of being reported as current.
+            if component == "analog" and self.pc_only:
+                if self.persist == "off":
+                    return "repair"
+                if self.persist == "older":
+                    return "update"
+                return "current"
+            return "repair"
+        if menu == "damaged":
+            return "repair"
+        if menu == "older":
+            return "update"
+        if state == "older":
+            return "update"
+        if not self.component_pending(component):
+            if self.persist == "off":
+                return "repair"
+            if self.persist == "older":
+                return "update"
+        return "current"
+
+    @property
+    def components(self) -> tuple[str, ...]:
+        if self.installed.components:
+            return self.installed.components
+        return tuple(name for name in ("analog", "digital") if self.component_state(name) != "none")
+
     @property
     def pc_only(self) -> bool:
-        return self.installed.menu == "none" and self.installed.data in ("same", "older")
+        return (
+            self.installed.menu == "none"
+            and self.component_state("analog") in ("same", "older")
+        )
 
     @property
     def version(self) -> str:
@@ -66,27 +131,52 @@ class Step:
     detail: str
 
 
-def steps(g: Goggles, *, reinstall: bool = False) -> tuple[Step, ...]:
+def steps(
+    g: Goggles,
+    *,
+    components: str | tuple[str, ...] | list[str] | None = None,
+    reinstall: bool = False,
+) -> tuple[Step, ...]:
     """The steps an install, update or repair will take, in order."""
+    enabled = _bundle.normalize_components(components)
     out: list[Step] = []
-    first = g.installed.menu == "none" and g.installed.data == "none"
-    if reinstall or g.installed.state != "same" or g.installed.menu == "none":
+    first = all(g.component_state(name) == "none" for name in enabled)
+    need_files = (
+        reinstall
+        or any(
+            g.component_menu_state(name) not in ("same", "none")
+            for name in enabled
+        )
+        or any(g.component_pending(name) for name in enabled)
+        or any(g.component_state(name) != "same" for name in enabled)
+        or any(
+            g.component_menu_state(name) == "none"
+            and g.component_state(name) != "none"
+            and not (name == "analog" and g.pc_only)
+            for name in enabled
+        )
+    )
+    if need_files:
         out.append(Step("backup", "Back up your goggles", "Keeps a checked copy of their vendor files on this PC."))
         if first:
-            out.append(Step("copy", f"Copy Analog {__version__}", "The receiver, recorder and on-screen controls."))
+            label = "Digital" if enabled == ("digital",) else "Analog"
+            out.append(Step("copy", f"Copy {label} {__version__}", "The selected receiver and its controls."))
         else:
             out.append(Step("copy", "Copy the new files next to the old ones",
                             "The installed version stays as it is until the switch."))
         out.append(Step("check", "Check the new files", "Every file is compared with this app's copy."))
         if g.installed.menu == "none":
-            out.append(Step("switch", "Add Settings > Analog",
+            out.append(Step("switch", "Add the goggles Settings menu",
                             "A new page in the goggles' own menu. The menu restarts once."))
         else:
             out.append(Step("switch", f"Switch to {__version__}", "The goggles' menu restarts once."))
-    if g.persist == "off":
+    # Persistent Root is the shared boot path for either feature's goggles menu.
+    # Installing one feature must make that feature available again after a
+    # cold restart without asking the user to patch the device separately.
+    if enabled and g.persist == "off":
         out.append(Step("persist", "Install Persistent Root",
-                        "Keeps ADB on after a restart, so Analog can start with the goggles."))
-    elif g.persist == "older":
+                        "Keeps ADB and the goggles menu available after a restart."))
+    elif enabled and g.persist == "older":
         out.append(Step("persist", "Update Persistent Root", "Its start-up script has changed."))
     return tuple(out)
 
@@ -113,6 +203,11 @@ class Installer:
         self.analog = AnalogController(cfg, on_log=on_log)
         self.dev = self.analog.dev
         self.on_step = on_step or (lambda *_: None)
+        self._gs_key: bytes | None = None
+        self._components: tuple[str, ...] = ("analog",)
+        self._active_components: tuple[str, ...] = ("analog",)
+        self._installed_hashes: dict[str, str] = {}
+        self._installed_versions: dict[str, str] = {}
 
     def read(self) -> Goggles:
         """Read everything the app needs to know. Needs ADB; raises RuntimeError without it."""
@@ -138,14 +233,45 @@ class Installer:
             return False, "This PC needs the USB driver before the goggles' menu can be changed."
         return self.analog.menu_preflight(check_backup=False)
 
-    def run(self, *, reinstall: bool = False) -> Outcome:
+    def run(
+        self,
+        *,
+        components: str | tuple[str, ...] | list[str] | None = None,
+        reinstall: bool = False,
+    ) -> Outcome:
         try:
             g = self.read()
         except Exception as exc:
             return Outcome(False, str(exc))
-        if g.action == "newer":
-            return Outcome(False, "The goggles have a newer version than this app. Get the newest app first.")
-        todo = steps(g, reinstall=reinstall)
+        requested = _bundle.normalize_components(components)
+        if not requested:
+            return Outcome(False, "Choose Analog or Digital.")
+        newer = [
+            name for name in requested
+            if g.installed.component_newer(name)
+            or g.component_state(name) == "newer"
+        ]
+        if newer:
+            return Outcome(
+                False,
+                "The goggles have a newer version of "
+                + " and ".join(name.title() for name in newer)
+                + " than this app. Get the newest app first.",
+            )
+        # Only files for the requested component are staged and swapped. Existing
+        # components participate in metadata and the final vendor stamp, but
+        # their files are never included in this transaction.
+        active_set = set(g.components) | set(requested)
+        active = tuple(name for name in ("analog", "digital") if name in active_set)
+        self._components = requested
+        self._active_components = active
+        self._installed_hashes = self.analog._vendor_hashes(active)
+        self._installed_versions = self.analog._installed_versions()
+        try:
+            self._gs_key = self.analog._configured_gs_key() if "digital" in requested else None
+        except ValueError as exc:
+            return Outcome(False, str(exc))
+        todo = steps(g, components=requested, reinstall=reinstall)
         if not todo:
             return Outcome(True, "Already up to date.")
         try:
@@ -153,7 +279,7 @@ class Installer:
         except Exception as exc:
             ok, msg = False, str(exc)
         if not ok:
-            return Outcome(False, msg, undo_pending=g.installed.interrupted)
+            return Outcome(False, msg, undo_pending=self._pending_for(g, requested))
 
         changed = False
         for step in todo:
@@ -174,11 +300,33 @@ class Installer:
             return self._backup(g)
         if key == "copy":
             ok, msg = self.analog.undo_unfinished_install()
-            return _bundle.stage_bundle(self.dev) if ok else (False, msg)
+            return (
+                _bundle.stage_bundle(
+                    self.dev,
+                    components=self._components,
+                    active_components=self._active_components,
+                    gs_key=self._gs_key,
+                    installed_hashes=self._installed_hashes,
+                    installed_versions=self._installed_versions,
+                )
+                if ok else (False, msg)
+            )
         if key == "check":
-            return _bundle.verify_stage(self.dev)
+            return _bundle.verify_stage(
+                self.dev,
+                components=self._components,
+                active_components=self._active_components,
+                gs_key=self._gs_key,
+                installed_hashes=self._installed_hashes,
+                installed_versions=self._installed_versions,
+            )
         if key == "switch":
-            return self.analog.switch_version()
+            return self.analog.switch_version(
+                components=self._components,
+                active_components=self._active_components,
+                installed_hashes=self._installed_hashes,
+                installed_versions=self._installed_versions,
+            )
         return self.dev.install_persistent_root()
 
     def _backup(self, g: Goggles) -> tuple[bool, str]:
@@ -197,6 +345,10 @@ class Installer:
             return self.analog.inspect().interrupted
         except Exception:
             return True  # can't tell: the cable may be out
+
+    @staticmethod
+    def _pending_for(g: Goggles, components: tuple[str, ...]) -> bool:
+        return any(g.component_pending(name) for name in components)
 
     def after_restart(self, old_boot_id: str) -> Literal["waiting", "starting", "ready", "no_menu"]:
         """Where the goggles are after being switched off and on."""
