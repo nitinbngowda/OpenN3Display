@@ -16,7 +16,7 @@ Download or build `OpenN3Display-Portable-Windows-x64.zip` and unzip it anywhere
 ### Only Remaining Prerequisites on a Fresh Windows PC
 1. **DJI Goggles N3 (`e3t_zv300`) on firmware `01.00.0900`** *(do NOT update to `01.00.1000+`, which patches the session-ADB trigger)*.
 2. **USB Driver (`MI_04` WinUSB):**
-   - If you already installed **Persistent Root** (part of installing Analog, or `openn3display install-persist`), **no Zadig or extra driver is needed on any new PC** — Windows loads inbox ADB + RNDIS automatically.
+   - If you already installed **Persistent Root** (part of installing Analog or Digital, or `openn3display install-persist`), **no Zadig or extra driver is needed on any new PC** — Windows loads inbox ADB + RNDIS automatically.
    - On a fresh PC with 100% stock goggles, the app shows **Install driver**, which opens the bundled **Zadig 2.9** (select **only `Interface 4` / `MI_04`** → **`WinUSB`**; never touch `MI_00` RNDIS or `MI_08` ADB).
 3. **NVIDIA GPU (recommended for `25–30 ms` `dxgi-nvenc`, works on both Optimus laptops and desktops);** Intel QSV (`qsv-zc`) and AMD AMF (`amf-d3d11`) are auto-detected automatically.
 
@@ -29,10 +29,12 @@ Download or build `OpenN3Display-Portable-Windows-x64.zip` and unzip it anywhere
 3. **Analog.** The **Analog** page lists what will happen. Click **Install**. The app backs up the goggles' vendor files, copies and checks the new files, adds **Settings > Analog**, and installs Persistent Root last. Restart the goggles when asked; the app checks that everything came back. The battery must be at 40 % or more.
    - **Use with this PC only** skips the menu and Persistent Root. Analog then starts only from the app.
    - If the goggles have an older version, the button is **Update now**. Damaged or unfinished installs show **Repair**. Neither needs an uninstall first.
-4. **Stream.** Open the **Stream** page and click **Start streaming** (or press **`Ctrl+Alt+S`**, also inside a fullscreen sim). The app checks USB, ADB, firmware, Analog, the encoder and the network before it switches the DJI screen off.
+4. **Digital.** On the **Digital** page, keep the default GS key or choose the one matching the aircraft, then click **Install Digital**. The app backs up `/vendor`, installs the OpenIPC files under `/data/dji/digital`, adds **Settings > External OpenIPC**, and installs the shared Persistent Root needed to bring the menu back after a cold start. Restart and leave the goggles connected; the App waits for the new boot and verifies the menu. A missing or stale startup service shows **Repair** or **Update Digital**.
+   - Analog and Digital may be installed in either order or separately. Removing one keeps the shared menu and startup service for the other; removing the last one cleans them up.
+5. **Stream.** Open the **Stream** page and click **Start streaming** (or press **`Ctrl+Alt+S`**, also inside a fullscreen sim). The app checks USB, ADB, firmware, Analog, the encoder and the network before it switches the DJI screen off.
    - **Fast** (25 to 30 ms) needs a fixed network address on this PC. The app sets it when you click **Set up**, and Windows asks for permission.
    - **Plug and play** needs no setup and is about 10 ms slower.
-5. Click **Stop streaming** (or press **`Ctrl+Alt+S`**) to bring the DJI screen back. The **Device** page shows the state of each part, and **Logs** saves a report for troubleshooting. The report lists the goggles' logs it could not find, and shows your Windows user folder as `%USERPROFILE%`.
+6. Click **Stop streaming** (or press **`Ctrl+Alt+S`**) to bring the DJI screen back. The **Device** page shows the state of each part, and **Logs** saves a report for troubleshooting. The report lists the goggles' logs it could not find, and shows your Windows user folder as `%USERPROFILE%`.
 
 A phone or an emulator may stay connected: the app sends its ADB commands to the goggles only. Connect only one pair of goggles at a time.
 

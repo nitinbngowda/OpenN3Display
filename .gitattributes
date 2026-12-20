@@ -6,5 +6,8 @@
 *.so binary
 *.exe binary
 *.bin binary
+device/prebuilt/analog/n3_openipc_rx binary
+device/prebuilt/analog/n3_wifilink_display binary
+device/prebuilt/analog/openipc_gs.key binary
 *.stamp text eol=lf
 SHA256SUMS.txt text eol=lf

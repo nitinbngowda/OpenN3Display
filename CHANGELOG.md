@@ -2,6 +2,11 @@
 
 All notable changes to **OpenN3Display** are documented in this file.
 
+## [Unreleased]
+
+- **Digital is now a complete standalone App install.** Installing Digital from its own page also installs the shared Persistent Root that starts the goggles menu after a cold reboot, and waits for the new boot ID before reporting success. A missing or stale startup service appears as **Repair Digital** or **Update Digital** instead of requiring a manual script. Analog and Digital keep independent files, settings and uninstall actions; the shared startup service remains until the last installed feature is removed.
+- **Windows packages carry the OpenDJI helper automatically.** Both the single executable and the Portable package embed the `dji_services` helper needed for menu and Persistent Root writes, so an end user does not need a sibling checkout or environment variable. The build fails under `-StrictRelease` when the helper is missing, and CI checks out and bundles the pinned helper.
+
 ## [0.6.1] — (2026-12-20)
 
 - **Analog: `QUAD4R` (4-antenna QuadFusion) production fixes — zero travelling lines, zero rainbow bands, zero holes at 60 fps.**

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Literal
 
 from . import __version__
@@ -59,7 +60,7 @@ class Side:
     name: str
     state: str
     tone: str = "sub"
-    facts: tuple[str, str, str, str] | None = None  # firmware, battery, Persistent Root, Analog
+    facts: tuple[str, str, str, str, str] | None = None  # firmware, battery, root, Analog, Digital
     note: str = ""
     low_battery: bool = False
 
@@ -73,6 +74,31 @@ class Strip:
     buttons: tuple[tuple[str, str], ...] = ()
 
 
+def gs_key_name(m: Model) -> str:
+    """The name the installer shows for the selected OpenIPC GS key."""
+    if not m.gs_key_path:
+        return "Default (PixelPilot compatible)"
+    return Path(m.gs_key_path).name or m.gs_key_path
+
+
+def gs_key_strip(m: Model) -> Strip:
+    """The OpenIPC GS-key selector on the Digital page."""
+    buttons: tuple[tuple[str, str], ...] = (
+        (("Change key", "choose_gs_key") if m.gs_key_path else ("Choose key", "choose_gs_key")),
+    )
+    if m.gs_key_path:
+        buttons += (("Use default", "use_default_gs_key"),)
+    if m.goggles is not None and m.goggles.component_state("digital") != "none":
+        buttons += (("Apply key", "apply_gs_key"),)
+    if not m.gs_key_path:
+        text = "Using the bundled PixelPilot-compatible default key."
+    elif not m.gs_key_valid:
+        text = f"{gs_key_name(m)} is missing or is not 64 bytes. Choose a valid gs.key."
+    else:
+        text = f"Using {gs_key_name(m)}. It must match the transmitter's drone.key."
+    return Strip("OpenIPC GS key", text, buttons)
+
+
 @dataclass(frozen=True)
 class Offer:
     title: str
@@ -80,6 +106,7 @@ class Offer:
     points: tuple[str, ...]
     button: tuple[str, str]
     note: str = ""
+    secondary: tuple[str, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -105,6 +132,7 @@ class Model:
     adb_came_on: bool = False  # the failed connect got as far as reading the goggles
 
     setup: Literal["", "review", "battery", "install", "failed", "restart", "done"] = ""
+    install_target: Literal["analog", "digital"] = "analog"
     reinstall: bool = False
     steps: tuple[Step, ...] = ()
     marks: dict[str, str] = field(default_factory=dict)  # step key: run, done or fail
@@ -126,6 +154,8 @@ class Model:
     live: Live = Live()
     analog_busy: str = ""  # start, stop, bars, scan, copy, tune or record
     pc_files: bool = False  # copying the files for use with this PC only
+    gs_key_path: str = ""  # empty: bundled PixelPilot-compatible default key
+    gs_key_valid: bool = True
     uninstall: Literal["", "ask", "run"] = ""
     dji_screen: bool | None = None
     other_work: bool = False  # restoring the DJI screen, installing the driver, setting up the network
@@ -161,6 +191,13 @@ def allowed(m: Model, action: str) -> bool:
         return True
     if action == "app_update" and m.app_update in ("checking", "downloading"):
         return False
+    if action in ("choose_gs_key", "use_default_gs_key", "apply_gs_key"):
+        installed = m.goggles is not None and m.goggles.component_state("digital") != "none"
+        return not m.working and not m.live.running and (action != "apply_gs_key" or installed)
+    if action in ("uninstall_analog", "uninstall_digital"):
+        return not m.working and not m.live.running
+    if action == "install_digital" and m.gs_key_path and not m.gs_key_valid:
+        return False
     if action == "restore":  # the way out of a hung stream or Analog session
         return not (m.setup == "install" or m.pc_files or m.uninstall == "run" or m.connect or m.other_work)
     return not m.working
@@ -175,6 +212,10 @@ def last_line(text: str, limit: int = 160) -> str:
 
 def _is_number(version: str) -> bool:
     return version[:1].isdigit()
+
+
+def install_target_label(m: Model) -> str:
+    return "Digital" if m.install_target == "digital" else "Analog"
 
 
 # ------------------------------------------------------------------ Connect
@@ -270,6 +311,17 @@ def connect_view(m: Model, *, guided: bool = True) -> View:
             step=step,
             rows=tuple(rows),
         )
+    if m.usb == "unknown":
+        rows[0] = Row("todo", rows[0].title, "USB status isn't available on this system.")
+        rows[1] = Row("todo", "USB driver", "Not needed on this system.")
+        return View(
+            title,
+            "Connect still checks ADB directly. Plug the goggles in and switch them on.",
+            step=step,
+            rows=tuple(rows),
+            note="If ADB is already on, the app also connects by itself.",
+            buttons=(("Connect", "connect", "main"),),
+        )
     return View(
         title,
         "Switch them on, wait for their menu, then plug them into this PC with a USB-C cable.",
@@ -316,15 +368,21 @@ def _install_rows(m: Model) -> tuple[Row, ...]:
 
 def _failed_view(m: Model) -> View:
     out = m.outcome or Outcome(False, "")
-    again = (("Try again", "install", "main"), ("Save report", "report", "ghost"), ("Back", "home", "ghost"))
+    retry = "install_digital" if m.install_target == "digital" else "install"
+    again = (("Try again", retry, "main"), ("Save report", "report", "ghost"), ("Back", "home", "ghost"))
+    label = install_target_label(m)
     if not out.failed:
         note = PENDING if out.undo_pending else UNCHANGED
         return View("Can't start yet", last_line(out.message), step=1, note=note, buttons=again)
     if out.failed == "persist":
-        title, sub = "Persistent Root wasn't changed", "Analog itself is fine and works as before."
+        title = "Persistent Root wasn't changed"
+        sub = f"{label} itself is fine and keeps working until the goggles restart."
         if out.changed:
-            title = "Analog works, but Persistent Root isn't finished"
-            sub = "The new Analog files are in place. Try again to finish, so Analog can start with the goggles."
+            title = f"{label} is installed, but it won't start by itself yet"
+            sub = (
+                f"The new {label} files are in place. Try again to finish Persistent Root, "
+                "so it comes back after a restart."
+            )
     elif out.undo_pending:
         title = "The installation didn't finish" if m.first_time else "The update didn't finish"
         sub = "The goggles are between two versions. Plug them in and try again; the app sorts that out first."
@@ -339,10 +397,11 @@ def _failed_view(m: Model) -> View:
 
 
 def _restart_view(m: Model) -> View:
+    label = install_target_label(m)
     if m.restart == "no_menu":
         return View(
-            "Settings > Analog is switched off",
-            "The goggles turned their Analog page off after several quick restarts. Reinstall Analog to turn it on again.",
+            "The goggles menu is switched off",
+            "The goggles turned their custom menu off after several quick restarts. Reinstall to turn it on again.",
             step=3,
             buttons=(("Continue", "home", "main"), ("Save report", "report", "ghost")),
         )
@@ -352,9 +411,14 @@ def _restart_view(m: Model) -> View:
             "Still nothing. Check that the goggles are on and plugged in. If they are, choose Restart later, "
             "connect again and choose Repair."
         )
+    why = (
+        "It also checks that the installed menu and startup service are ready."
+        if m.install_target == "digital"
+        else "Recording to the SD card only works after this restart. It also checks that Analog starts by itself."
+    )
     return View(
         "Restart your goggles",
-        "Recording to the SD card only works after this restart. It also checks that Analog starts by itself.",
+        why,
         step=3,
         numbers=("Switch the goggles off, then on again.", "Leave the USB cable plugged in."),
         rows=(
@@ -362,7 +426,7 @@ def _restart_view(m: Model) -> View:
                 "warn" if m.restart_slow else "now",
                 "Waiting for your goggles to come back"
                 if m.restart == "waiting"
-                else "Goggles are back, Analog is starting",
+                else f"Goggles are back, {label} is starting",
                 text,
             ),
         ),
@@ -371,32 +435,45 @@ def _restart_view(m: Model) -> View:
 
 
 def _done_view(m: Model) -> View:
-    title, sub = "Analog is up to date", f"Your goggles now run {__version__}. Your channel and settings were kept."
-    if m.first_time:
-        title, sub = "Analog is ready", f"Version {__version__} is installed and starts with your goggles."
+    if m.install_target == "digital":
+        title = "Digital is ready" if m.first_time else "Digital is up to date"
+        sub = f"Version {__version__} is installed and starts with your goggles."
+        numbers = (
+            "Open Settings > External OpenIPC.",
+            "Pick the WiFi channel if needed.",
+            "Press Start External OpenIPC. Hold Back to leave.",
+        )
+        button = ("Open Digital controls", "home", "main")
+    else:
+        title, sub = "Analog is up to date", f"Your goggles now run {__version__}. Your channel and settings were kept."
+        if m.first_time:
+            title, sub = "Analog is ready", f"Version {__version__} is installed and starts with your goggles."
+        numbers = (
+            "Open Settings > Analog.",
+            "Pick your band and channel.",
+            "Press Start Analog. Hold Back to return to O4.",
+        )
+        button = ("Open Analog controls", "home", "main")
     return View(
         title,
         sub,
         step=4,
         numbers_title="On the goggles",
-        numbers=(
-            "Open Settings > Analog.",
-            "Pick your band and channel.",
-            "Press Start Analog. Hold Back to return to O4.",
-        ),
-        buttons=(("Open Analog controls", "home", "main"),),
+        numbers=numbers,
+        buttons=(button,),
     )
 
 
-def analog_view(m: Model) -> View | None:
-    """The full-height card for the Analog page, or None for its normal controls."""
+def _device_gate_view(m: Model) -> View | None:
+    """Connect, compatibility, battery and install-progress cards shared by both receivers."""
     g = m.goggles
     if m.setup == "install":
         back = "how they were"
         if not m.first_time:
             back = m.old_version if _is_number(m.old_version) else "the version they have now"
+        label = install_target_label(m)
         return View(
-            "Installing Analog" if m.first_time else "Updating Analog",
+            f"Installing {label}" if m.first_time else f"Updating {label}",
             f"Keep the goggles plugged in and switched on. If something goes wrong, they go back to {back}.",
             step=2,
             rows=_install_rows(m),
@@ -420,12 +497,29 @@ def analog_view(m: Model) -> View | None:
             need if known else f"The goggles haven't reported it yet. Wait a minute, then check again. {need}",
             step=1,
             battery=g.battery,
-            note=PENDING if g.installed.interrupted else UNCHANGED,
+            note=(
+                PENDING
+                if g.component_pending("analog" if m.install_target == "analog" else "digital")
+                else UNCHANGED
+            ),
             buttons=(("Check again", "refresh", "main"), ("Back", "home", "ghost")),
         )
-    if m.setup == "review" or (g.action == "install" and not g.pc_only):
-        buttons: tuple[Button, ...] = (("Install Analog", "install", "main"),)
-        note = "You can uninstall everything later."
+    return None
+
+
+def analog_view(m: Model) -> View | None:
+    """The full-height card for the Analog page, or None for its normal controls."""
+    gate = _device_gate_view(m)
+    if gate is not None:
+        return gate
+    g = m.goggles
+    if g is None:
+        return None
+    if m.setup == "review" or (g.component_state("analog") == "none" and not g.pc_only):
+        buttons: tuple[Button, ...] = (
+            ("Install Analog", "install", "main"),
+        )
+        note = "You can uninstall Analog later."
         if g.pc_only:
             buttons += (("Back", "home", "ghost"),)
         else:
@@ -442,32 +536,110 @@ def analog_view(m: Model) -> View | None:
     return None
 
 
+def digital_view(m: Model) -> View | None:
+    """The shared connection/install card for the Digital page."""
+    return _device_gate_view(m)
+
+
+def digital_strip(m: Model) -> Strip:
+    """Status and install controls for the Digital feature on its own page."""
+    g = m.goggles
+    if g is None:
+        return Strip("Digital video (OpenIPC)", "Connect the goggles first.", ())
+    action = g.component_action("digital")
+    state = g.component_state("digital")
+    if action == "newer":
+        version = g.installed.component_version("digital") or g.installed.version
+        return Strip(
+            f"The goggles have Digital {version}",
+            f"That is newer than this app ({__version__}).",
+            (app_update_button(m),),
+        )
+    if action == "current":
+        buttons = [("Reinstall", "reinstall_digital"), ("Uninstall", "uninstall_digital")]
+        version = g.installed.component_version("digital") or __version__
+        return Strip(
+            f"Digital {version} is up to date",
+            (
+                "Restart the goggles once to finish."
+                if g.persist == "restart"
+                else "On the goggles: Settings > External OpenIPC."
+            ),
+            tuple(buttons),
+        )
+    if action == "update":
+        buttons = (("Update Digital", "install_digital"), ("Uninstall", "uninstall_digital"))
+    elif action == "repair":
+        buttons = (("Repair Digital", "install_digital"), ("Uninstall", "uninstall_digital"))
+        why = (
+            "An earlier Digital install or update was cut off."
+            if g.component_pending("digital") and state == "same"
+            else (
+                "Persistent Root is off, so Digital won't return after a restart."
+                if g.persist == "off" and g.component_menu_state("digital") != "none"
+                else (
+                    "Digital is not active in the goggles menu."
+                    if g.component_menu_state("digital") == "none"
+                    else "Some Digital files are missing or damaged."
+                )
+            )
+        )
+        return Strip("Repair Digital video", why, buttons)
+    else:
+        return Strip(
+            "Digital video (OpenIPC)",
+            "Not installed. Uses an RTL8812AU USB adapter and the selected GS key.",
+            (("Install Digital", "install_digital"),),
+        )
+    return Strip(
+        "Update Digital video",
+        (
+            "Its start-up script has changed."
+            if g.persist == "older" and state == "same"
+            else "An older Digital package is installed."
+        ),
+        buttons,
+    )
+
+
 def offer(m: Model) -> Offer | None:
     """The card above the controls when there is something to update or repair."""
     g = m.goggles
     if g is None or m.live.running:
         return None
+    action = g.component_action("analog")
     keeps = "Keeps your channel, picture settings and recordings"
-    if g.action == "update":
-        have = g.installed.version
-        if g.installed.state == "same":
+    if action == "update":
+        have = g.installed.component_version("analog") or g.installed.version
+        if g.component_state("analog") == "same":
             return Offer(
                 "Update Persistent Root",
                 "Its start-up script has changed. Analog itself is up to date.",
                 (),
                 ("Update now", "install"),
+                secondary=("Uninstall Analog", "uninstall_analog"),
             )
         title, sub = "Update Analog", "Your goggles have an older version. No need to uninstall first."
         if have and have != __version__:
             title, sub = f"Update to {__version__}", f"Your goggles have {have}. No need to uninstall first."
-        return Offer(title, sub, WHATS_NEW, ("Update now", "install"), keeps)
-    if g.action == "repair":
+        return Offer(
+            title, sub, WHATS_NEW, ("Update now", "install"), keeps,
+            secondary=("Uninstall Analog", "uninstall_analog"),
+        )
+    if action == "repair":
+        analog_state = g.component_state("analog")
         sub = "Some Analog files on the goggles are missing or damaged."
-        if g.installed.state == "same":
-            sub = "Persistent Root is off, so Analog doesn't start with your goggles."
-        elif g.installed.interrupted:
+        if analog_state == "same":
+            if g.component_pending("analog"):
+                sub = "An earlier install or update was cut off."
+            else:
+                sub = "Persistent Root is off, so Analog doesn't start with your goggles."
+        elif g.component_pending("analog"):
             sub = "An earlier install or update was cut off."
-        return Offer("Repair Analog", sub, (), ("Repair now", "install"), keeps)
+        return Offer(
+            "Repair Analog", sub, (), ("Repair now", "install"), keeps,
+            secondary=("Uninstall Analog", "uninstall_analog"),
+        )
     return None
 
 
@@ -475,9 +647,11 @@ def version_strip(m: Model) -> Strip | None:
     g = m.goggles
     if g is None or m.live.running:
         return None
-    if g.action == "newer":
+    action = g.component_action("analog")
+    if action == "newer":
+        version = g.installed.component_version("analog") or g.installed.version
         return Strip(
-            f"The goggles have Analog {g.installed.version}",
+            f"The goggles have Analog {version}",
             f"That is newer than this app ({__version__}). Get the newest app to change it.",
             (app_update_button(m),),
         )
@@ -485,13 +659,14 @@ def version_strip(m: Model) -> Strip | None:
         return Strip(
             "Analog runs from this PC",
             "Add Persistent Root and the goggles menu to use it without one.",
-            (("Set up on goggles", "review"), ("Uninstall", "uninstall")),
+            (("Set up on goggles", "review"), ("Uninstall", "uninstall_analog")),
         )
-    if g.action == "current":
+    if action == "current":
+        version = g.installed.component_version("analog") or __version__
         return Strip(
-            f"Analog {__version__} is up to date",
+            f"Analog {version} is up to date",
             "Restart the goggles once to finish." if g.persist == "restart" else "Starts with your goggles.",
-            (("Reinstall", "reinstall"), ("Uninstall", "uninstall")),
+            (("Reinstall", "reinstall"), ("Uninstall", "uninstall_analog")),
         )
     return None
 
@@ -658,9 +833,9 @@ def device_rows(m: Model) -> tuple[Row, ...]:
     else:
         persist = {
             "on": Row("done", "Persistent Root", "On. Keeps ADB on after a restart."),
-            "older": Row("warn", "Persistent Root", "On, but an older version. Updating Analog updates it too."),
+            "older": Row("warn", "Persistent Root", "On, but an older version. Updating the app updates it too."),
             "restart": Row("done", "Persistent Root", "Installed. Starts working at the next restart."),
-            "off": Row("todo", "Persistent Root", "Off. It is installed together with Analog."),
+            "off": Row("todo", "Persistent Root", "Off. It is installed with the goggles menu."),
         }[g.persist]
     if m.encoders is None:
         card = Row("now", "Graphics card", "Checking.")
@@ -768,11 +943,27 @@ def side(m: Model) -> Side:
         if m.usb in ("ready", "no_interface"):
             return Side("usb", "DJI Goggles", "Plugged in", note=note)
         return Side("none", "No goggles yet", "Not plugged in", note=note)
+    def component_version(name: str) -> str:
+        if g.component_pending(name):
+            return "Unfinished"
+        state = g.component_state(name)
+        version = g.installed.component_version(name)
+        if state == "none":
+            return "Not installed"
+        if state == "damaged":
+            return "Damaged"
+        if state == "older":
+            return version or g.installed.version or "Older"
+        if state == "newer":
+            return version or g.installed.version or "Newer"
+        return version or g.installed.version or __version__
+
     facts = (
         g.compat.firmware_version or "Unknown",
         f"{g.battery}%" if g.battery is not None else "Unknown",
         _PERSIST[g.persist],
-        g.version or "Not installed",
+        component_version("analog"),
+        component_version("digital"),
     )
     low = g.battery is not None and g.battery < MIN_BATTERY
     picture, state, tone = "home", "Connected", "ok"

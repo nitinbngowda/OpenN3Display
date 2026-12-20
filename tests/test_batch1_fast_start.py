@@ -163,6 +163,8 @@ on_nap() {{ [ "$(nap_count)" -lt {binds_after} ] || echo '@/duss/mb/0x1c00' > ./
 def test_cold_boot_attaches_without_a_fixed_wait(tmp_path: Path) -> None:
     out = _cold_boot(tmp_path, ctx="u:r:start_dji_system:s0", bootmode="normal", binds_after=0).stdout.decode()
     assert "ATTACH naps=0" in out and "(UI up 18s)" in out and "LOOP" in out
+    assert out.count("ATTACH naps=0") == 2  # one attach plus the cold-boot refresh
+    assert "Refreshing the first cold-boot menu instance" in out
     sup = _read("n3_menu_supervisor.sh")
     assert "sleep 4" not in sup and "GLASSES_SETTLE_SEC=15" in sup
     # The settle still runs before the UI is stopped for the menu.

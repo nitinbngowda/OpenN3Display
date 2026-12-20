@@ -3,47 +3,61 @@
 
 from __future__ import annotations
 
+import hashlib
+import os
 from pathlib import Path
+import stat
 import shutil
 
 import pytest
 
 from fake_goggles import FakeGoggles
+from openn3display import analog as analog_mod
 from openn3display import bundle
-from openn3display.analog import MENU_FILES, VENDOR_STAMP_NAME, AnalogController
+from openn3display.analog import MENU_FILES, VENDOR_STAMP_NAME, AnalogController, analog_stamp_text
+from openn3display.config import StreamConfig
 from openn3display.paths import bundled_analog_dir
 
 HOME = bundle.DEVICE_ANALOG_HOME
+COMMON_HOME = bundle.DEVICE_COMMON_HOME
+DIGITAL_HOME = bundle.DEVICE_DIGITAL_HOME
 
 
 def put_old_install(goggles: FakeGoggles, *, menu: bool = False) -> dict[str, bytes]:
-    """An install as v0.3.4 left it: no loader, no stamp, no install.info."""
-    home = goggles.path(HOME)
-    home.mkdir(parents=True, exist_ok=True)
-    old = {n: f"old {n}".encode() for n in bundle.CORE_FILES}
-    for n, data in old.items():
-        (home / n).write_bytes(data)
-    (home / "choice.conf").write_text("band=F\nch=4\n")
-    (home / "analog.conf").write_text("preset=1\n")
+    """An older version in the separated component layout."""
+    old: dict[str, bytes] = {}
+    for component, names in bundle.COMPONENT_FILES.items():
+        home = goggles.path(bundle.DEVICE_COMPONENT_HOME[component])
+        home.mkdir(parents=True, exist_ok=True)
+        for name in names:
+            data = f"old {component}/{name}".encode()
+            (home / name).write_bytes(data)
+            old[f"{component}/{name}"] = data
+    (goggles.path(HOME) / "choice.conf").write_text("band=F\nch=4\n")
+    (goggles.path(HOME) / "analog.conf").write_text("preset=1\n")
     goggles.path(bundle.BOOT_HOOK).write_bytes(b"old hook\n")
     if menu:
-        for src, dst in MENU_FILES.items():
-            if src in old:
-                goggles.path(f"/vendor/{dst}").write_bytes(old[src])
+        body_parts = []
+        for src, dst in bundle.VENDOR_FILES.items():
+            component = bundle.vendor_source_component(src)
+            data = old[f"{component}/{src}"]
+            goggles.path(f"/vendor/{dst}").write_bytes(data)
+            body_parts.append(f"{src}={hashlib.sha256(data).hexdigest()}\n")
+        body = "".join(body_parts)
+        stamp = f"format=1\nset={hashlib.sha256(body.encode()).hexdigest()}\n{body}"
+        goggles.path(f"/vendor/{VENDOR_STAMP_NAME}").write_bytes(stamp.encode())
     return old
 
 
 def put_current_menu(goggles: FakeGoggles) -> None:
-    for src, dst in MENU_FILES.items():
+    for src, dst in bundle.VENDOR_FILES.items():
         shutil.copyfile(bundled_analog_dir() / src, goggles.path(f"/vendor/{dst}"))
+    goggles.path(f"/vendor/{VENDOR_STAMP_NAME}").write_bytes(analog_stamp_text().encode("ascii"))
 
 
 def is_old(goggles: FakeGoggles, old: dict[str, bytes]) -> bool:
-    home = goggles.path(HOME)
     return (
-        all((home / n).read_bytes() == d for n, d in old.items())
-        and not (home / "n3_lk_load").exists()
-        and not (home / bundle.INFO_NAME).exists()
+        all(goggles.path(f"/data/dji/{name}").read_bytes() == data for name, data in old.items())
         and goggles.path(bundle.BOOT_HOOK).read_bytes() == b"old hook\n"
         and not goggles.path(bundle.PREV_DIR).exists()
     )
@@ -81,7 +95,7 @@ def test_a_cut_before_the_swap_leaves_the_old_version_alone(
     ctl: AnalogController, goggles: FakeGoggles, moment: str
 ) -> None:
     old = put_old_install(goggles)
-    goggles.cut_on = lambda c: moment in c and "/data/dji/analog " not in c
+    goggles.cut_on = lambda c: moment in c
     assert not ctl.install_bundle()[0]
     assert is_old(goggles, old)
 
@@ -117,16 +131,16 @@ def test_undo_of_a_first_install_leaves_nothing_behind(ctl: AnalogController, go
     assert bundle.stage_bundle(ctl.dev)[0]
     assert ctl.swap_bundle()[0]
     assert ctl.undo_bundle()[0]
-    assert not goggles.path(HOME).exists() and not goggles.path(bundle.BOOT_HOOK).exists()
+    assert not any(goggles.path(p).exists() for p in (HOME, COMMON_HOME, DIGITAL_HOME))
+    assert not goggles.path(bundle.BOOT_HOOK).exists()
     assert ctl.undo_bundle()[0]  # nothing to undo is fine
 
 
 def test_a_rename_that_fails_halfway_is_undone_on_the_goggles(goggles: FakeGoggles) -> None:
     old = put_old_install(goggles)
     assert bundle.stage_bundle(goggles)[0]
-    broken = bundle.SWAP_SCRIPT.replace(
-        '    mv -f ".analog_new/$f"', '    [ "$f" != n3_analog_disp ] || exit 1\n    mv -f ".analog_new/$f"'
-    )
+    needle = 'mv -f ".components_new/analog/n3_analog_disp" "analog/n3_analog_disp" || exit 1\n'
+    broken = bundle.SWAP_SCRIPT.replace(needle, "exit 1\n" + needle)
     assert broken != bundle.SWAP_SCRIPT
     assert goggles.shell(broken).returncode == 1
     assert is_old(goggles, old)
@@ -204,13 +218,13 @@ def test_older_boot_hook_counts_only_with_the_menu(ctl: AnalogController, goggle
 
 
 @pytest.mark.parametrize(
-    ("version", "state"), [("99.0.0", "newer"), ("0.0.1", "older"), (bundle.__version__, "older")]
+    ("version", "state"), [("99.0.0", "newer"), ("0.0.1", "older"), (bundle.__version__, "damaged")]
 )
 def test_a_newer_version_is_recognised(
     ctl: AnalogController, goggles: FakeGoggles, version: str, state: str
 ) -> None:
     put_old_install(goggles)
-    (goggles.path(HOME) / bundle.INFO_NAME).write_text(bundle.install_info_text(version))
+    (goggles.path(COMMON_HOME) / bundle.INFO_NAME).write_text(bundle.install_info_text(version))
     assert ctl.inspect().state == state
 
 
@@ -219,3 +233,112 @@ def test_unreadable_goggles_are_never_reported_as_empty(ctl: AnalogController, g
     with pytest.raises(RuntimeError, match="Could not read"):
         ctl.inspect()
     assert VENDOR_STAMP_NAME in MENU_FILES.values()
+
+
+def test_read_gs_key_requires_exactly_64_bytes(tmp_path: Path) -> None:
+    key = tmp_path / "gs.key"
+    key.write_bytes(bytes(range(64)))
+    assert bundle.read_gs_key(key) == bytes(range(64))
+    key.write_bytes(b"short")
+    with pytest.raises(ValueError, match="exactly 64 bytes"):
+        bundle.read_gs_key(key)
+    with pytest.raises(ValueError, match="Could not read"):
+        bundle.read_gs_key(tmp_path / "missing.key")
+
+
+def test_custom_gs_key_is_verified_and_not_marked_damaged(
+    ctl: AnalogController, goggles: FakeGoggles
+) -> None:
+    custom = bytes(range(64))
+    assert bundle.stage_bundle(ctl.dev, components=("digital",), gs_key=custom)[0]
+    assert bundle.verify_stage(ctl.dev, components=("digital",), gs_key=custom)[0]
+    assert not bundle.verify_stage(ctl.dev, components=("digital",), gs_key=bytes(64))[0]
+    assert ctl.swap_bundle(components=("digital",))[0]
+    installed = goggles.path(f"{DIGITAL_HOME}/{bundle.GS_KEY_NAME}")
+    assert installed.read_bytes() == custom
+    if os.name != "nt":
+        assert stat.S_IMODE(installed.stat().st_mode) == 0o600
+    assert ctl.inspect().state == "same"
+
+
+def test_install_gs_key_replaces_atomically_and_rejects_wrong_size(
+    ctl: AnalogController, goggles: FakeGoggles
+) -> None:
+    assert ctl.install_bundle()[0]
+    installed = goggles.path(f"{DIGITAL_HOME}/{bundle.GS_KEY_NAME}")
+    original = installed.read_bytes()
+    custom = bytes(reversed(range(64)))
+    ok, _msg = ctl.install_gs_key(custom)
+    assert ok and installed.read_bytes() == custom
+    if os.name != "nt":
+        assert stat.S_IMODE(installed.stat().st_mode) == 0o600
+    ok, msg = ctl.install_gs_key(b"too short")
+    assert not ok and "64 bytes" in msg and installed.read_bytes() == custom
+    assert original != custom
+
+
+def test_installing_one_feature_leaves_the_other_feature_alone(
+    ctl: AnalogController, goggles: FakeGoggles
+) -> None:
+    ok, msg = ctl.install_bundle(components=("digital",))
+    assert ok, msg
+    found = ctl.inspect()
+    assert (found.analog, found.digital, found.common, found.menu) == ("none", "same", "same", "none")
+    assert not goggles.path(HOME).exists()
+    assert (goggles.path(DIGITAL_HOME) / "n3_openipc_rx").is_file()
+
+    ok, msg = ctl.install_bundle(components=("analog",))
+    assert ok, msg
+    found = ctl.inspect()
+    assert (found.analog, found.digital, found.common, found.menu) == ("same", "same", "same", "none")
+    assert (goggles.path(HOME) / "n3_analog_disp").is_file()
+    assert (goggles.path(DIGITAL_HOME) / "n3_openipc_rx").is_file()
+
+
+def test_component_versions_are_read_separately() -> None:
+    text = bundle.install_info_text(
+        version="0.4.0",
+        analog=True,
+        digital=True,
+        analog_version="0.3.0",
+        digital_version="0.5.0",
+    )
+    assert analog_mod._parse_install_versions(text) == {
+        "analog": "0.3.0",
+        "digital": "0.5.0",
+    }
+
+
+def test_an_explicit_empty_component_version_does_not_fall_back_to_the_old_one() -> None:
+    text = bundle.install_info_text(
+        version="0.4.0",
+        analog=True,
+        digital=True,
+        analog_version="",
+        digital_version="0.4.0",
+    )
+    assert analog_mod._parse_install_versions(text) == {
+        "analog": "",
+        "digital": "0.4.0",
+    }
+
+
+def test_component_version_helpers_do_not_borrow_the_sibling(
+    ctl: AnalogController, goggles: FakeGoggles
+) -> None:
+    assert ctl.install_bundle()[0]
+    info = goggles.path(f"{COMMON_HOME}/{bundle.INFO_NAME}")
+    info.write_text(
+        bundle.install_info_text(
+            version="0.4.0",
+            analog=True,
+            digital=True,
+            analog_version="0.4.0",
+            digital_version="99.0.0",
+        )
+    )
+    found = ctl.inspect()
+    assert found.component_version("analog") == "0.4.0"
+    assert found.component_version("digital") == "99.0.0"
+    assert not found.component_newer("analog")
+    assert found.component_newer("digital")

@@ -387,7 +387,7 @@ def test_wait_loop_shows_the_reason_and_ends() -> None:
     assert "wait_menu_outdated(VENDOR_STAMP_PATH, DATA_STAMP_PATH)" in loop
     assert '"Menu files out of date - run Update in PC app"' in loop
     assert '#define VENDOR_STAMP_PATH "/vendor/odji_analog.stamp"' in DISP
-    assert '#define DATA_STAMP_PATH "/data/dji/analog/analog.stamp"' in DISP
+    assert '#define DATA_STAMP_PATH "/data/dji/common/analog.stamp"' in DISP
     # A dead receiver counts only after the grace period and without a picture.
     dead = loop[loop.index("WAIT_DAEMON_GRACE_US"):loop.index('"Receiver stopped - returning to O4"')]
     assert "wait_daemon_gone(DAEMON_PID_PATH)" in dead and "access(shm_path, F_OK)" in dead

@@ -53,7 +53,7 @@
 #define RF_POPUP_PATH     "/data/local/tmp/odji/rf-popup.txt" /* STATE|PCT|LINE1|LINE2 */
 #define DAEMON_PID_PATH   "/data/local/tmp/odji/sdr_daemon.pid"
 #define VENDOR_STAMP_PATH "/vendor/odji_analog.stamp"
-#define DATA_STAMP_PATH "/data/dji/analog/analog.stamp"
+#define DATA_STAMP_PATH "/data/dji/common/analog.stamp"
 #define WAIT_DAEMON_GRACE_US 3000000ULL /* the receiver may still be starting */
 #define WAIT_LAST_WORD_US 2000000ULL    /* how long the reason for leaving stays on screen */
 #define ANALOG_CONF_PATH  "/data/dji/analog/analog.conf"

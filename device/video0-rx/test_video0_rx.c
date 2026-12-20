@@ -74,6 +74,22 @@ static void test_au_kind(void)
     }
 }
 
+static void test_au_kind_hevc(void)
+{
+    /* VPS + SPS + PPS + IDR_W_RADL (type 19 -> header byte 0x26). */
+    const uint8_t irap[] = { 0, 0, 0, 1, 0x40, 0x01, 0, 0, 0, 1, 0x42, 0x01,
+                             0, 0, 0, 1, 0x44, 0x01, 0, 0, 1, 0x26, 0x01, 0xAB };
+    const uint8_t trail[] = { 0, 0, 0, 1, 0x02, 0x01, 0xAA, 0x55 };
+    const uint8_t params_only[] = { 0, 0, 0, 1, 0x40, 0x01, 0, 0, 0, 1, 0x42, 0x01 };
+    const uint8_t cra[] = { 0, 0, 1, 0x2A, 0x01, 0x80 };
+    CHECK(v0_au_kind_hevc(irap, sizeof irap) == V0_AU_IDR);
+    CHECK(v0_au_kind_hevc(cra, sizeof cra) == V0_AU_IDR);
+    CHECK(v0_au_kind_hevc(trail, sizeof trail) == V0_AU_NONIDR);
+    CHECK(v0_au_kind_hevc(params_only, sizeof params_only) == V0_AU_UNKNOWN);
+    CHECK(v0_au_kind_hevc(NULL, 100) == V0_AU_UNKNOWN);
+    CHECK(v0_au_kind_hevc(irap, 0) == V0_AU_UNKNOWN);
+}
+
 /* ------------------------------------------------------------------ IDR gate */
 static void test_gate(void)
 {
@@ -464,6 +480,7 @@ int main(void)
     test_ratelog();
     test_backchannel();
     test_au_kind();
+    test_au_kind_hevc();
     test_gate();
     test_mailbox();
     test_session();

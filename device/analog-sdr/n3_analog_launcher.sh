@@ -14,6 +14,7 @@
 #   n3_analog_launcher.sh status
 
 ANALOG_HOME="/data/dji/analog"
+COMMON_HOME="/data/dji/common"
 RUN_DIR="/data/local/tmp/odji"
 mkdir -p "$RUN_DIR" 2>/dev/null
 
@@ -95,9 +96,10 @@ sync_runtime() {
 # these /data scripts, which are current either way, and refusing would make
 # the menu unusable until the PC reinstalls it. "WARN:" and not "ERROR:",
 # because the PC treats an ERROR: line in the start log as a failed start.
-DATA_STAMP="$ANALOG_HOME/analog.stamp"
+DATA_STAMP="$COMMON_HOME/analog.stamp"
+[ -f "$DATA_STAMP" ] || DATA_STAMP="$ANALOG_HOME/analog.stamp"
 VENDOR_STAMP="/vendor/odji_analog.stamp"
-STAMPED_BINS="die_probe mod_n3_menu.so n3_analog_disp n3_lk_load s2_sdr_daemon s2_usb3_ctl"
+STAMPED_BINS="die_probe mod_n3_menu.so n3_analog_disp n3_lk_load n3_openipc_rx n3_wifilink_display odji_libsodium.so s2_sdr_daemon s2_usb3_ctl"
 stamp_field() {
     sed -n "s/^$2=\([0-9a-f]\{64\}\)\$/\1/p" "$1" 2>/dev/null | head -n 1
 }

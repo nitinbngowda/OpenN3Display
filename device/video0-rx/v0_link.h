@@ -138,6 +138,26 @@ static inline int v0_au_kind(const uint8_t *au, size_t len)
     return V0_AU_UNKNOWN;
 }
 
+/* HEVC Annex-B access-unit classifier. HEVC NAL headers are two bytes and the
+ * six-bit type is bits 6..1 of the first header byte. IRAP pictures
+ * (BLA/IDR/CRA, types 16..21) are the HEVC equivalent of an IDR boundary for
+ * the receiver's post-loss gate. */
+static inline int v0_au_kind_hevc(const uint8_t *au, size_t len)
+{
+    size_t i = 0;
+    while (au && i + 4 < len) {
+        if (au[i] == 0 && au[i + 1] == 0 && au[i + 2] == 1) {
+            unsigned t = (au[i + 3] >> 1) & 0x3Fu;
+            if (t >= 16 && t <= 21) return V0_AU_IDR;
+            if (t <= 31) return V0_AU_NONIDR;
+            i += 3;
+            continue;
+        }
+        i++;
+    }
+    return V0_AU_UNKNOWN;
+}
+
 /* ------------------------------------------------- receiver: IDR gate
  * Every P-frame from NVENC's IPPP stream is a reference, so once the receiver
  * drops (or the decoder refuses) one AU, every following P-frame would decode

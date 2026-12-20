@@ -159,12 +159,21 @@ jobs:
           pip install -r requirements.txt
           pip install -e .
 
+      - name: Check out the pinned OpenDJI helper
+        shell: pwsh
+        run: |
+          $dest = Join-Path $env:GITHUB_WORKSPACE "OpenDJI"
+          if (-not (Test-Path $dest)) {
+            git clone https://github.com/LAP87/OpenDJI.git $dest
+          }
+          git -C $dest checkout 98747382f26feec4c3209f5f3855840f857b1665
+
       - name: Run Python unit tests
         run: pytest -v
 
-      - name: Build OpenN3Display.exe
+      - name: Build the complete OpenN3Display package
         shell: pwsh
-        run: .\build_exe.ps1
+        run: .\build_exe.ps1 -OpenDjiRoot "$env:GITHUB_WORKSPACE\OpenDJI" -StrictRelease
 
       - name: Verify built executable artifact
         shell: pwsh

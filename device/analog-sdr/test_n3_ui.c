@@ -19,6 +19,7 @@ static int test_rename(const char *from, const char *to) { remove(to); return (r
 #include "n3_menu.h"
 #include "n3_hud.h"
 #include "n3_channel.h"
+#include "../video0-rx/openipc_flow.h"
 /* Every text that is drawn, with its box: the tests look for overlaps and shortened text. */
 static void saw_text(int x, int y, int w, int size, const char *s);
 #define UI_ON_TEXT saw_text
@@ -331,6 +332,113 @@ static void menu_actions(void)
     for (int s = 0; s < SET_COUNT; s++) CHECK(settings[s] == 1);
     CHECK(silent == 0); /* Bandwidth replaced the read-only Radio width row */
 }
+
+static n3_menu openipc_ready(void)
+{
+    n3_menu m;
+    menu_init_openipc(&m, 3, 0); /* channel 161 */
+    menu_stick(&m, 1, 5 * S);
+    return m;
+}
+
+static void menu_openipc_profile(void)
+{
+    n3_menu m = openipc_ready();
+    CHECK(m.profile == MENU_OPENIPC && m.cur_ch == 3);
+    CHECK(menu_row_count(MP_MAIN) == 7 && OMAIN_ROWS == 4);
+    CHECK(menu_row_count(MP_OPENIPC_DETAILS) == 0);
+    CHECK(menu_openipc_mhz(149) == 5745 && menu_openipc_mhz(161) == 5805 && menu_openipc_mhz(36) == 0);
+    CHECK(menu_openipc_index(161) == 3 && menu_openipc_index(164) == -1);
+
+    CHECK(act(&m, MK_OK, 10 * S) == ACT_NONE && m.page == MP_MAIN);
+    CHECK(act(&m, MK_DOWN, 10 * S) == ACT_NONE && m.row == OMAIN_DETAILS);
+    CHECK(act(&m, MK_OK, 10 * S) == ACT_NONE && m.page == MP_OPENIPC_DETAILS);
+    CHECK(act(&m, MK_DOWN, 10 * S) == ACT_NONE && m.row == 0);
+    CHECK(act(&m, MK_RIGHT, 10 * S) == ACT_NONE && m.row == 0); /* details are read only */
+    CHECK(act(&m, MK_BACK, 10 * S) == ACT_NONE && m.page == MP_MAIN && m.row == OMAIN_DETAILS);
+    CHECK(act(&m, MK_BACK, 10 * S) == ACT_NONE && m.page == MP_CLOSED);
+
+    m = openipc_ready();
+    menu_key(&m, MK_OK, 10 * S);
+    menu_key(&m, MK_OK, 10 * S); /* Channel row */
+    CHECK(m.page == MP_CHANNEL && m.ch == 3);
+    CHECK(act(&m, MK_OK, 10 * S) == ACT_NONE && m.page == MP_MAIN && m.row == OMAIN_CHANNEL);
+    CHECK(act(&m, MK_OK, 10 * S) == ACT_NONE && m.page == MP_CHANNEL);
+    menu_key(&m, MK_LEFT, 10 * S);
+    CHECK(act(&m, MK_BACK, 10 * S) == ACT_NONE && m.page == MP_MAIN && m.cur_ch == 3);
+    menu_key(&m, MK_OK, 10 * S);
+    menu_key(&m, MK_LEFT, 10 * S);
+    CHECK(m.ch == 2);
+    menu_action a = menu_key(&m, MK_OK, 10 * S);
+    CHECK(a.act == ACT_TUNE && a.band == 0 && a.ch == 2 && m.page == MP_CLOSED);
+
+    /* The quick page from a direction push behaves like Analog's. */
+    m = openipc_ready();
+    CHECK(act(&m, MK_RIGHT, 10 * S) == ACT_NONE && m.page == MP_CHANNEL && m.quick == 1);
+    CHECK(act(&m, MK_OK, 10 * S) == ACT_NONE && m.page == MP_CLOSED);
+    m = openipc_ready();
+    menu_key(&m, MK_RIGHT, 10 * S);
+    menu_key(&m, MK_RIGHT, 10 * S);
+    CHECK(m.ch == 4 && m.quick == 2);
+    a = menu_key(&m, MK_OK, 10 * S);
+    CHECK(a.act == ACT_TUNE && a.ch == 4 && m.page == MP_CLOSED);
+    m = openipc_ready();
+    menu_key(&m, MK_DOWN, 10 * S);
+    menu_key(&m, MK_DOWN, 10 * S);
+    a = menu_key(&m, MK_OK, 10 * S);
+    CHECK(a.act == ACT_TUNE && a.ch == 4); /* Up/Down move the single-row WiFi grid too */
+
+    m = openipc_ready();
+    menu_key(&m, MK_OK, 10 * S);
+    menu_key(&m, MK_DOWN, 10 * S);
+    menu_key(&m, MK_DOWN, 10 * S);
+    a = menu_key(&m, MK_OK, 10 * S);
+    CHECK(a.act == ACT_SET && a.set == SET_STATUS_LINE && a.delta == 0 && m.page == MP_MAIN);
+    a = menu_key(&m, MK_LEFT, 10 * S);
+    CHECK(a.act == ACT_SET && a.set == SET_STATUS_LINE && a.delta == -1);
+    a = menu_key(&m, MK_RIGHT, 10 * S);
+    CHECK(a.act == ACT_SET && a.set == SET_STATUS_LINE && a.delta == 1);
+    menu_key(&m, MK_DOWN, 10 * S);
+    CHECK(m.row == OMAIN_LEAVE);
+    CHECK(act(&m, MK_OK, 10 * S) == ACT_NONE && m.page == MP_ASK_LEAVE);
+    CHECK(act(&m, MK_OK, 10 * S) == ACT_LEAVE && m.page == MP_CLOSED);
+
+    menu_init_openipc(&m, 3, 100 * S);
+    menu_key(&m, MK_OK, 101 * S);
+    for (int i = 0; i < 10; i++) CHECK(act(&m, MK_OK, 101 * S) == ACT_NONE && m.page == MP_LOADING);
+    menu_stick(&m, 0, 102 * S);
+    menu_tick(&m, 162 * S);
+    CHECK(m.page == MP_NOSTICK);
+    CHECK(act(&m, MK_OK, 163 * S) == ACT_NONE); /* no Analog Record action */
+}
+
+static void menu_openipc_flow(void)
+{
+    const uint64_t hold = 1200000;
+    uint64_t down = 0;
+    CHECK(openipc_back_event(&down, 0, S, hold) == OB_NONE); /* stray release */
+    CHECK(openipc_back_event(&down, 1, S, hold) == OB_NONE);
+    CHECK(openipc_back_event(&down, 0, S + hold - 1, hold) == OB_TAP);
+    CHECK(!down && !openipc_back_held(down, 5 * S, hold));
+    CHECK(openipc_back_event(&down, 1, 2 * S, hold) == OB_NONE);
+    CHECK(openipc_back_event(&down, 2, 3 * S, hold) == OB_NONE); /* autorepeat */
+    CHECK(!openipc_back_held(down, 2 * S + hold - 1, hold));
+    CHECK(openipc_back_held(down, 2 * S + hold, hold));
+    CHECK(openipc_back_event(&down, 0, 2 * S + hold, hold) == OB_HOLD);
+    CHECK(!down);
+
+    openipc_retune r = { .target = 165, .deadline = S + OPENIPC_RETUNE_US };
+    CHECK(openipc_retune_poll(&r, 161, 1, S) == OT_WAIT);
+    CHECK(openipc_retune_poll(&r, 165, 2, 2 * S) == OT_WAIT);
+    CHECK(openipc_retune_poll(&r, 165, 2, 2 * S + 250000) == OT_WAIT); /* same file */
+    CHECK(openipc_retune_poll(&r, 161, 3, 3 * S) == OT_WAIT); /* rollback */
+    CHECK(openipc_retune_poll(&r, 165, 4, 4 * S) == OT_WAIT);
+    CHECK(openipc_retune_poll(&r, 165, 5, 5 * S) == OT_CONFIRMED);
+    r = (openipc_retune){ .target = 153, .deadline = S + OPENIPC_RETUNE_US };
+    CHECK(openipc_retune_poll(&r, 153, 1, 2 * S) == OT_WAIT);
+    CHECK(openipc_retune_poll(&r, 153, 1, 5 * S) == OT_TIMEOUT);
+}
+
 static void suite_menu(void)
 {
     menu_opening();
@@ -338,6 +446,8 @@ static void suite_menu(void)
     menu_back_and_rows();
     menu_channel();
     menu_actions();
+    menu_openipc_profile();
+    menu_openipc_flow();
 }
 
 /* ---- HUD ---- */
@@ -1198,6 +1308,119 @@ static void draw_banner(void)
     ui_banner_above(&list, "one too many", UI_FG);
     CHECK(list.areas == 3);
 }
+
+static ui_view openipc_view(menu_page_t page)
+{
+    g_m = openipc_ready();
+    if (page == MP_LOADING || page == MP_NOSTICK) {
+        menu_stick(&g_m, 0, 10 * S);
+        menu_key(&g_m, MK_OK, page == MP_LOADING ? 11 * S : 71 * S);
+    } else if (page != MP_CLOSED) {
+        g_m.page = page;
+        g_m.row = 0;
+    }
+    g_hud = (hud_view){ 3, WARN_NONE, 0 };
+    return (ui_view){
+        .menu = &g_m, .hud = &g_hud, .channel = "CH 161", .mhz = 5805, .db = -38, .rec_s = -1,
+        .goggles_mv = 7945, .status_line = 1,
+        .value = { [SET_STATUS_LINE] = "On" },
+        .detail = { "-38 / -42 dBm", "59.9 fps  H.265", "54248", "7", "877", "28 / 3", "4080", "0" },
+    };
+}
+
+static void draw_openipc(void)
+{
+    overlay_rect r[3] = { { 0 } };
+    ui_view v = openipc_view(MP_MAIN);
+    CHECK(draw_checked(&v, r) == 2);
+    CHECK(drew("OpenIPC") && drew("CH 161  -38 dBm") && drew("Channel") && drew("Link details") &&
+          drew("Status line") && drew("Leave OpenIPC") && drew("On") && drew("Hold Back"));
+    g_m.row = OMAIN_STATUS;
+    draw_checked(&v, r);
+    CHECK(drew("‹ On ›") && drew("toggle"));
+
+    v = openipc_view(MP_CHANNEL);
+    g_m.ch = 1; /* channel 153 */
+    CHECK(draw_checked(&v, r) == 2);
+    CHECK(drew("Channel") && drew("Active: 161") && drew("cancel") && drew("apply") &&
+          drew("149") && drew("153") && drew("165") && drew("5765 MHz") && !drew("Current channel"));
+    g_m.ch = g_m.cur_ch;
+    g_m.quick = 1;
+    draw_checked(&v, r);
+    CHECK(drew("Quick channel") && drew("Current channel") && drew("done") && !drew("apply"));
+
+    v = openipc_view(MP_OPENIPC_DETAILS);
+    CHECK(draw_checked(&v, r) == 2);
+    CHECK(drew("Link details") && drew("RADIO LINK") && drew("VIDEO DECODER") &&
+          drew("Antenna RSSI") && drew("-38 / -42 dBm") && drew("59.9 fps  H.265") && drew("Decoder errors"));
+    const overlay_px pick = overlay_px_of(UI_PICK);
+    for (unsigned i = 0; i < list.count; i++)
+        CHECK(list.item[i].color.y != pick.y || list.item[i].color.cb != pick.cb || list.item[i].color.cr != pick.cr);
+
+    v = openipc_view(MP_NOSTICK);
+    CHECK(draw_checked(&v, r) == 2);
+    CHECK(drew("The joystick is not available.") && drew("Hold Back for 1.2 s to leave.") && !drew("Record"));
+
+    v = openipc_view(MP_ASK_LEAVE);
+    CHECK(draw_checked(&v, r) == 2);
+    CHECK(drew("Leave OpenIPC?") && drew("normal DJI screen returns."));
+
+    v = openipc_view(MP_CLOSED);
+    CHECK(draw_checked(&v, r) == 1 && !drew("OpenIPC")); /* Live view only has the status line. */
+    v.status_line = 0;
+    CHECK(draw_checked(&v, r) == 0); /* Clean picture. */
+    v.openipc_target = 165;
+    CHECK(draw_checked(&v, r) == 1 && drew("Switching to CH 165") && r[0].first == UI_WARN_Y);
+    v.openipc_video = OVIDEO_NO_SIGNAL;
+    CHECK(draw_checked(&v, r) == 1 && drew("Switching channel") && drew("CH 165  /  5825 MHz"));
+    v.openipc_target = 0;
+    v.status_line = 1;
+    g_hud.bars = 0;
+    static const struct { openipc_video_state state; const char *title; } cards[] = {
+        { OVIDEO_STARTING, "Starting receiver" },
+        { OVIDEO_RADIO_UNKNOWN, "Radio status unavailable" },
+        { OVIDEO_NO_SIGNAL, "Waiting for signal" },
+        { OVIDEO_NO_VIDEO, "Waiting for video" },
+        { OVIDEO_INTERRUPTED, "Video interrupted" },
+    };
+    for (unsigned i = 0; i < sizeof cards / sizeof cards[0]; i++) {
+        v.openipc_video = cards[i].state;
+        CHECK(draw_checked(&v, r) == 2);
+        CHECK(drew(cards[i].title) && drew("CH 161  /  5805 MHz") && drew("Move 5D") && drew("Hold Back"));
+    }
+    g_m.page = MP_OPENIPC_DETAILS;
+    memset(v.detail, 0, sizeof v.detail);
+    CHECK(draw_checked(&v, r) == 3);
+    CHECK(drew("--") && drew("Video interrupted") && r[1].left > r[0].right);
+    g_m.page = MP_CLOSED;
+    g_hud.warn = WARN_NOTICE;
+    v.notice = "Could not confirm CH 165";
+    v.notice_bad = 1;
+    CHECK(draw_checked(&v, r) == 3);
+    CHECK(drew(v.notice) && drew("Video interrupted"));
+}
+
+static void draw_stride(void)
+{
+    /* The N3 decoder writes NV12 at 2048-byte stride. The menu compositor must
+     * use display columns 0..1919 and leave the padding untouched. */
+    static uint8_t frame_y[1080][2048], frame_uv[540][2048];
+    ui_view v = openipc_view(MP_MAIN);
+    ui_draw(&list, &v);
+    memset(frame_y, 90, sizeof frame_y);
+    memset(frame_uv, 90, sizeof frame_uv);
+    for (int y = 0; y < 1080; y++) ui_compose(frame_y[y], y, 0, &list);
+    for (int y = 0; y < 1080; y += 2) ui_compose(frame_uv[y / 2], y, 1, &list);
+    CHECK(frame_y[3 * (UI_PANEL_Y + 40)][3 * (UI_PANEL_X + 40)] != 90);
+    CHECK(frame_uv[3 * UI_PANEL_Y / 2][3 * UI_PANEL_X + 40] != 90);
+    int padding_changed = 0;
+    for (int y = 0; y < 1080; y++)
+        for (int x = 1920; x < 2048; x++) padding_changed += frame_y[y][x] != 90;
+    for (int y = 0; y < 540; y++)
+        for (int x = 1920; x < 2048; x++) padding_changed += frame_uv[y][x] != 90;
+    CHECK(!padding_changed);
+}
+
 static void suite_draw(void)
 {
     draw_font();
@@ -1208,6 +1431,8 @@ static void suite_draw(void)
     draw_search();
     draw_sharp();
     draw_rows_alone();
+    draw_openipc();
+    draw_stride();
 }
 
 int main(int argc, char **argv)

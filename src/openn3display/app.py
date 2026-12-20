@@ -17,11 +17,11 @@ import sys
 import threading
 import time
 import tkinter as tk
-from tkinter import messagebox
+from tkinter import filedialog, messagebox
 import traceback
 from typing import Any, Callable
 
-from . import __app_name__, __version__, update
+from . import __app_name__, __version__, bundle as _bundle, update
 from .analog import AnalogController
 from .config import StreamConfig, load_settings, save_settings
 from .device import DeviceController, stop_bundled_adb_server
@@ -32,12 +32,12 @@ from .hotkey import GlobalHotkey
 from .install import MIN_BATTERY, Goggles, Installer, Outcome, steps
 from .state import AppState, DeviceTaskRunner, StateMachine
 from .streamer import StreamStats, StreamWorker
-from .ui.pages import AnalogPage, DevicePage, LogsPage, Page, SidePanel, StreamPage
+from .ui.pages import AnalogPage, DevicePage, DigitalPage, LogsPage, Page, SidePanel, StreamPage
 from .ui.theme import BG, Theme, make_dpi_aware
 from .ui.widgets import Button, Text
 from .usb_state import UsbState, goggles_on_usb
 
-PAGES = ("Analog", "Stream", "Device", "Logs")
+PAGES = ("Analog", "Digital", "Stream", "Device", "Logs")
 WATCH_MS = 1500
 CLIPS_DIR = Path.home() / "Videos" / "OpenN3Display"
 
@@ -92,6 +92,9 @@ class OpenN3DisplayApp(tk.Tk):
         self.cfg.auto_start_device = self.cfg.auto_enable_adb = True
 
         self._destroyed = False
+        self._tk_thread = threading.current_thread()
+        self._ui_lock = threading.Lock()
+        self._ui_callbacks: list[tuple[float, Callable[[], object]]] = []
         self._log_queue: queue.Queue[str] = queue.Queue(maxsize=500)
         self._file_logger = RotatingLogWriter()
         self._file_logger.write(f"=== {__app_name__} v{__version__} session started ===")
@@ -105,6 +108,7 @@ class OpenN3DisplayApp(tk.Tk):
         self._hotkey = GlobalHotkey()
 
         self.m = Model()
+        self._refresh_gs_key_model()
         self._page = "Analog"
         self._recent_log: list[str] = []
         self._status_epoch = 0  # a reading started before the last change is dropped
@@ -130,6 +134,7 @@ class OpenN3DisplayApp(tk.Tk):
         self.bind_all("<MouseWheel>", self._on_wheel)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.after(100, self._drain_queues)
+        self.after(20, self._pump_ui_callbacks)
         self.after(200, self._watch)
         self.after(700, self._probe_gpu_async)
         self.after(500, self._app_update_startup)  # runs once the main loop has drawn the window
@@ -171,10 +176,11 @@ class OpenN3DisplayApp(tk.Tk):
         self._holder.pack(side="left", fill="both", expand=True, padx=(px(14), px(16)), pady=(0, px(16)))
         self._analog = AnalogPage(self._holder, t, self._act, self._on_pick_channel)
         self._analog.choose("R", 5)
+        self._digital = DigitalPage(self._holder, t, self._act)
         self._stream = StreamPage(self._holder, t, self._act, self._change_settings, self.cfg, monitor_count())
         self._logs = LogsPage(self._holder, t, self._act, self._on_read_goggles_logs)
         self._pages: dict[str, Page] = {
-            "Analog": self._analog, "Stream": self._stream,
+            "Analog": self._analog, "Digital": self._digital, "Stream": self._stream,
             "Device": DevicePage(self._holder, t, self._act), "Logs": self._logs,
         }
 
@@ -252,10 +258,46 @@ class OpenN3DisplayApp(tk.Tk):
                 return
             fn()
 
+        if threading.current_thread() is not self._tk_thread:
+            # macOS Tk accepts after() from a worker thread but often never runs it.
+            # Queue it here; the Tk thread drains the queue in _pump_ui_callbacks().
+            due = time.monotonic() + max(0, ms) / 1000.0
+            with self._ui_lock:
+                if not (self._closing or self._destroyed):
+                    self._ui_callbacks.append((due, _wrapped))
+            return
         try:
             self.after(ms, _wrapped)
         except (tk.TclError, RuntimeError):
             pass
+
+    def _pump_ui_callbacks(self) -> None:
+        """Run callbacks posted by worker threads, on the Tk thread only."""
+        if self._closing or self._destroyed:
+            return
+        now = time.monotonic()
+        ready: list[Callable[[], object]] = []
+        with self._ui_lock:
+            if self._ui_callbacks:
+                pending: list[tuple[float, Callable[[], object]]] = []
+                for due, fn in self._ui_callbacks:
+                    if due <= now:
+                        ready.append(fn)
+                    else:
+                        pending.append((due, fn))
+                self._ui_callbacks = pending
+        for fn in ready:
+            if self._closing or self._destroyed:
+                break
+            try:
+                fn()
+            except Exception:
+                self.report_callback_exception(*sys.exc_info())
+        if not (self._closing or self._destroyed):
+            try:
+                self.after(20, self._pump_ui_callbacks)
+            except (tk.TclError, RuntimeError):
+                pass
 
     def _log(self, msg: str) -> None:
         self._file_logger.write(msg)
@@ -333,9 +375,16 @@ class OpenN3DisplayApp(tk.Tk):
             "refresh": self._on_check_again,
             "home": self._on_home,
             "review": lambda: self._set(setup="review"),
-            "install": self._on_install,
-            "reinstall": lambda: self._on_install(reinstall=True),
+            "install": lambda: self._on_install(target="analog"),
+            "install_digital": lambda: self._on_install(target="digital"),
+            "reinstall": lambda: self._on_install(reinstall=True, target="analog"),
+            "reinstall_digital": lambda: self._on_install(reinstall=True, target="digital"),
+            "uninstall_analog": lambda: self._on_uninstall_component("analog"),
+            "uninstall_digital": lambda: self._on_uninstall_component("digital"),
             "pc_only": self._on_pc_only,
+            "choose_gs_key": self._on_choose_gs_key,
+            "use_default_gs_key": self._on_use_default_gs_key,
+            "apply_gs_key": self._on_apply_gs_key,
             "uninstall": self._on_ask_uninstall,
             "uninstall_no": lambda: self._set(uninstall=""),
             "uninstall_yes": self._on_uninstall_everything,
@@ -402,6 +451,8 @@ class OpenN3DisplayApp(tk.Tk):
             save_settings(cfg)
         except (OSError, ValueError) as exc:
             self._notify("Couldn't save this setting", str(exc))
+        if "gs_key_path" in changes:
+            self._refresh_gs_key_model()
         self._render()
 
     def _open_folder(self, folder: Path, select: Path | None = None) -> None:
@@ -628,19 +679,28 @@ class OpenN3DisplayApp(tk.Tk):
 
     # ------------------------------------------------------------ Install --
 
-    def _on_install(self, reinstall: bool = False) -> None:
+    def _on_install(self, reinstall: bool = False, target: str | None = None) -> None:
         m, cfg = self.m, self.cfg
         retry = m.setup == "failed"
         if m.goggles is None and not retry:
             return
+        if target is None:
+            target = m.install_target if retry else ("digital" if self._page == "Digital" else "analog")
+        components = _bundle.normalize_components(target)
+        if len(components) != 1:
+            return
+        m.install_target = components[0]  # type: ignore[assignment]
         m.reinstall = reinstall or (retry and m.reinstall)
         if m.goggles is not None:
             if m.goggles.battery is None or m.goggles.battery < MIN_BATTERY:
                 self._set(setup="battery")
                 return
-            m.steps = steps(m.goggles, reinstall=m.reinstall)
-            m.old_version = m.goggles.version
-            m.first_time = m.goggles.installed.menu == "none" and m.goggles.installed.data == "none"
+            m.steps = steps(m.goggles, components=components, reinstall=m.reinstall)
+            m.old_version = (
+                m.goggles.installed.component_version(components[0])
+                or m.goggles.version
+            )
+            m.first_time = all(m.goggles.component_state(name) == "none" for name in components)
             self._restart_boot_id = m.goggles.boot_id
         again = m.reinstall
         pending = m.outcome is not None and m.outcome.undo_pending
@@ -650,7 +710,9 @@ class OpenN3DisplayApp(tk.Tk):
             self._safe_after(0, lambda: self._set(marks={**self.m.marks, key: state}))
 
         def work() -> None:
-            out = Installer(cfg, on_log=self._log, on_step=on_step).run(reinstall=again)
+            out = Installer(cfg, on_log=self._log, on_step=on_step).run(
+                components=components, reinstall=again
+            )
             if not out.ok and not out.failed and pending:
                 out = replace(out, undo_pending=True)  # this try stopped before it could look
             self._log(f"Install: {'done' if out.ok else 'stopped at ' + (out.failed or 'the first checks')}. {out.message}")
@@ -662,7 +724,7 @@ class OpenN3DisplayApp(tk.Tk):
             self._safe_after(0, lambda: self._after_install(out, reading))
 
         started = self._run_serialized_device_op(
-            "Installing Analog", work, critical=True,
+            "Installing features", work, critical=True,
             on_error=lambda text: self._after_install(Outcome(False, text), None),
         )
         if not started:
@@ -727,9 +789,146 @@ class OpenN3DisplayApp(tk.Tk):
             self._log(f"Fast network: {msg}")
         return "" if ok else "The goggles' USB network on this PC is still set by hand (see the log)."
 
+    # ------------------------------------------------------------ OpenIPC GS key --
+
+    def _refresh_gs_key_model(self) -> None:
+        path = (self.cfg.gs_key_path or "").strip()
+        self.m.gs_key_path = path
+        self.m.gs_key_valid = True
+        if not path:
+            return
+        try:
+            _bundle.read_gs_key(path)
+        except ValueError as exc:
+            self.m.gs_key_valid = False
+            self._log(f"GS key selection is not usable: {exc}")
+
+    def _persist_gs_key_path(self, path: str) -> bool:
+        old = self.cfg.gs_key_path
+        self.cfg.gs_key_path = path
+        try:
+            save_settings(self.cfg)
+        except OSError as exc:
+            self.cfg.gs_key_path = old
+            self._notify("Couldn't save the GS key choice", str(exc), page="Digital")
+            return False
+        self._refresh_gs_key_model()
+        return True
+
+    def _on_choose_gs_key(self) -> None:
+        if not self._fsm.is_idle or self.m.working or self.m.live.running:
+            return
+        path = filedialog.askopenfilename(
+            parent=self,
+            title="Choose OpenIPC GS key",
+            filetypes=[("GS key", "*.key"), ("All files", "*.*")],
+        )
+        if not path:
+            return
+        try:
+            key = _bundle.read_gs_key(path)
+        except ValueError as exc:
+            self._notify("Invalid GS key", str(exc), page="Digital")
+            return
+        if not self._persist_gs_key_path(str(Path(path))):
+            return
+        name = Path(path).name
+        self._log(f"OpenIPC GS key selected: {name}")
+        installed = (
+            self.m.goggles is not None and self.m.goggles.component_state("digital") != "none"
+        )
+        if installed:
+            self._apply_gs_key(key, "GS key updated", f"{name} saved. Start OpenIPC to use it.")
+        else:
+            self._notify("GS key selected", f"{name} will be written when Digital is installed.", page="Digital")
+
+    def _on_use_default_gs_key(self) -> None:
+        if not self._fsm.is_idle or self.m.working or self.m.live.running:
+            return
+        if not self._persist_gs_key_path(""):
+            return
+        try:
+            key = _bundle.bundled_gs_key()
+        except ValueError as exc:
+            self._notify("Default GS key is unavailable", str(exc), page="Digital")
+            return
+        self._log("OpenIPC GS key selection: bundled default")
+        installed = (
+            self.m.goggles is not None and self.m.goggles.component_state("digital") != "none"
+        )
+        if installed:
+            self._apply_gs_key(key, "GS key reset", "Bundled PixelPilot-compatible key saved.")
+        else:
+            self._notify("Default GS key selected", "It will be written when Digital is installed.", page="Digital")
+
+    def _on_apply_gs_key(self) -> None:
+        if not self._fsm.is_idle or self.m.working or self.m.live.running:
+            return
+        if self.m.goggles is None or self.m.goggles.component_state("digital") == "none":
+            self._notify("GS key not sent", "Install Digital before applying a GS key.", page="Digital")
+            return
+        path = (self.cfg.gs_key_path or "").strip()
+        try:
+            key = _bundle.read_gs_key(path) if path else _bundle.bundled_gs_key()
+        except ValueError as exc:
+            self._notify("Invalid GS key", str(exc), page="Digital")
+            return
+        name = Path(path).name if path else "the bundled default key"
+        self._apply_gs_key(key, "GS key updated", f"{name} saved. Start OpenIPC to use it.")
+
+    def _apply_gs_key(self, key: bytes, ok_title: str, ok_text: str) -> None:
+        self._analog_op(
+            "gs_key",
+            "Updating GS key",
+            lambda ctl: ctl.install_gs_key(key),
+            "GS key wasn't changed",
+            after=lambda: self._notify(ok_title, ok_text, page="Digital"),
+            page="Digital",
+        )
+
     def _on_ask_uninstall(self) -> None:
         self.m.uninstall = "ask"
         self._select_page("Device")
+
+    def _on_uninstall_component(self, component: str) -> None:
+        if not self._fsm.is_idle or self.m.working or self.m.live.running:
+            return
+        g = self.m.goggles
+        if g is None or g.component_state(component) == "none":
+            return
+        label = "Digital" if component == "digital" else "Analog"
+        page = label
+        cfg = self.cfg
+        self.m.analog_busy = f"uninstall_{component}"
+
+        def work() -> None:
+            ctl = AnalogController(cfg, on_log=self._log)
+            ok, msg = ctl.uninstall_component(component)
+            self._log(f"Uninstall {label}: {'done' if ok else 'failed'}. {msg}")
+            reading: Reading | None = None
+            if ok:
+                try:
+                    reading = read_goggles(cfg)
+                except Exception as exc:
+                    self._log(f"Reading the goggles failed: {exc}")
+            self._safe_after(0, lambda: self._after_uninstall(ok, msg, label, page, reading))
+
+        self._run_serialized_device_op(
+            f"Uninstalling {label}",
+            work,
+            critical=True,
+            on_done=lambda: self._set(analog_busy=""),
+        )
+
+    def _after_uninstall(
+        self, ok: bool, msg: str, label: str, page: str, reading: Reading | None
+    ) -> None:
+        if reading is not None:
+            self._apply_reading(reading)
+        if ok:
+            self._notify(f"{label} uninstalled", f"{label} was removed from the goggles.", page=page)
+        else:
+            self._notify(f"{label} wasn't uninstalled", last_line(msg), page=page)
 
     def _on_uninstall_everything(self) -> None:
         cfg = self.cfg
@@ -753,7 +952,7 @@ class OpenN3DisplayApp(tk.Tk):
     # ------------------------------------------------------------ Analog --
 
     def _analog_op(self, busy: str, badge: str, call: Callable[[AnalogController], tuple[bool, str]], failed: str,
-                   after: Callable[[], None] | None = None) -> None:
+                   after: Callable[[], None] | None = None, page: str = "Analog") -> None:
         """Run one Analog command, then show what the goggles are doing."""
         cfg = self.cfg
         self.m.analog_busy = busy
@@ -771,7 +970,7 @@ class OpenN3DisplayApp(tk.Tk):
                     on = self.m.live
                     if busy == "tune" and on.running and on.channel:
                         self._analog.choose(on.channel[0], int(on.channel[1:]))
-                    self._notify(failed, last_line(msg), page="Analog")
+                    self._notify(failed, last_line(msg), page=page)
                 elif after is not None:
                     after()
 
@@ -1143,7 +1342,9 @@ class OpenN3DisplayApp(tk.Tk):
             return "Stop streaming first, then update the app."
         if m.setup == "install" or self._tasks.has_active_exclusive or m.working:
             return "Wait until the goggles are free, then update the app."
-        if (m.outcome is not None and m.outcome.undo_pending) or (m.goggles and m.goggles.installed.interrupted):
+        if (m.outcome is not None and m.outcome.undo_pending) or (
+            m.goggles and any(m.goggles.component_pending(name) for name in m.goggles.components)
+        ):
             return "The goggles' last install is unfinished. Finish it with Repair first, then update the app."
         return ""
 

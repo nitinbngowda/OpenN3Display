@@ -57,14 +57,42 @@ function Copy-CheckedTool([string]$Name, [string]$Src, [string]$Dst, [string]$Sh
 $BuildStart = Get-Date
 Push-Location $Root
 try {
-    if ($StrictRelease -and -not $Portable) {
-        Write-Warning "-StrictRelease only checks the portable package; add -Portable to build it."
-    }
     if ($Portable) { $OneDir = $true }
     $ModeFlag = if ($OneDir) { "--onedir" } else { "--onefile" }
     $WinFlag  = if ($Console) { "--console" } else { "--windowed" }
 
     $ExtraData = @()
+
+    # Both installers need OpenDJI's two-domain helper to write the goggles
+    # menu and /cache persistence through dji_services. Prefer the copy in this
+    # checkout, then the environment override and the traditional sibling clone.
+    if (-not $OpenDjiRoot) {
+        $OpenDjiCandidates = @()
+        if ($env:OPENDJI_ROOT) { $OpenDjiCandidates += $env:OPENDJI_ROOT }
+        $OpenDjiCandidates += @(
+            (Join-Path $Root "opendji"),
+            (Join-Path $Root "OpenDJI"),
+            (Join-Path (Split-Path -Parent $Root) "OpenDJI")
+        )
+        foreach ($candidate in $OpenDjiCandidates) {
+            if (Test-Path (Join-Path $candidate "tools\root\vendor_push.py")) {
+                $OpenDjiRoot = $candidate
+                break
+            }
+        }
+    }
+    $OdjiRootSrc = if ($OpenDjiRoot) { Join-Path $OpenDjiRoot "tools\root\vendor_push.py" } else { "" }
+    $OdjiDumlSrc = if ($OpenDjiRoot) { Join-Path $OpenDjiRoot "tools\duml\duml" } else { "" }
+    $HasOpenDji = [bool]($OdjiRootSrc -and (Test-Path $OdjiRootSrc) -and (Test-Path $OdjiDumlSrc))
+    if ($HasOpenDji) {
+        Write-Host "Bundling OpenDJI dji_services helper from $OpenDjiRoot..."
+        $ExtraData += @("--add-data", "$OdjiRootSrc;opendji\tools\root")
+        $ExtraData += @("--add-data", "$OdjiDumlSrc;opendji\tools\duml\duml")
+    } elseif ($StrictRelease) {
+        throw "-StrictRelease: OpenDJI (tools\root\vendor_push.py and tools\duml\duml) was not found. Pass -OpenDjiRoot, set OPENDJI_ROOT, or place OpenDJI beside/in the project."
+    } else {
+        Write-Warning "OpenDJI helper was not found. This package can stream, but cannot install the goggles menu or Persistent Root."
+    }
     $DxgiCpp = Join-Path $Root "host\dxgi-nvenc-sender\n3_dxgi_nvenc.cpp"
     $DxgiPre = Join-Path $Root "host\dxgi-nvenc-sender\n3_dxgi_nvenc.exe"
     $DxgiSums = Join-Path $Root "host\dxgi-nvenc-sender\SHA256SUMS.txt"
@@ -207,27 +235,14 @@ try {
             }
         }
 
-        # Optionally bundle MIT OpenDJI vendor_push.py + duml package if present locally
-        if (-not $OpenDjiRoot) {
-            if ($env:OPENDJI_ROOT) {
-                $OpenDjiRoot = $env:OPENDJI_ROOT
-            } else {
-                $SiblingOpenDji = Join-Path (Split-Path -Parent $Root) "OpenDJI"
-                if (Test-Path $SiblingOpenDji) { $OpenDjiRoot = $SiblingOpenDji }
-            }
-        }
-        $OdjiRootSrc = if ($OpenDjiRoot) { Join-Path $OpenDjiRoot "tools\root\vendor_push.py" } else { "" }
-        $OdjiDumlSrc = if ($OpenDjiRoot) { Join-Path $OpenDjiRoot "tools\duml\duml" } else { "" }
-        if ($OdjiRootSrc -and (Test-Path $OdjiRootSrc) -and (Test-Path $OdjiDumlSrc)) {
+        # Also keep the MIT OpenDJI helper beside the portable executable, where
+        # paths.py finds it without environment variables or a sibling checkout.
+        if ($HasOpenDji) {
             $OdjiRootDst = Join-Path $DistDir "opendji\tools\root"
             $OdjiDumlDst = Join-Path $DistDir "opendji\tools\duml\duml"
             New-Item -ItemType Directory -Force -Path $OdjiRootDst, $OdjiDumlDst | Out-Null
             Copy-Item $OdjiRootSrc (Join-Path $OdjiRootDst "vendor_push.py") -Force
             Copy-Item (Join-Path $OdjiDumlSrc "*.py") $OdjiDumlDst -Force
-        } elseif ($StrictRelease) {
-            throw "-StrictRelease: OpenDJI (tools\root\vendor_push.py and tools\duml\duml) was not found. Pass -OpenDjiRoot or set OPENDJI_ROOT."
-        } else {
-            Write-Host "Note: OpenDJI not found locally; skipping optional legacy /vendor push helper (not needed for default VIDEO0 mode)."
         }
 
         # Copy README, LICENSE, and THIRD_PARTY_NOTICES into portable folder

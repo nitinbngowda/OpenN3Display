@@ -21,7 +21,7 @@ GAP = 14  # between cards
 class SidePanel(Box):
     """The goggles on the left: picture, state and facts."""
 
-    FACTS = ("Firmware", "Battery", "Persistent Root", "Analog")
+    FACTS = ("Firmware", "Battery", "Persistent Root", "Analog", "Digital")
 
     def __init__(self, parent: tk.Misc, theme: Theme) -> None:
         super().__init__(parent, theme)
@@ -281,10 +281,18 @@ class AnalogPage(Page):
                 bullet(inner, t, point, t.body).pack(fill="x", pady=px(2))
             line = frame(inner)
             line.pack(fill="x", pady=(px(14) if offer.points else 0, 0))
-            self._offer_button = Button(line, t, offer.button[0], lambda a=offer.button[1]: self.act(a))
-            self._offer_button.pack(side="left", padx=(0, px(16)))
+            self._offer_buttons = [Button(line, t, offer.button[0], lambda a=offer.button[1]: self.act(a))]
+            if offer.secondary:
+                self._offer_buttons.append(
+                    Button(line, t, offer.secondary[0], lambda a=offer.secondary[1]: self.act(a),
+                           kind="ghost")
+                )
+            for button in self._offer_buttons:
+                button.pack(side="left", padx=(0, px(12)))
             Text(line, offer.note, t.small, fg=SUB, wrap=True).pack(side="left", fill="x", expand=True)
-        self._offer_button.update_button(enabled=flow.allowed(m, offer.button[1]))
+        buttons = [offer.button, *((offer.secondary,) if offer.secondary else ())]
+        for button, (_text, action) in zip(self._offer_buttons, buttons):
+            button.update_button(enabled=flow.allowed(m, action))
 
     def show(self, m: Model, cfg: StreamConfig) -> None:
         if not self._present(m, flow.analog_view(m)):
@@ -327,6 +335,35 @@ LIVE_HINT = Strip(
     "On the goggles",
     "OK opens the menu. Push the joystick to pick a channel, then press OK. Hold Back for the DJI screen.",
 )
+
+
+class DigitalPage(Page):
+    """External RTL8812AU receiver: installation, status and GS key."""
+
+    name = "Digital"
+
+    def __init__(self, parent: tk.Misc, theme: Theme, act: Act) -> None:
+        super().__init__(parent, theme, act)
+        body = self.home.body
+        self.status = StripCard(body, theme, act)
+        self.gs_key = StripCard(body, theme, act)
+        self.hint = StripCard(body, theme, act)
+
+    def show(self, m: Model, cfg: StreamConfig) -> None:
+        if not self._present(m, flow.digital_view(m)):
+            return
+        self.status.show(flow.digital_strip(m), m)
+        self.gs_key.show(flow.gs_key_strip(m), m)
+        self.hint.show(DIGITAL_HINT, m)
+        stack([(self.status, True), (self.gs_key, True), (self.hint, True)], self.theme.px(GAP))
+
+
+DIGITAL_HINT = flow.Strip(
+    "On the goggles",
+    "Open Settings > External OpenIPC, choose a WiFi channel if needed, then press Start External OpenIPC. "
+    "Hold Back for 1.2 s to leave.",
+)
+
 
 # ------------------------------------------------------------------ Stream
 

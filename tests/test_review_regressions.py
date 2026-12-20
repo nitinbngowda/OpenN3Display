@@ -461,7 +461,10 @@ def test_query_analog_status_reuses_supplied_persist_armed() -> None:
     ctl.dev.check_persistent_root.assert_not_called()
 
 
-def test_run_in_dji_services_waits_for_adb_ready_when_connected(monkeypatch, tmp_path: Path) -> None:
+@pytest.mark.parametrize(("platform", "restarts_adb"), [("win32", True), ("darwin", False)])
+def test_run_in_dji_services_restarts_adb_only_when_needed(
+    monkeypatch, tmp_path: Path, platform: str, restarts_adb: bool
+) -> None:
     import sys
     import types
 
@@ -483,6 +486,7 @@ def test_run_in_dji_services_waits_for_adb_ready_when_connected(monkeypatch, tmp
     monkeypatch.setitem(sys.modules, "usb", fake_usb)
     monkeypatch.setitem(sys.modules, "usb.core", fake_usb_core)
     monkeypatch.setattr("openn3display.device.find_opendji_root", lambda _p="": tmp_path)
+    monkeypatch.setattr("openn3display.device.sys.platform", platform)
 
     dev = DeviceController(StreamConfig())
     adb_calls: list[tuple[str, ...]] = []
@@ -500,9 +504,29 @@ def test_run_in_dji_services_waits_for_adb_ready_when_connected(monkeypatch, tmp
     rc, err = dev.run_in_dji_services("echo ok")
     assert rc == 0
     assert err == ""
-    assert state_count["n"] == 3
-    assert ("kill-server",) in adb_calls
-    assert ("start-server",) in adb_calls
+    assert (("kill-server",) in adb_calls) is restarts_adb
+    assert (("start-server",) in adb_calls) is restarts_adb
+    assert state_count["n"] == (3 if restarts_adb else 0)
+
+
+def test_stop_glasses_clean_skips_usb_helper_after_clean_stop() -> None:
+    from openn3display.analog import AnalogController
+
+    ctl = AnalogController(StreamConfig())
+
+    def fake_shell(cmd: str, timeout: float = 20.0) -> subprocess.CompletedProcess[str]:
+        if cmd == "getprop init.svc.dji_glasses":
+            return subprocess.CompletedProcess(["adb"], 0, "stopped\n", "")
+        if "grep -c 0x1c00" in cmd:
+            return subprocess.CompletedProcess(["adb"], 0, "0\n", "")
+        return subprocess.CompletedProcess(["adb"], 0, "", "")
+
+    ctl.dev.shell = MagicMock(side_effect=fake_shell)  # type: ignore[method-assign]
+    ctl.dev.run_in_dji_services = MagicMock(
+        side_effect=AssertionError("USB helper should not be needed")
+    )  # type: ignore[method-assign]
+    ctl._stop_glasses_clean()
+    ctl.dev.run_in_dji_services.assert_not_called()
 
 
 def test_serialized_device_op_refreshes_only_after_fsm_idle() -> None:

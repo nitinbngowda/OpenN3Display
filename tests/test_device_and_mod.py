@@ -282,6 +282,7 @@ def test_stop_video0_receiver_verifies_exit_after_sigkill(monkeypatch):
 def test_start_receiver_video0_detects_early_process_exit(monkeypatch):
     cfg = StreamConfig(receiver_backend="video0", auto_enable_adb=False, listen_timeout_sec=20.0)
     dev = DeviceController(cfg)
+    launches: list[str] = []
     monkeypatch.setattr(dev, "sync_video0_binary", lambda: (True, "ok"))
     monkeypatch.setattr(dev, "stop_stock_ui", lambda: (True, "stopped"))
     monkeypatch.setattr(dev, "_stop_video0_receiver", lambda: True)
@@ -290,6 +291,7 @@ def test_start_receiver_video0_detects_early_process_exit(monkeypatch):
 
     def fake_shell(cmd: str, timeout: float = 15.0):
         if "nohup" in cmd:
+            launches.append(cmd)
             return subprocess.CompletedProcess(["adb"], 0, "", "")
         if "/proc/net/tcp" in cmd:
             return subprocess.CompletedProcess(["adb"], 1, "", "")
@@ -314,6 +316,8 @@ def test_start_receiver_video0_detects_early_process_exit(monkeypatch):
     assert "exited before LISTEN" in msg
     assert "vdec open failed" in msg
     assert restored == [True]
+    assert len(launches) == 1
+    assert "--codec h265" not in launches[0] and "--openipc-menu" not in launches[0]
 
 
 def _boot(tmp_path, *, ends_after=None, clears_at=(0,), uninstall_at=None):
@@ -391,7 +395,7 @@ def test_persistent_root_install_check_and_uninstall(monkeypatch, tmp_path):
     def fake_shell(cmd: str, timeout: float = 15.0):
         if "ro.product.device" in cmd:
             return subprocess.CompletedProcess(["adb"], 0, "DEV=e3t_zv300\nFW1=01.00.0900\n", "")
-        if "cat /data/local/tmp/odji/pchk" in cmd:
+        if "cat /data/local/tmp/odji/pchk_" in cmd:
             txt = "ARMED\n" if armed_state["armed"] else "NO\n"
             return subprocess.CompletedProcess(["adb"], 0, txt, "")
         if "tail -n 3 /data/local/tmp/odji/persist.log" in cmd:
@@ -422,7 +426,7 @@ def test_persistent_root_install_check_and_uninstall(monkeypatch, tmp_path):
     ok_u, msg_u = dev.uninstall_persistent_root()
     assert ok_u is True
     assert "100% stock" in msg_u
-    assert "early_boots" in dji_cmds[-2] and all(len(c) < 250 for c in dji_cmds)
+    assert any("early_boots" in c for c in dji_cmds) and all(len(c) < 250 for c in dji_cmds)
     armed2, _ = dev.check_persistent_root()
     assert armed2 is False
 

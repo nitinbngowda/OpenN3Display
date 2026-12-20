@@ -6,7 +6,8 @@
 
 typedef enum { MK_UP, MK_DOWN, MK_LEFT, MK_RIGHT, MK_OK, MK_BACK } menu_key_t;
 typedef enum { MP_CLOSED, MP_LOADING, MP_NOSTICK, MP_MAIN, MP_CHANNEL, MP_PICTURE,
-               MP_RECORDINGS, MP_ADVANCED, MP_ASK_SCAN, MP_ASK_LEAVE } menu_page_t;
+               MP_RECORDINGS, MP_ADVANCED, MP_ASK_SCAN, MP_ASK_LEAVE,
+               MP_OPENIPC_DETAILS } menu_page_t;
 typedef enum { SET_ASPECT, SET_SATURATION, SET_BW, SET_STANDARD, SET_STATUS_LINE,
                SET_FORMAT, SET_DECODER, SET_AUTOLEVEL, SET_ANTENNA, SET_VSIGN,
                /* picture tuning: levels neutral, the two filters on by default (MENU_*_DEFAULT) */
@@ -20,6 +21,9 @@ typedef enum { ACT_NONE, ACT_TUNE, ACT_SCAN, ACT_LEAVE, ACT_RECORD, ACT_SET,
  * is the default. The receiver runs QUAD as DUAL with radio hooks that lack 4-antenna support, and on one antenna
  * at 20 MHz; the setting itself is kept, so 10 MHz brings QUAD back (s2_sdr_daemon_n3.c ant_in_use). */
 enum { ANT_AUTO, ANT_2, ANT_3, ANT_DUAL, ANT_QUAD, ANT_MODES, ANT_DEFAULT = ANT_QUAD };
+/* The same state machine drives both receivers. Analog is the default so every
+ * existing caller and test keeps its page contents and channel grid. */
+typedef enum { MENU_ANALOG, MENU_OPENIPC } menu_profile_t;
 typedef struct { menu_act_t act; menu_setting_t set; int delta, band, ch; } menu_action;
 typedef struct {
     menu_page_t page; int row;        /* row: selected row on the page */
@@ -28,12 +32,32 @@ typedef struct {
     int cur_band, cur_ch;             /* tuned channel; cur_band -1: not in the grid */
     int stick, quick;                 /* quick: channel page opened by a joystick push; 2: moved since */
     uint64_t no_stick_since, ok_after, last_key;
+    menu_profile_t profile;           /* appended: an empty n3_menu stays Analog */
 } n3_menu;
 #define MENU_NO_STICK_US 60000000ULL
 #define MENU_OK_GUARD_US 500000ULL
 #define MENU_QUICK_US 5000000ULL
 #define MENU_BANDS 5
 #define MENU_CHANNELS 8
+#define MENU_OPENIPC_CHANNELS 5
+static const int k_menu_openipc_channels[MENU_OPENIPC_CHANNELS] = { 149, 153, 157, 161, 165 };
+static int menu_openipc_index(int channel)
+{
+    for (int i = 0; i < MENU_OPENIPC_CHANNELS; i++)
+        if (k_menu_openipc_channels[i] == channel) return i;
+    return -1;
+}
+static unsigned menu_openipc_mhz(int channel)
+{
+    switch (channel) {
+    case 149: return 5745;
+    case 153: return 5765;
+    case 157: return 5785;
+    case 161: return 5805;
+    case 165: return 5825;
+    default: return 0;
+    }
+}
 /* Streak filter and Mono comb filter start on, as the receiver's own g_despike / g_mono_comb do
  * (ANALOG_RESEARCH.md section 36). Brightness, contrast, gamma and sharpness start at 0. */
 #define MENU_DESPIKE_DEFAULT 1
@@ -48,7 +72,10 @@ typedef struct {
 #define MENU_PAGE_ROWS 8
 
 /* What each row of a settings page changes; the main page's rows are MAIN_*. */
-enum { ROW_CLIPS = SET_COUNT };
+enum { ROW_CLIPS = SET_COUNT,
+       ROW_OPENIPC_RSSI, ROW_OPENIPC_VIDEO, ROW_OPENIPC_WFB, ROW_OPENIPC_LOST,
+       ROW_OPENIPC_FEC, ROW_OPENIPC_HEVC, ROW_OPENIPC_DECODER, ROW_OPENIPC_ERRORS };
+#define OPENIPC_DETAIL_ROWS 8
 /* A page with more than MENU_PAGE_ROWS rows scrolls (menu_first_row). */
 static const uint8_t k_menu_picture[] = { SET_ASPECT, SET_SATURATION, SET_BRIGHTNESS, SET_CONTRAST, SET_SHARPNESS,
                                           SET_BW, SET_STANDARD, SET_STATUS_LINE };
@@ -56,6 +83,7 @@ static const uint8_t k_menu_recordings[] = { SET_FORMAT, ROW_CLIPS };
 static const uint8_t k_menu_advanced[] = { SET_DECODER, SET_AUTOLEVEL, SET_GAMMA, SET_DESPIKE, SET_MONO_COMB,
                                            SET_CHROMA_SMOOTH, SET_WEAK_ADAPT, SET_ANTENNA, SET_RF_BW, SET_VSIGN };
 enum { MAIN_RECORD, MAIN_CHANNEL, MAIN_SCAN, MAIN_PICTURE, MAIN_RECORDINGS, MAIN_ADVANCED, MAIN_LEAVE, MAIN_ROWS };
+enum { OMAIN_CHANNEL, OMAIN_DETAILS, OMAIN_STATUS, OMAIN_LEAVE, OMAIN_ROWS };
 
 /* Rows Up and Down move through. The channel page has its own cursor; the others have no rows. */
 static int menu_row_count(menu_page_t page)
@@ -91,14 +119,26 @@ static void menu_open(n3_menu *m, menu_page_t page)
     m->row = 0;
     m->quick = 0;
     if (page == MP_CHANNEL) {
-        m->band = m->cur_band < 0 ? 0 : m->cur_band;
-        m->ch = m->cur_band < 0 ? 0 : m->cur_ch;
+        if (m->profile == MENU_OPENIPC) {
+            m->band = 0;
+            m->ch = m->cur_ch < 0 ? 0 : m->cur_ch % MENU_OPENIPC_CHANNELS;
+        } else {
+            m->band = m->cur_band < 0 ? 0 : m->cur_band;
+            m->ch = m->cur_band < 0 ? 0 : m->cur_ch;
+        }
     }
 }
 
 static void menu_init(n3_menu *m, int band, int ch, uint64_t now)
 {
     *m = (n3_menu){ .cur_band = band, .cur_ch = ch, .no_stick_since = now };
+}
+
+/* The OpenIPC profile reuses the same pages, quick channel entry and key
+ * timing as Analog. band stays 0 and ch is an index into the five WiFi channels. */
+static void menu_init_openipc(n3_menu *m, int ch, uint64_t now)
+{
+    *m = (n3_menu){ .cur_band = 0, .cur_ch = ch, .no_stick_since = now, .profile = MENU_OPENIPC };
 }
 
 /* The channel the receiver is on now. An open channel page keeps its cursor. */
@@ -164,9 +204,27 @@ static menu_action menu_key(n3_menu *m, menu_key_t key, uint64_t now)
     case MP_LOADING:
         return a;
     case MP_NOSTICK:
-        if (key == MK_OK) a.act = ACT_RECORD;
+        if (key == MK_OK && m->profile == MENU_ANALOG) a.act = ACT_RECORD;
         return a;
     case MP_CHANNEL:
+        if (m->profile == MENU_OPENIPC) {
+            if (key != MK_OK) {
+                const int step = side ? side : down;
+                if (step) {
+                    m->ch = (m->ch + MENU_OPENIPC_CHANNELS + step) % MENU_OPENIPC_CHANNELS;
+                    if (m->quick) m->quick = 2;
+                }
+                return a;
+            }
+            if (m->quick != 1 && m->ch != m->cur_ch) {
+                a.act = ACT_TUNE;
+                a.band = 0;
+                a.ch = m->ch;
+                m->page = MP_CLOSED;
+                return a;
+            }
+            return menu_back(m);
+        }
         if (key != MK_OK) {
             m->band = (m->band + MENU_BANDS + down) % MENU_BANDS;
             m->ch = (m->ch + MENU_CHANNELS + side) % MENU_CHANNELS;
@@ -191,6 +249,27 @@ static menu_action menu_key(n3_menu *m, menu_key_t key, uint64_t now)
         break;
     }
 
+    if (m->profile == MENU_OPENIPC) {
+        if (m->page != MP_MAIN) return a;
+        if (down) {
+            m->row = (m->row + OMAIN_ROWS + down) % OMAIN_ROWS;
+            return a;
+        }
+        if (m->row == OMAIN_STATUS && (side || key == MK_OK)) {
+            a.act = ACT_SET;
+            a.set = SET_STATUS_LINE;
+            a.delta = side; /* left off, right on, OK toggles */
+            return a;
+        }
+        if (key != MK_OK) return a;
+        switch (m->row) {
+        case OMAIN_CHANNEL: menu_open(m, MP_CHANNEL); break;
+        case OMAIN_DETAILS: menu_open(m, MP_OPENIPC_DETAILS); break;
+        case OMAIN_LEAVE: menu_open(m, MP_ASK_LEAVE); break;
+        default: break;
+        }
+        return a;
+    }
     const int rows = menu_row_count(m->page);
     if (down) {
         m->row = (m->row + rows + down) % rows;

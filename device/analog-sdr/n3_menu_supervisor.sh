@@ -10,8 +10,11 @@
 #      runs the launcher with a guarded UI when available, and asks the
 #      helper to restart the menu only when the UI is no longer bound.
 
+COMMON_HOME="/data/dji/common"
 ANALOG_HOME="/data/dji/analog"
+DIGITAL_HOME="/data/dji/digital"
 RUN_DIR="/data/local/tmp/odji"
+DIGITAL_RUN_DIR="$RUN_DIR/digital"
 TRIGGER="$RUN_DIR/menu_trigger"
 CMD_STOP="$RUN_DIR/glasses_stop"
 CMD_START="$RUN_DIR/glasses_start"
@@ -302,7 +305,9 @@ echo "$$" > "$PIDFILE"
 
 log "Supervisor online (pid=$$ ctx=$(cat /proc/self/attr/current 2>/dev/null))"
 # Drop service markers, leases and acks left by a session that ended in a reboot.
-/system/bin/sh "$ANALOG_HOME/n3_analog_launcher.sh" cleanup-stale >> "$LOG" 2>&1
+if [ -f "$ANALOG_HOME/n3_analog_launcher.sh" ]; then
+    /system/bin/sh "$ANALOG_HOME/n3_analog_launcher.sh" cleanup-stale >> "$LOG" 2>&1
+fi
 
 # DJI's charge-only boot (charger plugged in while off) never starts the UI or
 # its services, so there is nothing to attach a menu to.
@@ -340,6 +345,14 @@ case "$ctx" in
         if [ ! -f "$NO_MENU" ] && [ -f /vendor/mod_n3_menu.so ]; then
             wait_stock_ui
             log "Cold-boot attaching Settings > Analog menu (UI up $(glasses_bound_age)s)..."
+            launch_glasses_with_menu_once
+            # The first replacement of init's stock dji_glasses can finish
+            # rendering with the preload mapped but without the menu tree
+            # hook taking effect (seen after a cold boot on N3 2026-12-20).
+            # Let that instance settle and replace it once; the second launch
+            # follows the same path as a normal menu restart and appends the
+            # native Settings item reliably.
+            log "Refreshing the first cold-boot menu instance..."
             launch_glasses_with_menu_once
             log "Cold-boot menu attach done"
         fi
@@ -380,6 +393,11 @@ while true; do
         set -- $line
         act="$1"; band="${2:-R}"; ch="${3:-5}"; freq="${4:-5806}"
         if [ "$act" = "start" ] || [ "$act" = "synth" ]; then
+            if [ ! -f "$ANALOG_HOME/n3_analog_launcher.sh" ]; then
+                log "Analog is not installed; ignoring the Analog trigger"
+                rm -f "$MENU_SESSION"
+                continue
+            fi
             if [ "$act" = "start" ]; then
                 log "Menu triggered Analog: $band$ch ($freq MHz)"
             else
@@ -427,6 +445,31 @@ while true; do
             else
                 launch_glasses_with_menu_once
             fi
+            rm -f "$MENU_SESSION"
+        fi
+        if [ "$act" = "openipc" ]; then
+            op_ch="${2:-161}"
+            case "$op_ch" in ''|*[!0-9]*) op_ch=161 ;; esac
+            if [ ! -f "$DIGITAL_HOME/n3_openipc_launcher.sh" ]; then
+                log "Digital is not installed; ignoring the Digital trigger"
+                rm -f "$MENU_SESSION"
+                continue
+            fi
+            log "Menu triggered External OpenIPC (WiFi channel $op_ch)"
+            echo "$SUP_BOOT_ID:$$" > "$MENU_SESSION"
+            mkdir -p "$DIGITAL_RUN_DIR" 2>/dev/null
+            rm -f "$DIGITAL_RUN_DIR/openipc_stop"
+            # Keep dji_glasses and dji_media_server alive for the whole session.
+            # n3_openipc_launcher takes the shared GRAP0/5D guard lease; the
+            # guard hides the stock UI and the receiver composites its menu into
+            # VIDEO0. Releasing the lease restores the original DJI screen
+            # without restarting the UI or hitting the media-server binder stall.
+            /system/bin/sh "$DIGITAL_HOME/n3_openipc_launcher.sh" start-menu "$op_ch" >> "$LOG" 2>&1
+            rc=$?
+            if [ "$rc" != "0" ]; then
+                log "External OpenIPC launcher ended with code $rc"
+            fi
+            rm -f "$DIGITAL_RUN_DIR/openipc_stop"
             rm -f "$MENU_SESSION"
         fi
     fi

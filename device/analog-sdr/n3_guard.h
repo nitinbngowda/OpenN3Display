@@ -40,6 +40,14 @@ static _Atomic unsigned suspends, sleep_alarms, sleeps, savers, motions;
 typedef void (*motion_fn)(void *, int);
 static motion_fn stock_motion;
 
+/* The menu preload also stops RecordManager::bgRecTask from asking the media
+ * server to rescan every clip on the SD card.  On a card with several videos
+ * that scan monopolises MediaBinderService and blocks the restarted glasses
+ * UI in gs_push_product_type.  Analog keeps its original active-only policy. */
+#ifndef N3_GUARD_SUPPRESS_BG_RECORD_POLL
+#define N3_GUARD_SUPPRESS_BG_RECORD_POLL 0
+#endif
+
 /* Each wrapper finds the next definition itself on first use, through
  * dlsym(RTLD_NEXT). A library constructor can call these before
  * mod_n3_menu_init's guard_resolve() has run, and a symbol that failed to
@@ -83,7 +91,7 @@ void EwBspTouchEventProcess(void *a, void *b, void *c, void *d, void *e) {
         touches++;
 }
 int media_recorder_get_param(void *handle, void *p) {
-    if (active && handle && background_path(p)) {
+    if ((active || N3_GUARD_SUPPRESS_BG_RECORD_POLL) && handle && background_path(p)) {
         queries++;
         return -1;
     }
