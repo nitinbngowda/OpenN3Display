@@ -122,6 +122,7 @@ class Model:
     encoder: str = ""  # the one in use while streaming
     fast_ready: bool = False
     encoders: tuple[str, ...] | None = None  # None: not checked yet
+    stream_supported: bool = True  # Linux builds currently have no PC capture backend
 
     live: Live = Live()
     analog_busy: str = ""  # start, stop, bars, scan, copy, tune or record
@@ -677,6 +678,8 @@ def device_rows(m: Model) -> tuple[Row, ...]:
         screen = Row("done", "DJI screen", "Off while Analog or your PC is showing.", button=restore)
     else:
         screen = Row("warn", "DJI screen", "Not running.", button=restore)
+    if not m.stream_supported:
+        return usb, adb, persist, screen, Row("done", APP_ROW, f"{__version__}.")
     return usb, adb, net, persist, card, screen, app_version_row(m)
 
 

@@ -7,7 +7,6 @@ device access happens on worker threads, the model only changes on the Tk thread
 
 from __future__ import annotations
 
-import ctypes
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
@@ -30,6 +29,7 @@ from .flow import Live, Model, Strip, app_update_notice, device_rows, last_line,
 from .gpu_probe import detect_best_encoder
 from .hotkey import GlobalHotkey
 from .install import MIN_BATTERY, Goggles, Installer, Outcome, steps
+from .platforms import HostPlatform, get_platform
 from .state import AppState, DeviceTaskRunner, StateMachine
 from .streamer import StreamStats, StreamWorker
 from .ui.pages import AnalogPage, DevicePage, LogsPage, Page, SidePanel, StreamPage
@@ -67,15 +67,12 @@ def read_goggles(cfg: StreamConfig) -> Reading:
     return Reading(goggles, live_from(status), bool(status.get("dji_screen")), installer.dev.ping_host())
 
 
-def monitor_count() -> int:
-    if sys.platform != "win32":
-        return 1
-    return max(1, ctypes.windll.user32.GetSystemMetrics(80))  # SM_CMONITORS
-
-
 class OpenN3DisplayApp(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
+        self._platform: HostPlatform = get_platform()
+        self._stream_supported = self._platform.capabilities.pc_streaming
+        self._page_names = PAGES if self._stream_supported else tuple(p for p in PAGES if p != "Stream")
         self.title(f"{__app_name__} v{__version__}")
         self.configure(bg=BG)
         self.theme = Theme(self)
@@ -104,7 +101,7 @@ class OpenN3DisplayApp(tk.Tk):
         self._tasks = DeviceTaskRunner(self._fsm, on_bg_error=self._log)
         self._hotkey = GlobalHotkey()
 
-        self.m = Model()
+        self.m = Model(stream_supported=self._stream_supported)
         self._page = "Analog"
         self._recent_log: list[str] = []
         self._status_epoch = 0  # a reading started before the last change is dropped
@@ -131,23 +128,16 @@ class OpenN3DisplayApp(tk.Tk):
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.after(100, self._drain_queues)
         self.after(200, self._watch)
-        self.after(700, self._probe_gpu_async)
-        self.after(500, self._app_update_startup)  # runs once the main loop has drawn the window
-        self.after(update.FIRST_CHECK_MS, self._app_update_tick)
+        if self._stream_supported:
+            self.after(700, self._probe_gpu_async)
+        if self._platform.capabilities.app_self_update:
+            self.after(500, self._app_update_startup)  # runs once the main loop has drawn the window
+            self.after(update.FIRST_CHECK_MS, self._app_update_tick)
 
     # ------------------------------------------------------------ Window --
 
     def _dark_title_bar(self) -> None:
-        if sys.platform != "win32":
-            return
-        try:
-            self.update_idletasks()
-            hwnd = ctypes.windll.user32.GetParent(self.winfo_id())
-            val = ctypes.c_int(1)
-            for attr in (20, 19):
-                ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(val), ctypes.sizeof(val))
-        except Exception:
-            pass
+        self._platform.style_window(self)
 
     def _build_ui(self) -> None:
         t, px = self.theme, self.theme.px
@@ -158,7 +148,7 @@ class OpenN3DisplayApp(tk.Tk):
         self._nav: dict[str, Button] = {}
         nav = tk.Frame(header, bg=BG)
         nav.pack(side="right")
-        for name in PAGES:
+        for name in self._page_names:
             b = Button(nav, t, name, lambda n=name: self._select_page(n), kind="nav", height=44, pad=18,
                        font=t.label_bold)
             b.pack(side="left", padx=(px(2), 0))
@@ -171,12 +161,14 @@ class OpenN3DisplayApp(tk.Tk):
         self._holder.pack(side="left", fill="both", expand=True, padx=(px(14), px(16)), pady=(0, px(16)))
         self._analog = AnalogPage(self._holder, t, self._act, self._on_pick_channel)
         self._analog.choose("R", 5)
-        self._stream = StreamPage(self._holder, t, self._act, self._change_settings, self.cfg, monitor_count())
+        self._stream = (StreamPage(self._holder, t, self._act, self._change_settings, self.cfg, self._platform.monitor_count())
+                        if self._stream_supported else None)
         self._logs = LogsPage(self._holder, t, self._act, self._on_read_goggles_logs)
         self._pages: dict[str, Page] = {
-            "Analog": self._analog, "Stream": self._stream,
-            "Device": DevicePage(self._holder, t, self._act), "Logs": self._logs,
+            "Analog": self._analog, "Device": DevicePage(self._holder, t, self._act), "Logs": self._logs,
         }
+        if self._stream is not None:
+            self._pages["Stream"] = self._stream
 
     def _select_page(self, name: str) -> None:
         self._page = name
@@ -305,11 +297,13 @@ class OpenN3DisplayApp(tk.Tk):
         latest: StreamStats | None = None
         while not self._stats_queue.empty():
             latest = self._stats_queue.get_nowait()
-        if latest is not None:
+        if latest is not None and self._stream is not None:
             self._stream.show_stats(latest)
 
     def _register_global_hotkey(self) -> None:
         """Ctrl+Alt+S starts and stops the stream, also inside a full-screen game."""
+        if not self._platform.capabilities.global_hotkey:
+            return
         self._hotkey.stop()  # a shortcut that is still registered would refuse its own successor
         self._hotkey = GlobalHotkey()
         if not self._hotkey.start():
@@ -381,7 +375,8 @@ class OpenN3DisplayApp(tk.Tk):
 
     def _on_check_again(self) -> None:
         self._refresh_all_status_async()
-        self._probe_gpu_async()  # a new graphics driver counts without restarting the app
+        if self._stream_supported:
+            self._probe_gpu_async()  # a new graphics driver counts without restarting the app
 
     def _on_home(self) -> None:
         was_restart = self.m.setup == "restart"
@@ -407,10 +402,7 @@ class OpenN3DisplayApp(tk.Tk):
     def _open_folder(self, folder: Path, select: Path | None = None) -> None:
         try:
             folder.mkdir(parents=True, exist_ok=True)
-            if sys.platform == "win32":
-                subprocess.Popen(["explorer", f"/select,{select}" if select else str(folder)])
-            else:
-                subprocess.Popen(["xdg-open", str(folder)])
+            subprocess.Popen(self._platform.open_folder_command(folder, select))
         except OSError as exc:
             self._log(f"Could not open {folder}: {exc}")
 
@@ -614,6 +606,9 @@ class OpenN3DisplayApp(tk.Tk):
             self.m.connect = ""
 
     def _on_install_usb_driver(self) -> None:
+        if not self._platform.capabilities.usb_driver_tool:
+            self._notify("USB access is ready", "Linux uses the kernel and udev rules; there is no driver tool to install.", page="Analog")
+            return
         cfg = self.cfg
         self.m.other_work = True
 
@@ -852,6 +847,9 @@ class OpenN3DisplayApp(tk.Tk):
         self._on_start_stream()
 
     def _on_start_stream(self, stop_analog: bool = False) -> None:
+        if not self._platform.capabilities.pc_streaming:
+            self._notify("PC streaming is Windows-only", "This Linux build sets up and runs Analog on the goggles.", page="Analog")
+            return
         if not self._fsm.is_idle:
             if not self._streaming:
                 self._notify("The goggles are busy", "Wait until the current step has finished.")
@@ -1002,6 +1000,9 @@ class OpenN3DisplayApp(tk.Tk):
             self._on_force_restore()
 
     def _on_assign_rndis(self) -> None:
+        if not self._platform.capabilities.fast_network:
+            self._notify("PC streaming is Windows-only", "This Linux build sets up and runs Analog on the goggles.", page="Device")
+            return
         cfg = self.cfg
         page = self._page
         self.m.other_work = True
@@ -1032,6 +1033,8 @@ class OpenN3DisplayApp(tk.Tk):
                                        on_done=lambda: self._set(other_work=False))
 
     def _probe_gpu_async(self) -> None:
+        if not self._platform.capabilities.pc_streaming:
+            return
         if not self._fsm.is_idle:
             self._safe_after(5000, self._probe_gpu_async)
             return

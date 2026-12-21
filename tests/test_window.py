@@ -379,7 +379,7 @@ def test_every_state_can_be_drawn(window: Any) -> None:
         window._set(**state)
         if "goggles" in state:
             window._update_steps()
-        for page in app_mod.PAGES:
+        for page in window._page_names:
             window._select_page(page)
             window.update()
 
@@ -409,12 +409,16 @@ def test_channel_chips_and_settings_work(window: Any) -> None:
     window.update()
     window._analog.channels.chips["3"].invoke()
     assert window._channel() == ("R", 3)
-    window._select_page("Stream")
-    window.update()
-    window._stream.connection.chips["usb-adb"].invoke()
-    assert window.cfg.transport_mode == "usb-adb"
-    window._change_settings(bitrate="nonsense")
-    assert window.cfg.bitrate == "12M" and "Stream" in window.m.notices
+    if window._stream_supported:
+        window._select_page("Stream")
+        window.update()
+        window._stream.connection.chips["usb-adb"].invoke()
+        assert window.cfg.transport_mode == "usb-adb"
+        window._change_settings(bitrate="nonsense")
+        assert window.cfg.bitrate == "12M" and "Stream" in window.m.notices
+    else:
+        assert set(window._nav) == {"Analog", "Device", "Logs"}
+        assert window._stream is None
 
 
 @pytest.mark.parametrize("g", [OLD, goggles("damaged"), goggles("none", "none", "on")])
@@ -433,7 +437,7 @@ def test_tab_key_goes_through_the_pages_from_left_to_right(window: Any) -> None:
     while widget in window._nav.values():
         reached.append(widget)
         widget = widget.tk_focusNext()
-    assert reached == [window._nav[p] for p in app_mod.PAGES]
+    assert reached == [window._nav[p] for p in window._page_names]
 
 
 def test_log_page_keeps_the_newest_lines(window: Any) -> None:

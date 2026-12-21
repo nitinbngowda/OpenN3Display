@@ -15,6 +15,7 @@ from .device import DeviceController
 from .gpu_probe import detect_best_encoder
 from .install import Installer, steps
 from .mod_manager import ModManager, verify_vendor_backups
+from .platforms import get_platform
 from .stream_checks import CHECKS
 from .streamer import StreamWorker
 
@@ -48,7 +49,7 @@ def _analog_version(cfg: StreamConfig, *, update: bool, reinstall: bool) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(prog="openn3display", description="Low-latency Windows -> DJI Goggles N3 streamer.")
+    ap = argparse.ArgumentParser(prog="openn3display", description="DJI Goggles N3 host app: Analog setup, DVR and Windows PC streaming.")
     ap.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
@@ -112,6 +113,9 @@ def main(argv: list[str] | None = None) -> int:
                         help="auto records MP4, then AVI if MP4 fails. Every format needs an SD card in the goggles")
 
     args = ap.parse_args(argv)
+    if args.cmd in ("stream", "probe-gpu") and not get_platform().capabilities.pc_streaming:
+        print("PC streaming is Windows-only in this build. Analog setup, status and DVR commands work on this PC.", file=sys.stderr)
+        return 2
     cfg = load_settings()
 
     if args.cmd == "status":

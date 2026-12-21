@@ -501,7 +501,10 @@ def test_the_report_names_missing_logs_and_hides_the_user_name(tmp_path: Path, m
 
 # ------------------------------------------------------------------ command line (A2-24, A2-25)
 
-def test_stream_reports_a_dji_screen_that_stays_off(capsys: pytest.CaptureFixture[str]) -> None:
+def test_stream_reports_a_dji_screen_that_stays_off(capsys: pytest.CaptureFixture[str],
+                                                    monkeypatch: pytest.MonkeyPatch) -> None:
+    from openn3display.platforms.windows import WINDOWS
+    monkeypatch.setattr(cli, "get_platform", lambda: WINDOWS)
     with patch.object(cli, "load_settings", return_value=StreamConfig()), patch.object(cli, "DeviceController") as dev, \
          patch.object(cli, "StreamWorker") as worker:
         dev.return_value.start_receiver.return_value = (True, "")
