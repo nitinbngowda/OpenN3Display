@@ -19,6 +19,7 @@ from .compat import check_device_compatibility, load_compatibility_manifest
 from .config import StreamConfig
 from .elf_validate import ElfValidationError, validate_executable
 from .paths import bundled_adb, bundled_launcher_sh, bundled_video0_rx, find_adb, find_opendji_root, find_zadig
+from .platforms import get_platform
 
 DEVICE_SCRATCH = "/data/local/tmp/odji"
 # The PC's address on the goggles' USB (RNDIS) network, and how its adapter is recognised:
@@ -235,6 +236,10 @@ rm -f glasses_start
 PERSIST_UNKNOWN = "Status check failed"  # check_persistent_root() got no answer: neither yes nor no
 _DJI_SERVICES_LOCK = threading.RLock()
 _LAST_ADB_RESTART_AT = 0.0
+# The blackbox RCE replies before its injected shell command finishes. Without the
+# adb-server cycle's delay (Windows), a rapidly following DUML call races and drops
+# it (persist rc1/rc2), so let the command land first.
+_DUML_SETTLE_SEC = 2.0
 _goggles_serial = ""  # stays empty while the goggles are the only device on adb
 _NAME_SH = "echo DEV=$(getprop ro.product.device)"
 
@@ -362,7 +367,7 @@ class DeviceController:
 
     def adb(self, *args: str, timeout: float = 20.0) -> subprocess.CompletedProcess:
         """Run one adb command. With several devices on adb it goes to the goggles only."""
-        if args[0] in ("kill-server", "start-server", "devices"):
+        if args[0] in ("kill-server", "start-server", "devices", "reconnect"):
             return self._adb([self.adb_exe, *args], timeout)
         used = _goggles_serial
         r = self._adb(self.adb_command(*args), timeout)
@@ -447,6 +452,10 @@ class DeviceController:
             if st_r.returncode == 0 and "device" in (st_r.stdout or "").lower():
                 if _goggles_serial or not _is_another_device(_device_name(self.shell(_NAME_SH, timeout=2.0).stdout)):
                     return True
+            elif "offline" in ((st_r.stdout or "") + (st_r.stderr or "")).lower():
+                # Linux can leave the transport offline after a DUML round-trip;
+                # get-state alone never clears it, adb reconnect does.
+                self.adb("reconnect", "offline", timeout=5.0)
         except Exception:
             pass
         return False
@@ -552,15 +561,24 @@ class DeviceController:
             orig_find = usb.core.find
             usb.core.find = lambda *a, **kw: orig_find(*a, **{**kw, "backend": kw.get("backend") or backend})
 
-            self.adb("kill-server", timeout=15.0)
+            # Windows' WinUSB is exclusive: adb must let go of the device before the
+            # DUML helper can claim it. Linux exposes adb (interface ff/42/01) and DUML
+            # (MI_04, ff/43/01) separately, so they coexist; cycling the adb server there
+            # instead leaves the transport wedged "offline".
+            cycle = get_platform().cycles_adb_around_duml()
+            if cycle:
+                self.adb("kill-server", timeout=15.0)
             try:
                 rc, _out, err = vp.rce_cmd(command, timeout=timeout)
             finally:
                 usb.core.find = orig_find
-                self.adb("start-server", timeout=20.0)
-                _LAST_ADB_RESTART_AT = time.monotonic()
+                if cycle:
+                    self.adb("start-server", timeout=20.0)
+                    _LAST_ADB_RESTART_AT = time.monotonic()
+                else:
+                    time.sleep(_DUML_SETTLE_SEC)
             if had_adb:
-                self.wait_for_adb_ready(timeout=4.0)
+                self.wait_for_adb_ready(timeout=30.0)
             return rc, err
 
     def ensure_scratch(self) -> tuple[bool, str]:
@@ -1069,7 +1087,7 @@ class DeviceController:
         Matched on DJI's USB vendor ID only. A description match ('RNDIS') would also take a
         phone's USB tethering or a dock, and the app would then change that adapter's address.
         """
-        if sys.platform != "win32":
+        if not get_platform().capabilities.fast_network:
             return ""
         ps_cmd = (
             "Get-NetAdapter -ErrorAction SilentlyContinue | "
@@ -1089,7 +1107,7 @@ class DeviceController:
         """Run ``netsh interface ip set address ...``. Asks Windows for permission if it has to."""
         r = self._run(["netsh", *args], timeout=10.0)
         if r.returncode != 0:
-            if sys.platform != "win32" or is_admin():
+            if not get_platform().capabilities.fast_network or is_admin():
                 return False, (r.stderr or r.stdout or f"netsh failed on '{target}'").strip()
             ok, msg = run_as_admin("netsh.exe", args)
             if not ok:
@@ -1109,7 +1127,7 @@ class DeviceController:
 
     def windows_rndis_has_static_ip(self, adapter_name: str, ip: str = RNDIS_HOST_IP) -> bool:
         """True if ``adapter_name`` still carries the fixed address set by assign_windows_rndis_ip."""
-        if sys.platform != "win32" or not adapter_name:
+        if not get_platform().capabilities.fast_network or not adapter_name:
             return False
         name = adapter_name.replace("'", "''")
         ps_cmd = (
@@ -1130,7 +1148,7 @@ class DeviceController:
         the app's fixed address. Windows keeps that address with the adapter while the goggles
         are unplugged, so it can only be undone while they are connected.
         """
-        if sys.platform != "win32":
+        if not get_platform().capabilities.fast_network:
             return True, ""
         target = adapter_name.strip() or self.detect_windows_rndis_adapter()
         if not target:
@@ -1144,7 +1162,7 @@ class DeviceController:
 
     def check_mi04_driver(self) -> tuple[str, str]:
         """Check whether DJI Goggles N3 USB interface MI_04 has WinUSB bound on Windows."""
-        if sys.platform != "win32":
+        if not get_platform().capabilities.usb_driver_tool:
             return "unsupported", "Windows only"
         ps_cmd = (
             "$d = Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | "

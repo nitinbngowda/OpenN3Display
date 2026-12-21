@@ -26,3 +26,5 @@ python -m pip install -e .
 pytest -v
 python -m openn3display
 ```
+The Python host app can set up and control Analog on Linux; see
+[docs/USING-LINUX.md](docs/USING-LINUX.md). PC streaming remains Windows-only.

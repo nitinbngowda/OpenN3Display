@@ -501,7 +501,10 @@ def test_the_report_names_missing_logs_and_hides_the_user_name(tmp_path: Path, m
 
 # ------------------------------------------------------------------ command line (A2-24, A2-25)
 
-def test_stream_reports_a_dji_screen_that_stays_off(capsys: pytest.CaptureFixture[str]) -> None:
+def test_stream_reports_a_dji_screen_that_stays_off(capsys: pytest.CaptureFixture[str],
+                                                    monkeypatch: pytest.MonkeyPatch) -> None:
+    from openn3display.platforms.windows import WINDOWS
+    monkeypatch.setattr(cli, "get_platform", lambda: WINDOWS)
     with patch.object(cli, "load_settings", return_value=StreamConfig()), patch.object(cli, "DeviceController") as dev, \
          patch.object(cli, "StreamWorker") as worker:
         dev.return_value.start_receiver.return_value = (True, "")
@@ -534,3 +537,22 @@ def test_analog_status_without_an_answer_is_one_line(error: Exception, capsys: p
         inst.return_value.read.side_effect = error
         assert cli.main(["analog-status"]) == 1
     assert "FAILED" in capsys.readouterr().out
+
+
+def test_offline_transport_is_kicked_with_reconnect(monkeypatch: pytest.MonkeyPatch) -> None:
+    """On Linux adb lingers 'offline' after a DUML round-trip; wait_for_adb_ready must reconnect."""
+    monkeypatch.setattr("time.sleep", lambda _s: None)
+    monkeypatch.setattr(device, "_goggles_serial", "SERIAL", raising=False)
+    dev = DeviceController(StreamConfig())
+    calls: list[tuple[str, ...]] = []
+    states = iter(["offline", "device"])  # offline first, then online after the kick
+
+    def fake_adb(*args: str, timeout: float = 20.0) -> subprocess.CompletedProcess:
+        calls.append(args)
+        if args[0] == "get-state":
+            return subprocess.CompletedProcess("adb", 0, next(states), "")
+        return subprocess.CompletedProcess("adb", 0, "", "")
+
+    monkeypatch.setattr(dev, "adb", fake_adb)
+    assert dev.wait_for_adb_ready(timeout=5.0)
+    assert ("reconnect", "offline") in calls

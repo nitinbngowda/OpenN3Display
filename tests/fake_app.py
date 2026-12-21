@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from openn3display import app as app_mod
+from openn3display.platforms.windows import WINDOWS
 from openn3display.config import StreamConfig
 from openn3display.flow import Model
 from openn3display.state import AppState, DeviceTaskRunner, StateMachine
@@ -11,6 +12,8 @@ from openn3display.state import AppState, DeviceTaskRunner, StateMachine
 
 def headless_app(state: AppState = AppState.IDLE):
     fake = object.__new__(app_mod.OpenN3DisplayApp)
+    fake._platform = WINDOWS
+    fake._stream_supported = True
     fake._fsm = StateMachine()
     if state != AppState.IDLE:
         fake._fsm.force(state)

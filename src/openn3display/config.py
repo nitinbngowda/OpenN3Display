@@ -12,6 +12,12 @@ import shutil
 import sys
 from typing import Callable, Literal
 
+from .platforms import get_platform
+
+def default_backup_dir() -> str:
+    return get_platform().default_backup_dir()
+
+
 EncoderMode = Literal["auto", "dxgi-nvenc", "d3d11-nvenc", "nvenc-cpu", "qsv-zc", "amf-d3d11", "testsrc2"]
 TimestampMode = Literal["real", "zero", "synthetic"]
 ReceiverBackend = Literal["video0", "omx"]
@@ -99,7 +105,7 @@ class StreamConfig:
     ffmpeg_path: str = ""
     adb_path: str = ""
     opendji_root: str = ""
-    backup_dir: str = r"C:\n3-backup"
+    backup_dir: str = field(default_factory=default_backup_dir)
     csv_log_path: str = ""
     update_checks: bool = True  # look for a new version of this app on GitHub
     update_channel: str = "stable"  # "stable" or "prerelease"
