@@ -19,6 +19,7 @@ from .compat import check_device_compatibility, load_compatibility_manifest
 from .config import StreamConfig
 from .elf_validate import ElfValidationError, validate_executable
 from .paths import bundled_adb, bundled_launcher_sh, bundled_video0_rx, find_adb, find_opendji_root, find_zadig
+from .platforms import get_platform
 
 DEVICE_SCRATCH = "/data/local/tmp/odji"
 # The PC's address on the goggles' USB (RNDIS) network, and how its adapter is recognised:
@@ -451,6 +452,10 @@ class DeviceController:
             if st_r.returncode == 0 and "device" in (st_r.stdout or "").lower():
                 if _goggles_serial or not _is_another_device(_device_name(self.shell(_NAME_SH, timeout=2.0).stdout)):
                     return True
+            elif "offline" in ((st_r.stdout or "") + (st_r.stderr or "")).lower():
+                # Linux can leave the transport offline after a DUML round-trip;
+                # get-state alone never clears it, adb reconnect does.
+                self.adb("reconnect", "offline", timeout=5.0)
         except Exception:
             pass
         return False
@@ -461,14 +466,6 @@ class DeviceController:
         while time.monotonic() < deadline:
             if self.adb_answers():
                 return True
-            try:
-                st_r = self.adb("get-state", timeout=2.0)
-                if "offline" in ((st_r.stdout or "") + (st_r.stderr or "")).lower():
-                    # Linux can leave the transport offline after a DUML round-trip;
-                    # get-state alone never clears it, adb reconnect does.
-                    self.adb("reconnect", "offline", timeout=5.0)
-            except Exception:
-                pass
             time.sleep(0.2)
         return False
 
@@ -568,7 +565,7 @@ class DeviceController:
             # DUML helper can claim it. Linux exposes adb (interface ff/42/01) and DUML
             # (MI_04, ff/43/01) separately, so they coexist; cycling the adb server there
             # instead leaves the transport wedged "offline".
-            cycle = sys.platform == "win32"
+            cycle = get_platform().cycles_adb_around_duml()
             if cycle:
                 self.adb("kill-server", timeout=15.0)
             try:
@@ -1090,7 +1087,7 @@ class DeviceController:
         Matched on DJI's USB vendor ID only. A description match ('RNDIS') would also take a
         phone's USB tethering or a dock, and the app would then change that adapter's address.
         """
-        if sys.platform != "win32":
+        if not get_platform().capabilities.fast_network:
             return ""
         ps_cmd = (
             "Get-NetAdapter -ErrorAction SilentlyContinue | "
@@ -1110,7 +1107,7 @@ class DeviceController:
         """Run ``netsh interface ip set address ...``. Asks Windows for permission if it has to."""
         r = self._run(["netsh", *args], timeout=10.0)
         if r.returncode != 0:
-            if sys.platform != "win32" or is_admin():
+            if not get_platform().capabilities.fast_network or is_admin():
                 return False, (r.stderr or r.stdout or f"netsh failed on '{target}'").strip()
             ok, msg = run_as_admin("netsh.exe", args)
             if not ok:
@@ -1130,7 +1127,7 @@ class DeviceController:
 
     def windows_rndis_has_static_ip(self, adapter_name: str, ip: str = RNDIS_HOST_IP) -> bool:
         """True if ``adapter_name`` still carries the fixed address set by assign_windows_rndis_ip."""
-        if sys.platform != "win32" or not adapter_name:
+        if not get_platform().capabilities.fast_network or not adapter_name:
             return False
         name = adapter_name.replace("'", "''")
         ps_cmd = (
@@ -1151,7 +1148,7 @@ class DeviceController:
         the app's fixed address. Windows keeps that address with the adapter while the goggles
         are unplugged, so it can only be undone while they are connected.
         """
-        if sys.platform != "win32":
+        if not get_platform().capabilities.fast_network:
             return True, ""
         target = adapter_name.strip() or self.detect_windows_rndis_adapter()
         if not target:
@@ -1165,7 +1162,7 @@ class DeviceController:
 
     def check_mi04_driver(self) -> tuple[str, str]:
         """Check whether DJI Goggles N3 USB interface MI_04 has WinUSB bound on Windows."""
-        if sys.platform != "win32":
+        if not get_platform().capabilities.usb_driver_tool:
             return "unsupported", "Windows only"
         ps_cmd = (
             "$d = Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | "
