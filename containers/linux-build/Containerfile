@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Linux build environment for the N3 Analog userspace programs.
+# The repository is mounted at /src; nothing from it is copied into the image.
+FROM --platform=linux/amd64 docker.io/library/debian:bookworm-slim@sha256:89752e4ca018819124905ecbc6990f385c0e2aab3b7cf7ccb104d7ad3fc5ab5b
+
+ARG NDK_VERSION=26.1.10909125
+ARG NDK_ARCHIVE=android-ndk-r26b-linux.zip
+ARG NDK_SHA256=ad73c0370f0b0a87d1671ed2fd5a9ac9acfd1eb5c43a7fbfbd330f85d19dd632
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl unzip \
+    && curl -fsSL "https://dl.google.com/android/repository/${NDK_ARCHIVE}" -o /tmp/ndk.zip \
+    && echo "${NDK_SHA256}  /tmp/ndk.zip" | sha256sum -c - \
+    && unzip -q /tmp/ndk.zip -d /opt \
+    && rm /tmp/ndk.zip \
+    && rm -rf /var/lib/apt/lists/*
+
+ENV ANDROID_NDK_HOME=/opt/android-ndk-r26b
+ENV HOME=/tmp
+
+RUN useradd --uid 1000 --create-home builder \
+    && mkdir -p /src \
+    && chown builder:builder /src
+USER builder
+WORKDIR /src
+
+ENTRYPOINT ["bash", "tools/build_analog_linux.sh"]

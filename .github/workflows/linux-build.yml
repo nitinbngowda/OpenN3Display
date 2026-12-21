@@ -1,0 +1,47 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Linux Container Build
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+    branches: [main, dev]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  userspace-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build the Linux build container
+        run: docker build --tag openn3-linux-build -f containers/linux-build/Containerfile containers/linux-build
+
+      - name: Compile the N3 userspace programs
+        run: |
+          set -e
+          out="$(mktemp -d)"
+          docker run --rm --user "$(id -u):$(id -g)" \
+            -v "$PWD:/src:ro" -v "$out:/out" -w /src \
+            openn3-linux-build --out /out
+          for name in s2_sdr_daemon n3_analog_disp mod_n3_menu.so n3_lk_load; do
+            test -s "$out/$name"
+            cmp "$out/$name" "device/prebuilt/analog/$name"
+          done
+          echo "Linux NDK build matches the committed N3 userspace binaries."
+
+      - name: Exercise prebuilt stamp and manifest regeneration
+        run: |
+          set -e
+          bundle="$(mktemp -d)"
+          cp -a device/prebuilt/analog/. "$bundle/"
+          docker run --rm --user "$(id -u):$(id -g)" \
+            -v "$PWD:/src:ro" -v "$bundle:/bundle" -w /src \
+            openn3-linux-build --out /bundle
+          (cd "$bundle" && sha256sum -c SHA256SUMS.txt)
+          cmp "$bundle/analog.stamp" device/prebuilt/analog/analog.stamp
+          cmp "$bundle/SHA256SUMS.txt" device/prebuilt/analog/SHA256SUMS.txt
+          test -z "$(git status --porcelain)"
