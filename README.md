@@ -254,6 +254,7 @@ If you only streamed your PC screen, nothing starts with the goggles. A small re
 | For users | |
 |---|---|
 | [Setup guide](docs/SETUP.md) | Installing, connecting, command line, building |
+| [Linux setup](docs/SETUP-LINUX.md) | Running the host and Analog FPV on Linux |
 | [Safety & Recovery](docs/SAFETY.md) | What is written where, backups, getting back to stock |
 | [Changelog](CHANGELOG.md) | What is new and what was tested |
 

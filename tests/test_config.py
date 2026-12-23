@@ -203,6 +203,7 @@ def test_output_idx_validation_and_rndis_autodetect(monkeypatch):
         StreamConfig(output_idx=9).validate()
 
     dev = DeviceController(StreamConfig())
+    monkeypatch.setattr("openn3display.device.sys.platform", "win32")  # this asserts the netsh path
     monkeypatch.setattr(dev, "detect_windows_rndis_adapter", lambda: "Ethernet 7")
     seen: list[list[str]] = []
 

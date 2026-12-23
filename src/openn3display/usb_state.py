@@ -45,13 +45,30 @@ def _present(instance_id: str) -> bool:
     return ctypes.windll.cfgmgr32.CM_Locate_DevNodeW(ctypes.byref(node), ctypes.c_wchar_p(instance_id), 0) == 0
 
 
+def _goggles_present_linux() -> bool:
+    """True if the goggles' USB device (2ca3:0020) is plugged in (sysfs; no pyusb, no root)."""
+    import glob
+
+    for vid_path in glob.glob("/sys/bus/usb/devices/*/idVendor"):
+        try:
+            if open(vid_path, encoding="ascii").read().strip().lower() != "2ca3":
+                continue
+            if open(vid_path[: -len("idVendor")] + "idProduct", encoding="ascii").read().strip().lower() == "0020":
+                return True
+        except OSError:
+            continue
+    return False
+
+
 def goggles_on_usb(
     instances: Callable[[str], Iterator[tuple[str, str]]] = _instances,
     present: Callable[[str], bool] = _present,
 ) -> UsbState:
     """Say whether the goggles are plugged in and whether the app can turn ADB on."""
     if sys.platform != "win32" and instances is _instances:
-        return "unknown"
+        # Linux needs no WinUSB/driver step: the logind uaccess ACL lets the DUML trigger claim
+        # MI_04, so "present" means "ready to turn ADB on".
+        return "ready" if _goggles_present_linux() else "absent"
     try:
         services = [svc for ident, svc in instances(_CONTROL) if present(ident)]
         if services:

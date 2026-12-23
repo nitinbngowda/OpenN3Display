@@ -45,7 +45,7 @@ class GlobalHotkey:
     def start(self) -> bool:
         """False when another program, or another copy of this one, has the shortcut."""
         if sys.platform != "win32":
-            return False
+            return False  # shortcut: no global hotkey off Windows; add an X11/Wayland key grabber to upgrade
         self._ready.clear()
         self._thread = threading.Thread(target=self._loop, name="hotkey", daemon=True)
         self._thread.start()

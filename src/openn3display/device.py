@@ -26,6 +26,7 @@ DEVICE_SCRATCH = "/data/local/tmp/odji"
 # DJI's USB vendor ID in the adapter's PnP ID (USB\VID_2CA3&PID_0020&MI_00\...).
 RNDIS_HOST_IP = "192.168.60.1"
 DJI_USB_VID_MATCH = "VID_2CA3&"
+_NM_CON_NAME = "openn3display"  # dedicated NetworkManager profile for the goggles' USB link
 # Run by ensure_scratch(). -h: change a link itself, never what it points to. The three
 # names inside are ours and may not be there yet. dji_mb_ctrl takes short commands only.
 _UNLOCK_SCRATCH = (
@@ -260,6 +261,9 @@ rm -f glasses_start
 PERSIST_UNKNOWN = "Status check failed"  # check_persistent_root() got no answer: neither yes nor no
 _DJI_SERVICES_LOCK = threading.RLock()
 _LAST_ADB_RESTART_AT = 0.0
+# The blackbox RCE replies before its injected shell command finishes; off Windows, where no
+# adb-server cycle spaces them, wait this long so back-to-back DUML calls don't race.
+_DUML_SETTLE_SEC = 2.0
 _goggles_serial = ""  # stays empty while the goggles are the only device on adb
 _NAME_SH = "echo DEV=$(getprop ro.product.device)"
 
@@ -363,6 +367,26 @@ def stop_bundled_adb_server(
     while time.monotonic() < deadline and any(_same_file(p, ours) for p in images("adb.exe")):
         time.sleep(0.1)
     return True
+
+
+def _linux_rndis_iface() -> str:
+    """The Linux network interface backed by the goggles' USB device (2ca3:0020), or "".
+
+    Matched on the USB vendor/product behind the netdev, not a name, so a phone's USB tether
+    or a dock is never picked up.
+    """
+    import glob
+
+    for dev_link in glob.glob("/sys/class/net/*/device"):
+        usb_dir = Path(dev_link).resolve().parent  # .../usbN/<bus-port> holds idVendor/idProduct
+        try:
+            vid = (usb_dir / "idVendor").read_text().strip().lower()
+            pid = (usb_dir / "idProduct").read_text().strip().lower()
+        except OSError:
+            continue
+        if vid == "2ca3" and pid == "0020":
+            return Path(dev_link).parent.name
+    return ""
 
 
 class DeviceController:
@@ -477,11 +501,22 @@ class DeviceController:
         return False
 
     def wait_for_adb_ready(self, timeout: float = 4.0) -> bool:
-        """Poll `adb get-state` briefly until the goggles answer. A phone doesn't count."""
+        """Poll `adb get-state` briefly until the goggles answer. A phone doesn't count.
+
+        A transport left `offline` by a DUML USB toggle won't clear on a bare get-state, so kick
+        it once with `adb reconnect offline`.
+        """
         deadline = time.monotonic() + timeout
+        kicked = False
         while time.monotonic() < deadline:
             if self.adb_answers():
                 return True
+            if not kicked:
+                kicked = True
+                try:
+                    self.adb("reconnect", "offline", timeout=5.0)
+                except Exception:
+                    pass
             time.sleep(0.2)
         return False
 
@@ -577,15 +612,23 @@ class DeviceController:
             orig_find = usb.core.find
             usb.core.find = lambda *a, **kw: orig_find(*a, **{**kw, "backend": kw.get("backend") or backend})
 
-            self.adb("kill-server", timeout=15.0)
+            # WinUSB is exclusive: on Windows adb must release the device before the DUML helper can
+            # claim it. On Linux adb (ff/42/01) and DUML (MI_04, ff/43/01) are separate USB interfaces
+            # and coexist; cycling the adb server there wedges the transport `offline` instead.
+            cycle = sys.platform == "win32"
+            if cycle:
+                self.adb("kill-server", timeout=15.0)
             try:
                 rc, _out, err = vp.rce_cmd(command, timeout=timeout)
             finally:
                 usb.core.find = orig_find
-                self.adb("start-server", timeout=20.0)
-                _LAST_ADB_RESTART_AT = time.monotonic()
+                if cycle:
+                    self.adb("start-server", timeout=20.0)
+                    _LAST_ADB_RESTART_AT = time.monotonic()
+                else:
+                    time.sleep(_DUML_SETTLE_SEC)  # the adb cycle used to supply this spacing
             if had_adb:
-                self.wait_for_adb_ready(timeout=4.0)
+                self.wait_for_adb_ready(timeout=30.0)
             return rc, err
 
     def ensure_scratch(self) -> tuple[bool, str]:
@@ -1097,7 +1140,7 @@ class DeviceController:
         phone's USB tethering or a dock, and the app would then change that adapter's address.
         """
         if sys.platform != "win32":
-            return ""
+            return _linux_rndis_iface()
         ps_cmd = (
             "Get-NetAdapter -ErrorAction SilentlyContinue | "
             f"Where-Object {{ $_.PnPDeviceID -match '{DJI_USB_VID_MATCH}' }} | "
@@ -1123,11 +1166,60 @@ class DeviceController:
                 return False, msg
         return True, ""
 
+    def _linux_set_static_ip(self, iface: str, ip: str) -> tuple[bool, str]:
+        """Give this PC a fixed address on the goggles' USB network through a dedicated NetworkManager
+        profile, which works even when the link never activates (the goggles serve no DHCP, so
+        `nmcli device modify` fails with "Device is not activated"). Falls back to `ip addr add`.
+        """
+        try:
+            self._run(["nmcli", "connection", "delete", _NM_CON_NAME], timeout=8.0)  # drop a stale one
+            r = self._run(["nmcli", "-w", "10", "connection", "add", "type", "ethernet",
+                           "con-name", _NM_CON_NAME, "ifname", iface, "autoconnect", "no",
+                           "ipv4.method", "manual", "ipv4.addresses", f"{ip}/24",
+                           "ipv4.never-default", "yes", "ipv6.method", "disabled"], timeout=12.0)
+            if r.returncode == 0:
+                up = self._run(["nmcli", "-w", "15", "connection", "up", _NM_CON_NAME, "ifname", iface],
+                               timeout=20.0)
+                if up.returncode == 0:
+                    for _ in range(15):  # the address lands a moment after nmcli returns
+                        if self.windows_rndis_has_static_ip(iface, ip):
+                            break
+                        time.sleep(0.2)
+                    return True, f"Assigned {ip}/24 to '{iface}'"
+                err = (up.stderr or up.stdout or "").strip()
+            else:
+                err = (r.stderr or r.stdout or "").strip()
+        except FileNotFoundError:
+            err = "nmcli not found"
+        # shortcut: direct fallback needs CAP_NET_ADMIN; add a polkit helper if nmcli is ever absent.
+        r2 = self._run(["ip", "addr", "add", f"{ip}/24", "dev", iface], timeout=8.0)
+        if r2.returncode == 0:
+            self._run(["ip", "link", "set", iface, "up"], timeout=5.0)
+            return True, f"Assigned {ip}/24 to '{iface}'"
+        return False, f"Couldn't assign {ip} to '{iface}': {err or (r2.stderr or r2.stdout or '').strip()}"
+
+    def _linux_restore_dhcp(self, iface: str) -> tuple[bool, str]:
+        """Undo _linux_set_static_ip: delete our profile so NetworkManager/DHCP takes the link back."""
+        try:
+            self._run(["nmcli", "connection", "down", _NM_CON_NAME], timeout=10.0)
+            r = self._run(["nmcli", "connection", "delete", _NM_CON_NAME], timeout=10.0)
+            if r.returncode == 0:
+                return True, f"'{iface}' is back on DHCP."
+            err = (r.stderr or r.stdout or "").strip()
+        except FileNotFoundError:
+            err = "nmcli not found"
+        r2 = self._run(["ip", "addr", "del", f"{RNDIS_HOST_IP}/24", "dev", iface], timeout=8.0)
+        if r2.returncode == 0:
+            return True, f"Removed the fixed address from '{iface}'."
+        return False, f"Couldn't restore '{iface}' to DHCP: {err}"
+
     def assign_windows_rndis_ip(self, adapter_name: str = "", ip: str = RNDIS_HOST_IP) -> tuple[bool, str]:
         """Give this PC a fixed address on the goggles' USB network. Asks for permission if it has to."""
         target = adapter_name.strip() or self.detect_windows_rndis_adapter()
         if not target:
             return False, "No DJI/RNDIS network adapter found. Connect goggles over USB first."
+        if sys.platform != "win32":
+            return self._linux_set_static_ip(target, ip)
         args = ["interface", "ip", "set", "address", f"name={target}", "static", ip, "255.255.255.0"]
         ok, msg = self._netsh_ip(target, args)
         if not ok:
@@ -1136,8 +1228,14 @@ class DeviceController:
 
     def windows_rndis_has_static_ip(self, adapter_name: str, ip: str = RNDIS_HOST_IP) -> bool:
         """True if ``adapter_name`` still carries the fixed address set by assign_windows_rndis_ip."""
-        if sys.platform != "win32" or not adapter_name:
+        if not adapter_name:
             return False
+        if sys.platform != "win32":
+            try:
+                r = self._run(["ip", "-4", "-o", "addr", "show", "dev", adapter_name], timeout=5.0)
+            except Exception:
+                return False
+            return r.returncode == 0 and f"{ip}/" in (r.stdout or "")
         name = adapter_name.replace("'", "''")
         ps_cmd = (
             f"$a = Get-NetIPAddress -InterfaceAlias '{name}' -AddressFamily IPv4 -IPAddress '{ip}' "
@@ -1157,13 +1255,13 @@ class DeviceController:
         the app's fixed address. Windows keeps that address with the adapter while the goggles
         are unplugged, so it can only be undone while they are connected.
         """
-        if sys.platform != "win32":
-            return True, ""
         target = adapter_name.strip() or self.detect_windows_rndis_adapter()
         if not target:
             return True, "The goggles' USB network adapter isn't present; its address was left as it is."
         if not self.windows_rndis_has_static_ip(target, ip):
             return True, f"'{target}' has no fixed address from this app."
+        if sys.platform != "win32":
+            return self._linux_restore_dhcp(target)
         ok, msg = self._netsh_ip(target, ["interface", "ip", "set", "address", f"name={target}", "dhcp"])
         if not ok:
             return False, f"Couldn't put '{target}' back on DHCP: {msg}"

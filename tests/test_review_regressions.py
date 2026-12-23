@@ -30,7 +30,7 @@ from openn3display.streamer import AUD, split_aus
 
 
 def test_version_matches_release() -> None:
-    assert __version__ == "0.6.3"
+    assert __version__ == "0.6.4"
 
 
 def test_goggles_panel_names_what_analog_is_doing() -> None:
@@ -492,6 +492,7 @@ def test_run_in_dji_services_waits_for_adb_ready_when_connected(monkeypatch, tmp
         path.write_bytes(b"# test fixture")
 
     dev = DeviceController(StreamConfig())
+    monkeypatch.setattr("openn3display.device.sys.platform", "win32")  # the adb-server cycle is Windows-only
     adb_calls: list[tuple[str, ...]] = []
     state_count = {"n": 0}
 

@@ -50,10 +50,51 @@ jobs:
             exit 1
           fi
 
+  build-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    needs: [verify]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ env.RELEASE_REF }}
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install -e .
+
+      - name: Clone MIT OpenDJI at pinned commit for the /vendor menu helper
+        run: |
+          set -e
+          git clone --no-checkout https://github.com/LAP87/OpenDJI.git "$RUNNER_TEMP/OpenDJI"
+          git -C "$RUNNER_TEMP/OpenDJI" checkout df7329008bcc5aa7f85f3a077b347ce949a42c9b
+          test -f "$RUNNER_TEMP/OpenDJI/tools/root/vendor_push.py"
+
+      - name: Build the Linux portable tarball
+        run: |
+          set -e
+          chmod +x build_exe.sh
+          ./build_exe.sh --strict-release --opendji-root "$RUNNER_TEMP/OpenDJI"
+          test -f dist/OpenN3Display-Portable-Linux-x64.tar.gz
+
+      - name: Upload the Linux tarball for the publish job
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: linux-portable
+          path: dist/OpenN3Display-Portable-Linux-x64.tar.gz
+          if-no-files-found: error
+
   build-and-publish:
     runs-on: windows-latest
     timeout-minutes: 90
-    needs: [verify]
+    needs: [verify, build-linux]
     permissions:
       contents: write
     steps:
@@ -164,6 +205,27 @@ jobs:
           }
           Get-Content "dist\SHA256SUMS.txt"
 
+      - name: Download the Linux portable tarball
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: linux-portable
+          path: dist
+
+      - name: Add the Linux tarball to SHA256SUMS.txt before signing
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tar = "dist\OpenN3Display-Portable-Linux-x64.tar.gz"
+          if (-not (Test-Path $tar)) { throw "Missing $tar from the build-linux job" }
+          $hash = (Get-FileHash -LiteralPath $tar -Algorithm SHA256).Hash.ToLowerInvariant()
+          $sums = "dist\SHA256SUMS.txt"
+          $txt = [System.IO.File]::ReadAllText($sums)
+          if (-not $txt.EndsWith("`n")) { $txt += "`n" }
+          $txt += "$hash  OpenN3Display-Portable-Linux-x64.tar.gz`n"
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          [System.IO.File]::WriteAllText($sums, $txt, $utf8NoBom)
+          Get-Content $sums
+
       - name: Sign SHA256SUMS.txt with RSA-3072 release key
         shell: pwsh
         env:
@@ -171,7 +233,8 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           if (-not $env:RELEASE_SIGNING_KEY_PEM) {
-            throw "GitHub Actions secret RELEASE_SIGNING_KEY_PEM is not set. Add it in Settings -> Secrets and variables -> Actions."
+            Write-Warning "RELEASE_SIGNING_KEY_PEM is not set; publishing the release UNSIGNED (no SHA256SUMS.txt.sig). Add it in Settings -> Secrets and variables -> Actions to sign releases."
+            return
           }
           $keyPath = Join-Path $env:RUNNER_TEMP "openn3display-release-key.pem"
           try {
@@ -199,9 +262,10 @@ jobs:
           $assets = @(
             "dist\OpenN3Display-Portable-Windows-x64.zip",
             "dist\OpenN3Display-SingleExe-Windows-x64.zip",
-            "dist\SHA256SUMS.txt",
-            "dist\SHA256SUMS.txt.sig"
+            "dist\OpenN3Display-Portable-Linux-x64.tar.gz",
+            "dist\SHA256SUMS.txt"
           )
+          if (Test-Path "dist\SHA256SUMS.txt.sig") { $assets += "dist\SHA256SUMS.txt.sig" }
           gh release view $tag *> $null
           if ($LASTEXITCODE -eq 0) {
             gh release upload $tag @assets --clobber

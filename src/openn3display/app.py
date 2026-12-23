@@ -312,7 +312,7 @@ class OpenN3DisplayApp(tk.Tk):
         """Ctrl+Alt+S starts and stops the stream, also inside a full-screen game."""
         self._hotkey.stop()  # a shortcut that is still registered would refuse its own successor
         self._hotkey = GlobalHotkey()
-        if not self._hotkey.start():
+        if not self._hotkey.start() and sys.platform == "win32":
             self._log("Ctrl+Alt+S doesn't work now: another program, or a second copy of this app, uses it.")
 
     def _on_hotkey(self) -> None:

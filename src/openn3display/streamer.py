@@ -8,6 +8,7 @@ import csv
 from dataclasses import dataclass, replace
 import os
 import re
+import shutil
 import socket
 import struct
 import subprocess
@@ -94,13 +95,8 @@ def split_aus(buf: bytearray, flush: bool = False) -> list[bytes]:
     return aus
 
 
-def build_ffmpeg_cmd(cfg: StreamConfig, ffmpeg_exe: str | None = None) -> list[str]:
-    """Build the empirically verified low-latency FFmpeg command line."""
-    cfg.validate()
-    ff = ffmpeg_exe or find_ffmpeg(cfg.ffmpeg_path)
-    dup = 1 if cfg.dup_frames else 0
-
-    common_in = [
+def _common_in(ff: str) -> list[str]:
+    return [
         ff,
         "-hide_banner",
         "-loglevel",
@@ -113,7 +109,10 @@ def build_ffmpeg_cmd(cfg: StreamConfig, ffmpeg_exe: str | None = None) -> list[s
         "-max_delay",
         "0",
     ]
-    nvenc_args = [
+
+
+def _nvenc_args(cfg: StreamConfig) -> list[str]:
+    return [
         "-c:v",
         "h264_nvenc",
         "-preset",
@@ -139,6 +138,29 @@ def build_ffmpeg_cmd(cfg: StreamConfig, ffmpeg_exe: str | None = None) -> list[s
         "-aud",
         "1",
     ]
+
+
+def _common_out() -> list[str]:
+    return [
+        "-an",
+        "-fps_mode",
+        "vfr",
+        "-flush_packets",
+        "1",
+        "-f",
+        "h264",
+        "pipe:1",
+    ]
+
+
+def build_ffmpeg_cmd(cfg: StreamConfig, ffmpeg_exe: str | None = None) -> list[str]:
+    """Build the empirically verified low-latency FFmpeg command line."""
+    cfg.validate()
+    ff = ffmpeg_exe or find_ffmpeg(cfg.ffmpeg_path)
+    dup = 1 if cfg.dup_frames else 0
+
+    common_in = _common_in(ff)
+    nvenc_args = _nvenc_args(cfg)
     qsv_args = [
         "-c:v",
         "h264_qsv",
@@ -183,16 +205,7 @@ def build_ffmpeg_cmd(cfg: StreamConfig, ffmpeg_exe: str | None = None) -> list[s
         "-aud",
         "1",
     ]
-    common_out = [
-        "-an",
-        "-fps_mode",
-        "vfr",
-        "-flush_packets",
-        "1",
-        "-f",
-        "h264",
-        "pipe:1",
-    ]
+    common_out = _common_out()
 
     if cfg.encoder_mode == "d3d11-nvenc":
         return [
@@ -255,6 +268,61 @@ def build_ffmpeg_cmd(cfg: StreamConfig, ffmpeg_exe: str | None = None) -> list[s
             *common_out,
         ]
     raise ValueError(f"Unsupported encoder_mode: {cfg.encoder_mode}")
+
+
+def _wlr_output_name(output_idx: int) -> str:
+    """Resolve the Nth wlroots output name for `wf-recorder -o` ('' if lookup fails/one output)."""
+    try:
+        listing = subprocess.run(
+            ["wf-recorder", "-L"], capture_output=True, text=True, timeout=5
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    names = re.findall(r"^\s*\d+\.\s*Name:\s*(\S+)", listing, re.MULTILINE)
+    if len(names) <= 1:
+        return ""  # single (or unknown) output: wf-recorder auto-selects it, no -o needed
+    return names[output_idx] if 0 <= output_idx < len(names) else names[0]
+
+
+def build_wf_recorder_cmd(cfg: StreamConfig) -> list[str]:
+    """Linux capture half: wlr-screencopy one output as raw bgr0 (nut) on stdout.
+
+    Feeds build_linux_ffmpeg_cmd. Unprivileged (unlike kmsgrab, which needs CAP_SYS_ADMIN);
+    x11grab is black on Wayland compositors. cfg.output_idx selects the Nth wlroots output,
+    mirroring ddagrab's output_idx. `-r/-D` force a steady CFR capture even on a static screen.
+    shortcut: requires `wf-recorder` on PATH, resolves a stock Hyprland/wlroots output only.
+    """
+    cmd = ["wf-recorder", "-y", "-c", "rawvideo", "-m", "nut", "-r", str(cfg.fps), "-D", "-f", "/dev/stdout"]
+    name = _wlr_output_name(cfg.output_idx)
+    if name:
+        cmd[1:1] = ["-o", name]
+    return cmd
+
+
+def build_linux_ffmpeg_cmd(cfg: StreamConfig, ffmpeg_exe: str | None = None) -> list[str]:
+    """Linux encode half: read wf-recorder's raw nut on stdin, scale, h264_nvenc -> Annex-B pipe.
+
+    Same low-latency h264_nvenc block and AUD-delimited output as the Windows nvenc path; only
+    the ddagrab input is swapped for the wf-recorder pipe (ddagrab is Windows-only DXGI).
+    shortcut: CPU scale + yuv420p (scale_cuda can't ingest the bgr0 pipe without a CUDA hwdevice)
+    and h264_nvenc only (the one encoder verified here); wire vaapi/qsv if run on a non-NVIDIA box.
+    Latency not bench-tuned against the native DXGI sender.
+    """
+    cfg.validate()
+    ff = ffmpeg_exe or find_ffmpeg(cfg.ffmpeg_path)
+    return [
+        *_common_in(ff),
+        "-f",
+        "nut",
+        "-i",
+        "pipe:0",
+        "-vf",
+        f"scale={cfg.width}:{cfg.height}",
+        "-pix_fmt",
+        "yuv420p",
+        *_nvenc_args(cfg),
+        *_common_out(),
+    ]
 
 
 def parse_bitrate_bps(rate: str) -> int:
@@ -343,6 +411,7 @@ class StreamWorker:
         self.dry_run_enc = dry_run_enc
         self._stop = threading.Event()
         self._proc: subprocess.Popen | None = None
+        self._cap: subprocess.Popen | None = None  # Linux wf-recorder capture feeding ffmpeg stdin
         self._sock: socket.socket | None = None
 
     def _log(self, msg: str) -> None:
@@ -355,6 +424,12 @@ class StreamWorker:
         if proc and proc.poll() is None:
             try:
                 proc.terminate()
+            except OSError:
+                pass
+        cap = self._cap
+        if cap and cap.poll() is None:
+            try:
+                cap.terminate()
             except OSError:
                 pass
         sock = self._sock
@@ -478,7 +553,16 @@ class StreamWorker:
                 self._log(warning)
             return self._run_native_dxgi_nvenc(active_cfg)
 
-        cmd = build_ffmpeg_cmd(active_cfg)
+        # Linux has no ddagrab: capture one output with wf-recorder (wlr-screencopy) and pipe
+        # raw frames into the same h264_nvenc pipeline. testsrc2 is a synthetic source (no capture).
+        linux_capture = sys.platform != "win32" and active_cfg.encoder_mode != "testsrc2"
+        if linux_capture and shutil.which("wf-recorder") is None:
+            raise RuntimeError(
+                "wf-recorder is needed to capture the screen on Linux but isn't on PATH. "
+                "Install it (e.g. `pacman -S wf-recorder`) and run inside your Wayland session."
+            )
+        cap_cmd = build_wf_recorder_cmd(active_cfg) if linux_capture else None
+        cmd = build_linux_ffmpeg_cmd(active_cfg) if linux_capture else build_ffmpeg_cmd(active_cfg)
         target_host = active_cfg.effective_host()
         self._log(
             f"Starting stream mode={active_cfg.encoder_mode} transport={active_cfg.transport_mode} "
@@ -489,6 +573,7 @@ class StreamWorker:
 
         sock: socket.socket | None = None
         proc: subprocess.Popen | None = None
+        cap_proc: subprocess.Popen | None = None
         stderr_lines: deque[str] = deque(maxlen=32)
         stderr_thread: threading.Thread | None = None
         csv_f = None
@@ -514,8 +599,15 @@ class StreamWorker:
                 self._sock = sock
 
             creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+            if cap_cmd is not None:
+                # shortcut: wf-recorder stderr -> DEVNULL; its output is pre-resolved via -o, so a
+                # start failure shows up as an ffmpeg EOF/non-zero exit. Drain it if that regresses.
+                cap_proc = subprocess.Popen(cap_cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                end_with_app(cap_proc)
+                self._cap = cap_proc
             proc = subprocess.Popen(
                 cmd,
+                stdin=cap_proc.stdout if cap_proc is not None else None,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 bufsize=0,
@@ -523,6 +615,8 @@ class StreamWorker:
             )
             end_with_app(proc)
             self._proc = proc
+            if cap_proc is not None and cap_proc.stdout is not None:
+                cap_proc.stdout.close()  # ffmpeg owns the read end; parent drops it so EOF propagates
             assert proc.stdout is not None
             if proc.stderr is not None:
                 def _drain_stderr(stream=proc.stderr) -> None:
@@ -629,6 +723,19 @@ class StreamWorker:
                             pipe.close()
                         except OSError:
                             pass
+            if cap_proc is not None:
+                if cap_proc.poll() is None:
+                    cap_proc.terminate()
+                try:
+                    cap_proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    cap_proc.kill()
+                    cap_proc.wait(timeout=3)
+                if cap_proc.stdout is not None:
+                    try:
+                        cap_proc.stdout.close()
+                    except OSError:
+                        pass
             if stderr_thread is not None:
                 stderr_thread.join(timeout=1.0)
             if sock is not None:
@@ -638,6 +745,7 @@ class StreamWorker:
                     pass
             self._sock = None
             self._proc = None
+            self._cap = None
             if stderr_lines:
                 self._log("ffmpeg stderr: " + " | ".join(stderr_lines))
 
