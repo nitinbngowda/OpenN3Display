@@ -327,19 +327,6 @@ def save_state(st: dict[str, Any]) -> None:
     _write_atomic(state_dir() / STATE_NAME, json.dumps(st, indent=1))
 
 
-def first_notice(version: str) -> bool:
-    """True the first time this is asked for ``version``: the notice is shown once per version."""
-    st = load_state()
-    if st.get("notified") == version:
-        return False
-    st["notified"] = version
-    try:
-        save_state(st)
-    except OSError:
-        pass
-    return True
-
-
 # ------------------------------------------------------------------ Check
 
 

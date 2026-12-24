@@ -23,7 +23,7 @@ Download or build `OpenN3Display-Portable-Windows-x64.zip` and unzip it anywhere
      3. Choose **WinUSB** on the right, then click **Install Driver** or **Replace Driver**.
 3. **NVIDIA GPU (recommended for `25–30 ms` `dxgi-nvenc`, works on both Optimus laptops and desktops);** Intel QSV (`qsv-zc`) and AMD AMF (`amf-d3d11`) are detected automatically. `n3_dxgi_nvenc.exe` negotiates NVENC API `12.2` to `13.1` with your driver, so Maxwell and Pascal cards (GTX 970, GTX 10xx) on older drivers work as well as current RTX cards.
 
-To update the app later, open the **Device** page and click **Check for updates**, then **Update app**. The download is verified before anything changes, and your settings are kept.
+When a new version is out, a bar at the top of the app says so. Click **Update app** there. To look for one yourself, click **Check for updates** on the **Device** page. The download is verified before anything changes, and your settings are kept.
 
 ---
 

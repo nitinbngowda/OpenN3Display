@@ -7,6 +7,7 @@ No test reaches GitHub: conftest.py blocks update._urlopen, and these tests answ
 from __future__ import annotations
 
 import ast
+from dataclasses import replace
 from email.message import Message
 import hashlib
 import io
@@ -636,10 +637,6 @@ def test_an_old_app_is_not_taken_for_the_new_one() -> None:
     assert not update.mark_healthy() and not (d / update.HEALTHY_NAME).exists()
 
 
-def test_the_notice_is_shown_once_per_version() -> None:
-    assert update.first_notice(NEW) and not update.first_notice(NEW) and update.first_notice("9.0.1")
-
-
 # ------------------------------------------------------------------ Never the goggles
 
 
@@ -670,12 +667,14 @@ def test_app_update_buttons_never_say_update_now() -> None:
         for can in (True, False):
             m = Model(app_update=state, app_new_version=NEW, app_can_install=can)  # type: ignore[arg-type]
             row = flow.app_version_row(m)
-            notice = flow.app_update_notice(m)
-            labels = [b[0] for b in notice.buttons] + ([row.button[0]] if row.button else [])
+            banner = flow.update_banner(m)
+            labels = [b[0] for b in banner.buttons] if banner else []
+            labels += [row.button[0]] if row.button else []
             assert "Update now" not in labels
             if state == "available":
                 assert row.button == (("Update app", "app_update") if can else ("Open releases", "open_releases"))
-                assert notice.buttons[-1] == ("Later", "app_update_later")
+                assert banner and [b[1] for b in banner.buttons] == (
+                    ["open_releases", "app_update_later", "app_update"] if can else ["app_update_later", "open_releases"])
 
 
 def test_downloading_blocks_a_second_update_but_not_reading() -> None:
@@ -715,19 +714,91 @@ def _app(**model: Any) -> Any:
     return a
 
 
-def test_an_automatic_check_finds_a_version_once_and_logs_offline_quietly(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_new_version_is_announced_every_time_the_app_opens(monkeypatch: pytest.MonkeyPatch) -> None:
+    """User, 2026-12-24: nobody should have to open Device and click Check for updates."""
+    monkeypatch.setattr(update, "can_install", lambda *a, **k: True)
     rel = update.Release(NEW, TAG, "Faster", assets={})
-    a = _app()
+    for _start in range(2):  # the second start of the same version must announce it again
+        a = _app()
+        a._app_update_checked(update.Check("available", rel), manual=False)
+        banner = flow.update_banner(a.m)
+        assert banner and banner.title == f"OpenN3Display {NEW} is available" and banner.text.startswith("Faster.")
+        assert a.m.notices == {}  # one place, not also a card on one page
+    a._on_app_update_later()
+    assert flow.update_banner(a.m) is None
     a._app_update_checked(update.Check("available", rel), manual=False)
-    assert a.m.app_update == "available" and a.m.app_new_version == NEW
-    assert a.m.notices["Analog"].title == f"OpenN3Display {NEW} is available"
-    assert a.m.notices["Analog"].buttons[0] == ("Open releases", "open_releases")  # no release keys yet
-    a.m.notices.clear()
-    a._app_update_checked(update.Check("available", rel), manual=False)
-    assert a.m.notices == {}  # once per version
+    assert flow.update_banner(a.m) is None  # Later lasts until the next start
+    a._app_update_checked(update.Check("available", update.Release("9.0.1", "v9.0.1", assets={})), manual=False)
+    assert flow.update_banner(a.m)  # an even newer version is news
+    a._on_app_update_later()
+    a._app_update_checked(update.Check("available", rel), manual=True)
+    assert flow.update_banner(a.m)  # asked for
     b = _app()
     b._app_update_checked(update.Check("offline", None, "GitHub can't be reached (x)."), manual=False)
     assert b.notified == [] and b.logged == ["App update check: GitHub can't be reached (x)."]
+    assert flow.update_banner(b.m) is None
+
+
+@pytest.mark.parametrize(("notes", "shown"), [
+    ("Smoother 4-antenna picture.\n\n## Details\n- x", "Smoother 4-antenna picture. Your settings are kept."),
+    ("**Smoother** picture with `QUAD`\n", "Smoother picture with QUAD. Your settings are kept."),
+    # How our own releases really begin (GitHub, read 2026-12-24)
+    ("## Highlights — What Improved from v0.6.2\r\n\r\n| Area | v0.6.2 | v0.6.3 |\r\n|---|---|---|", ""),
+    ("## What's Changed\r\n* Analog: new simple screen by @x in https://github.com/x/y/pull/48", ""),
+    ("**Full Changelog**: https://github.com/nitinbngowda/OpenN3Display/compare/v0.3.3...v0.3.4", ""),
+    ("Analog FPV and PC streaming for the DJI Goggles N3, now with a new goggles menu, channel search and more.", ""),
+    ("", ""),
+])
+def test_the_banner_quotes_the_notes_only_when_they_open_with_a_sentence(notes: str, shown: str) -> None:
+    from openn3display.flow import Model
+
+    banner = flow.update_banner(Model(app_update="available", app_new_version=NEW, app_notes=notes, app_can_install=True))
+    assert banner and banner.text == (shown or "Your settings are kept. The app restarts once.")
+
+
+def test_the_banner_follows_the_whole_update() -> None:
+    from openn3display.flow import Model
+
+    m = Model(app_update="available", app_new_version=NEW, app_can_install=True)
+    for busy in ({"stream": "live"}, {"stream": "checking"}, {"setup": "install"}, {"uninstall": "run"}):
+        assert flow.update_banner(replace(m, **busy)) is None  # no offer over a stream or an install
+    down = flow.update_banner(replace(m, app_update="downloading", app_progress=42, stream="live"))
+    assert down and down.progress == 42 and "42%" in down.title and down.buttons == ()
+    ready = flow.update_banner(replace(m, app_update="ready", stream="live"))
+    assert ready and ("Stop and update", "app_update_stop", "main") in ready.buttons and "Stop streaming" in ready.text
+    free = flow.update_banner(replace(m, app_update="ready"))
+    assert free and free.buttons[-1][1] == "app_update"
+    failed = flow.update_banner(replace(m, app_update="failed", app_update_error="x\nThe download stopped."))
+    assert failed and failed.mark == "warn" and failed.text == "The download stopped. Nothing was changed."
+    assert failed.buttons[-1] == ("Try again", "app_update", "main")
+    going = flow.update_banner(replace(m, app_update="ready", app_restarting=True))
+    assert going and going.buttons == () and not flow.allowed(replace(m, app_restarting=True), "app_update")
+    done = flow.update_banner(Model(app_updated=True))
+    assert done and done.title == f"Updated to {__version__}" and done.buttons == (("Close", "app_update_later", "ghost"),)
+    assert flow.update_banner(Model()) is None
+
+
+def test_stop_and_update_waits_for_the_stream_to_end(monkeypatch: pytest.MonkeyPatch) -> None:
+    a = _app(stream="live", app_update="ready", app_new_version=NEW)
+    swaps: list[str] = []
+    a._on_stop_stream = lambda: a._set(stream="stopping")
+    a._app_swap = lambda: swaps.append(a.m.stream)
+    waits: list[int] = []
+
+    def after(ms: int, fn: Any) -> None:
+        waits.append(ms)
+        if len(waits) == 3:
+            a.m.stream = ""
+        fn()
+
+    a._safe_after = after
+    a._on_app_update_stop()
+    assert swaps == [""] and len(waits) == 3
+    b = _app(stream="live", app_update="ready", app_new_version=NEW)  # started again meanwhile: leave it alone
+    b._on_stop_stream = lambda: None
+    b._app_swap = lambda: swaps.append("b")
+    b._on_app_update_stop()
+    assert swaps == [""]
 
 
 def test_update_app_waits_while_the_goggles_are_busy(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -752,6 +823,11 @@ def test_automatic_checks_wait_for_idle(monkeypatch: pytest.MonkeyPatch) -> None
     b._check_app_update = lambda manual: checks.append(manual)
     b._app_update_tick()
     assert checks == [False] and b.next == update.CHECK_EVERY_MS
+    c = _app(connect="read")  # the app just opened and reads the goggles: that takes seconds, not a minute
+    c._safe_after = lambda ms, fn: c.__dict__.setdefault("next", ms)
+    c._check_app_update = lambda manual: checks.append(manual)
+    c._app_update_tick()
+    assert checks == [False] and c.next == 5_000
 
 
 def test_startup_reports_what_the_last_update_did() -> None:
@@ -765,7 +841,8 @@ def test_startup_reports_what_the_last_update_did() -> None:
     (d / update.JOB_NAME).write_text(json.dumps({"mode": "update", "version": __version__}), encoding="utf-8")
     b = _app()
     b._app_update_startup()
-    assert b.notified[0][0] == f"App updated to {__version__}"
+    banner = flow.update_banner(b.m)
+    assert banner and banner.title == f"Updated to {__version__}" and b.notified == []
 
 
 @pytest.mark.parametrize("kind", ["swap", "recover"])
