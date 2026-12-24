@@ -418,7 +418,7 @@ A tag starts `release.yml`, which builds, signs and **publishes** without anothe
 - [ ] App opens at 100, 125, 150 and 200 % scaling at least, and at all nine if the UI changed.
 
 **D. Version and update**
-- [ ] `__version__`, `pyproject.toml`, changelog and tag agree. Hook sizes and defaults in `CLAUDE.md` and `AGENT_KT.md` are current.
+- [ ] `__version__`, `pyproject.toml`, changelog and tag agree. `WHATS_NEW` in `flow.py` has an entry for this version. Hook sizes and defaults in `CLAUDE.md` and `AGENT_KT.md` are current.
 - [ ] A changed default has a config version bump or a tested migration.
 - [ ] After publishing: download the assets again, check the ZIPs against `SHA256SUMS.txt` and the `.sig` against the public key in the app.
 - [ ] Update from the previous version **inside the app** (**Check for updates**): signature accepted, folder swapped, new window opens, rollback copy kept.

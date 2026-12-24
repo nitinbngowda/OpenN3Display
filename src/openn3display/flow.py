@@ -9,14 +9,34 @@ from typing import Literal
 from . import __version__, package_check
 from .install import MIN_BATTERY, Goggles, Outcome, Step
 from .stream_checks import ANALOG_IS_ON, CHECKS
+from .update import version_key
 from .usb_state import UsbState
 
-# Shown above "Update now". Review this with every release.
-WHATS_NEW = (
-    "New menu on the goggles that finds your channel",
-    "Record to MP4 and play clips on the goggles",
-    "Faster start and far fewer dashed lines",
-)
+# Shown above "Update now": what the goggles get, newest version first. Every release needs an entry
+# (tests/test_flow.py checks it); () means there is nothing new on the goggles.
+WHATS_NEW: dict[str, tuple[str, ...]] = {
+    "0.6.3": (
+        "Smoother picture with less delay",
+        "Cleaner picture on a weak signal",
+        "1080p60 recordings play back at normal speed",
+    ),
+    "0.6.2": ("New, simpler goggles screen and menu", "Stronger colors by default"),
+    "0.6.1": ("Fewer lines and color bands with four antennas",),
+    "0.6.0": ("Receives with all four antennas", "20 MHz bandwidth can be chosen in the goggles menu"),
+    "0.5.0": (
+        "Less delay on fast motion",
+        "Fixes starts that failed without a USB cable",
+        "Brightness, contrast and sharpness in the goggles menu",
+    ),
+    "0.4.2": (),
+    "0.4.1": ("Color stays on with a weaker signal", "Tries again by itself when the receiver doesn't start"),
+    "0.4.0": (
+        "New menu on the goggles that finds your channel",
+        "Record to MP4 and play clips on the goggles",
+        "Faster start and far fewer dashed lines",
+    ),
+}
+MAX_NEWS = 4  # lines on the card
 SUPPORTED_FIRMWARE = "01.00.0900"
 KEPT = "The DJI screen stayed on. Nothing was changed on the goggles."
 UNCHANGED = "Nothing has been changed on the goggles."
@@ -470,6 +490,12 @@ def analog_view(m: Model) -> View | None:
     return None
 
 
+def whats_new(installed: str) -> tuple[str, ...]:
+    """What an update adds to goggles that have version ``installed``. "" is an install too old to say."""
+    have = version_key(installed)
+    return tuple(line for version, lines in WHATS_NEW.items() if version_key(version) > have for line in lines)[:MAX_NEWS]
+
+
 def offer(m: Model) -> Offer | None:
     """The card above the controls when there is something to update or repair."""
     g = m.goggles
@@ -488,7 +514,7 @@ def offer(m: Model) -> Offer | None:
         title, sub = "Update Analog", "Your goggles have an older version. No need to uninstall first."
         if have and have != __version__:
             title, sub = f"Update to {__version__}", f"Your goggles have {have}. No need to uninstall first."
-        return Offer(title, sub, WHATS_NEW, ("Update now", "install"), keeps)
+        return Offer(title, sub, whats_new(have), ("Update now", "install"), keeps)
     if g.action == "repair":
         sub = "Some Analog files on the goggles are missing or damaged."
         if g.installed.state == "same":
