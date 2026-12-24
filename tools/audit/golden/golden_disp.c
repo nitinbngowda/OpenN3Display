@@ -184,7 +184,8 @@ static void mp4_stage(void)
         long size;
         const uint64_t hf = file_hash(f, &size);
         uint32_t msz = 0;
-        const long at = mp4_locate(f, &msz);
+        /* Hashed below, so a fixed size: long has 4 bytes on Windows and 8 on 64-bit Linux. */
+        const int32_t at = (int32_t)mp4_locate(f, &msz);
         char key[16];
         snprintf(key, sizeof key, "sc%d", sc);
         out("mp4.file", key, hf, size);

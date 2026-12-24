@@ -495,7 +495,9 @@ def test_preflight(tmp_path: Path) -> None:
     assert update.preflight(lay, backup_dir=str(tmp_path / "backup")) == (True, "")
     ok, why = update.preflight(lay, backup_dir=str(lay.target / "n3-backup"))
     assert not ok and "inside the app folder" in why
-    ok, why = update.preflight(lay, backup_dir=str(lay.target).upper() + "\\.\\x")
+    # the same folder spelled another way; only Windows ignores case
+    same = str(lay.target).upper() if sys.platform == "win32" else str(lay.target)
+    ok, why = update.preflight(lay, backup_dir=os.path.join(same, ".", "x"))
     assert not ok
     assert update.preflight(lay, busy="Stop streaming first.") == (False, "Stop streaming first.")
     assert not update.preflight(update.detect_layout(frozen=False))[0]
