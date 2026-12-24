@@ -38,7 +38,7 @@ def _run(tmp_path: Path, code: str) -> str:
     src, exe = tmp_path / "t.c", tmp_path / "t.exe"
     src.write_text(code, encoding="utf-8")
     subprocess.run([gcc, "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Wno-unused-function", "-Werror",
-                    "-I", ROOT / "sdr", src, "-o", exe], check=True, timeout=90)
+                    "-I", ROOT / "sdr", src, "-lm", "-o", exe], check=True, timeout=90)
     return subprocess.run([exe], check=True, timeout=60, capture_output=True, text=True).stdout
 
 
