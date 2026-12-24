@@ -85,6 +85,7 @@ def icon(name: str) -> str:
             "done": (OK, "M6.5 11.400L9.5 14.400L15.5 8"),
             "bad": (RED, "M7.5 7.500L14.5 14.500M14.5 7.500L7.5 14.5"),
             "warning": (AMBER, "M11 6V11.600M11 15.400V15.6"),
+            "update": (BLUE, "M11 5V12.800M7.600 9.600L11 13L14.400 9.600M7 16.600H15"),
         }[name]
         art = (f'<circle cx="11" cy="11" r="11" fill="{colour}"/>'
                f'<path d="{d}" fill="none" stroke="{CARD}" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>')

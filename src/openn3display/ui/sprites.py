@@ -17,7 +17,7 @@ PICTURES = (
     "none", "usb", "warn", "home", "bars", "pc", "fpv", "find0", "find1", "find2",
     *(f"load{i}" for i in range(LOAD_STEPS + 1)),
 )
-ICONS = ("done", "todo", "bad", "warning", *(f"spin{i}" for i in range(SPIN_FRAMES)))
+ICONS = ("done", "todo", "bad", "warning", *(f"spin{i}" for i in range(SPIN_FRAMES)), "update")
 
 _ROWS = -(-len(PICTURES) // COLUMNS)
 SHEET = (GOGGLES[0] * COLUMNS, GOGGLES[1] * _ROWS + ICON[1])

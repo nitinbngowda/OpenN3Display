@@ -182,12 +182,12 @@ The radio path is Analog, the PC path is streaming. Only one of them runs at a t
 
 - **Install, Update or Repair.** The app compares the goggles with its own files and offers only what is needed. Updates keep your channel, settings and recordings.
 - **Undo built in.** The vendor partitions are backed up before they are changed, every file is verified, and a failed switch puts the old version back.
-- **Everything in one download, and it updates itself.** The Portable and single-.exe releases include the OpenDJI helpers. **Check for updates** on the **Device** page downloads a new version, checks its signature, and restarts the app.
+- **Everything in one download, and it updates itself.** The Portable and single-.exe releases include the OpenDJI helpers. When a new version is out, a bar under the header says so each time you open the app. **Update app** downloads it, checks its signature, and restarts the app.
 - **Support report** as a ZIP from the **Logs** page, without your Windows user name.
 
 ### Update
 
-1. On the **Device** page, click **Check for updates**, then **Update app**. The download is checked before anything changes and the app restarts. Or unzip the new version yourself and open it. Your settings are kept in `%USERPROFILE%\.openn3display`.
+1. Click **Update app** in the bar at the top of the app. No bar? Click **Check for updates** on the **Device** page. The download is checked before anything changes and the app restarts. Or unzip the new version yourself and open it. Your settings are kept in `%USERPROFILE%\.openn3display`.
 2. Connect the goggles. If their version is older, the **Analog** page shows **Update now**. Don't uninstall first.
 3. Restart the goggles when asked. The app checks that Analog came back.
 

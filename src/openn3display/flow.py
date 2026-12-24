@@ -9,14 +9,34 @@ from typing import Literal
 from . import __version__, package_check
 from .install import MIN_BATTERY, Goggles, Outcome, Step
 from .stream_checks import ANALOG_IS_ON, CHECKS
+from .update import version_key
 from .usb_state import UsbState
 
-# Shown above "Update now". Review this with every release.
-WHATS_NEW = (
-    "New menu on the goggles that finds your channel",
-    "Record to MP4 and play clips on the goggles",
-    "Faster start and far fewer dashed lines",
-)
+# Shown above "Update now": what the goggles get, newest version first. Every release needs an entry
+# (tests/test_flow.py checks it); () means there is nothing new on the goggles.
+WHATS_NEW: dict[str, tuple[str, ...]] = {
+    "0.6.3": (
+        "Smoother picture with less delay",
+        "Cleaner picture on a weak signal",
+        "1080p60 recordings play back at normal speed",
+    ),
+    "0.6.2": ("New, simpler goggles screen and menu", "Stronger colors by default"),
+    "0.6.1": ("Fewer lines and color bands with four antennas",),
+    "0.6.0": ("Receives with all four antennas", "20 MHz bandwidth can be chosen in the goggles menu"),
+    "0.5.0": (
+        "Less delay on fast motion",
+        "Fixes starts that failed without a USB cable",
+        "Brightness, contrast and sharpness in the goggles menu",
+    ),
+    "0.4.2": (),
+    "0.4.1": ("Color stays on with a weaker signal", "Tries again by itself when the receiver doesn't start"),
+    "0.4.0": (
+        "New menu on the goggles that finds your channel",
+        "Record to MP4 and play clips on the goggles",
+        "Faster start and far fewer dashed lines",
+    ),
+}
+MAX_NEWS = 4  # lines on the card
 SUPPORTED_FIRMWARE = "01.00.0900"
 KEPT = "The DJI screen stayed on. Nothing was changed on the goggles."
 UNCHANGED = "Nothing has been changed on the goggles."
@@ -71,6 +91,17 @@ class Strip:
     title: str
     text: str
     buttons: tuple[tuple[str, str], ...] = ()
+
+
+@dataclass(frozen=True)
+class Banner:
+    """The bar under the header about this app's own updates. The same on every page."""
+
+    mark: str  # now, done, warn or update
+    title: str
+    text: str
+    buttons: tuple[tuple[str, str, str], ...] = ()  # text, action, kind
+    progress: int | None = None
 
 
 @dataclass(frozen=True)
@@ -139,6 +170,9 @@ class Model:
     app_can_install: bool = False  # signed release for this kind of install; else only the releases page
     app_checked: bool = False  # a check found nothing newer
     app_progress: int = 0  # percent of the download
+    app_later: str = ""  # Later was clicked for this version; the next start announces it again
+    app_restarting: bool = False  # the helper is starting; the window closes next
+    app_updated: bool = False  # this is the first start after an update
 
     @property
     def working(self) -> bool:
@@ -159,8 +193,10 @@ def allowed(m: Model, action: str) -> bool:
     if action in ("home", "stream_back", "uninstall_no", "report", "stop_stream", "scan_close", "notice_close",
                   "open_logs", "open_clips", "clear_logs", "app_update_check", "app_update_later", "open_releases"):
         return True
-    if action == "app_update" and m.app_update in ("checking", "downloading"):
+    if action == "app_update" and (m.app_update in ("checking", "downloading") or m.app_restarting):
         return False
+    if action == "app_update_stop":
+        return m.stream in ("checking", "live") and not m.app_restarting
     if action == "restore":  # the way out of a hung stream or Analog session
         return not (m.setup == "install" or m.pc_files or m.uninstall == "run" or m.connect or m.other_work)
     return not m.working
@@ -454,6 +490,12 @@ def analog_view(m: Model) -> View | None:
     return None
 
 
+def whats_new(installed: str) -> tuple[str, ...]:
+    """What an update adds to goggles that have version ``installed``. "" is an install too old to say."""
+    have = version_key(installed)
+    return tuple(line for version, lines in WHATS_NEW.items() if version_key(version) > have for line in lines)[:MAX_NEWS]
+
+
 def offer(m: Model) -> Offer | None:
     """The card above the controls when there is something to update or repair."""
     g = m.goggles
@@ -472,7 +514,7 @@ def offer(m: Model) -> Offer | None:
         title, sub = "Update Analog", "Your goggles have an older version. No need to uninstall first."
         if have and have != __version__:
             title, sub = f"Update to {__version__}", f"Your goggles have {have}. No need to uninstall first."
-        return Offer(title, sub, WHATS_NEW, ("Update now", "install"), keeps)
+        return Offer(title, sub, whats_new(have), ("Update now", "install"), keeps)
     if g.action == "repair":
         sub = "Some Analog files on the goggles are missing or damaged."
         if g.installed.state == "same":
@@ -725,13 +767,53 @@ def app_version_row(m: Model) -> Row:
                button=app_update_button(m))
 
 
-def app_update_notice(m: Model) -> Strip:
-    """Shown once per new version, and after Check for updates."""
-    lines = (ln.strip().lstrip("#*-• ").strip() for ln in m.app_notes.splitlines())
-    first = last_line(next((ln for ln in lines if ln), ""), 140)
-    text =(f"{first} " if first else "") + "Your settings are kept. The goggles are updated afterwards, from the Analog page."
-    return Strip(f"OpenN3Display {m.app_new_version} is available", text,
-                 (app_update_button(m), ("Later", "app_update_later")))
+def _notes_sentence(notes: str) -> str:
+    """The first line of the release notes, if it is a short plain sentence and not a heading, list, table or link."""
+    first = next((ln.strip() for ln in notes.splitlines() if ln.strip()), "")
+    plain = first.replace("**", "").replace("`", "")
+    if not plain[:1].isalnum() or first.startswith("*") and not first.startswith("**") or "http" in plain:
+        return ""
+    return "" if len(plain) > 75 else plain if plain[-1] in ".!?" else plain + "."
+
+
+def update_banner(m: Model) -> Banner | None:
+    """What the bar under the header says about this app's update, or None for no bar."""
+    new = m.app_new_version
+    later = ("Later", "app_update_later", "ghost")
+    streaming = m.stream in ("checking", "live", "stopping")
+    if m.app_restarting:
+        return Banner("now", f"Restarting to finish {new}", "The app closes and opens again by itself.")
+    if m.app_update == "downloading":
+        return Banner("update", f"Downloading {new}, {m.app_progress}%",
+                      "It is checked first. The app restarts when it is done.", progress=m.app_progress)
+    if m.app_update in ("available", "ready", "failed") and m.app_later != new:
+        if m.app_update == "ready":
+            title, end = f"{new} is ready to install", "The app restarts to finish."
+            if streaming:
+                return Banner("update", title, f"Stop streaming first. {end}",
+                              (later, ("Stop and update", "app_update_stop", "main")))
+            wait = "Wait until the goggles are free. " if m.working else ""
+            return Banner("update", title, wait + end, (later, ("Update app", "app_update", "main")))
+        if m.app_update == "failed":
+            return Banner("warn", "The update didn't finish", f"{last_line(m.app_update_error, 120)} Nothing was changed.".strip(),
+                          (later, ("Try again", "app_update", "main")))
+        if not (streaming or m.setup == "install" or m.uninstall == "run"):
+            title = f"OpenN3Display {new} is available"
+            if not m.app_can_install:
+                return Banner("update", title, "This copy can't update itself. Get it from the releases page.",
+                              (later, ("Open releases", "open_releases", "main")))
+            news = _notes_sentence(m.app_notes)
+            text = "Your settings are kept. The app restarts once."
+            if news:
+                text = f"{news} Your settings are kept." if len(news) <= 50 else news
+            return Banner("update", title, text, (("What's new", "open_releases", "ghost"), later,
+                                                  ("Update app", "app_update", "main")))
+        return None
+    if m.app_updated and not (streaming or m.setup == "install" or m.uninstall == "run"):
+        return Banner("done", f"Updated to {__version__}",
+                      "Your settings were kept. If the goggles need new files, the Analog page offers Update now.",
+                      (("Close", "app_update_later", "ghost"),))
+    return None
 
 
 def device_view(m: Model) -> View | None:

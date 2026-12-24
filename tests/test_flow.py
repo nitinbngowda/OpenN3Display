@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
@@ -14,6 +15,7 @@ from openn3display.compat import CompatibilityResult
 from openn3display.flow import Live, Model
 from openn3display.install import Goggles, Outcome, steps
 from openn3display.stream_checks import ANALOG_IS_ON, CHECKS
+from openn3display.update import version_key
 
 
 def goggles(data: Any = "same", menu: Any = "same", persist: Any = "on", battery: int | None = 78, version: str = "",
@@ -61,6 +63,28 @@ def test_new_goggles_get_install_and_old_ones_get_update() -> None:
     offer = flow.offer(model(OLD))
     assert offer is not None and offer.title == f"Update to {__version__}" and "0.3.3" in offer.sub
     assert offer.button == ("Update now", "install")
+
+
+def test_every_release_says_what_is_new() -> None:
+    """The list written for 0.4.0 was still shown in 0.6.3. A new version needs its own entry, or () for nothing to say."""
+    assert next(iter(flow.WHATS_NEW)) == __version__
+    keys = [version_key(v) for v in flow.WHATS_NEW]
+    assert keys == sorted(keys, reverse=True)
+
+
+def test_an_update_lists_only_what_the_goggles_do_not_have_yet() -> None:
+    def points(version: str) -> tuple[str, ...]:
+        offer = flow.offer(model(goggles("older", "older", version=version)))
+        assert offer is not None
+        return offer.points
+
+    news = {"0.3": ("c1", "c2"), "0.2.1": (), "0.2": ("b1", "b2"), "0.1": ("a1",)}
+    with patch.object(flow, "WHATS_NEW", news):
+        assert points("0.2.1") == points("0.2") == ("c1", "c2")
+        assert points("0.3rc1") == ("c1", "c2")  # a prerelease comes before its release
+        assert points("0.1") == ("c1", "c2", "b1", "b2")
+        assert points("0.0.9") == points("") == ("c1", "c2", "b1", "b2")  # the newest four; "" is an old install
+    assert points(__version__) == ()  # other files of the same version: nothing new to promise
 
 
 def test_same_version_offers_no_update() -> None:

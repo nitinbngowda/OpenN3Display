@@ -26,12 +26,13 @@ from .analog import AnalogController
 from .config import StreamConfig, load_settings, save_settings
 from .device import DeviceController, stop_bundled_adb_server
 from .diagnostics import RotatingLogWriter, export_support_bundle, log_file_path
-from .flow import Live, Model, Strip, app_update_notice, device_rows, last_line, side
+from .flow import Live, Model, Strip, allowed, device_rows, last_line, side, update_banner
 from .gpu_probe import detect_best_encoder
 from .hotkey import GlobalHotkey
 from .install import MIN_BATTERY, Goggles, Installer, Outcome, steps
 from .state import AppState, DeviceTaskRunner, StateMachine
 from .streamer import StreamStats, StreamWorker
+from .ui.banner import UpdateBanner
 from .ui.pages import AnalogPage, DevicePage, LogsPage, Page, SidePanel, StreamPage
 from .ui.theme import BG, Theme, make_dpi_aware
 from .ui.widgets import Button, Text
@@ -163,6 +164,7 @@ class OpenN3DisplayApp(tk.Tk):
                        font=t.label_bold)
             b.pack(side="left", padx=(px(2), 0))
             self._nav[name] = b
+        self._banner = UpdateBanner(self, t, self._act, after=header)
         self._main = tk.Frame(self, bg=BG)
         self._main.pack(fill="both", expand=True)
         self._side = SidePanel(self._main, t)
@@ -192,6 +194,7 @@ class OpenN3DisplayApp(tk.Tk):
         self._render_pending = False
         self.m.log_tail = "\n".join(self._recent_log)
         self._side.show(side(self.m))
+        self._banner.show(update_banner(self.m), lambda a: allowed(self.m, a))
         for name, button in self._nav.items():
             button.update_button(kind="nav_on" if name == self._page else "nav")
         page = self._pages[self._page]
@@ -360,7 +363,8 @@ class OpenN3DisplayApp(tk.Tk):
             "notice_close": self._on_close_notice,
             "app_update_check": self._on_app_update_check,
             "app_update": self._on_app_update,
-            "app_update_later": self._on_close_notice,
+            "app_update_later": self._on_app_update_later,
+            "app_update_stop": self._on_app_update_stop,
             "open_releases": self._on_open_releases,
             "app_recover": self._on_app_recover,
         }[action]()
@@ -1066,8 +1070,7 @@ class OpenN3DisplayApp(tk.Tk):
         status, msg = result.get("status"), str(result.get("message") or "")
         if updated:
             self._log(f"App update: now running {__version__}.")
-            self._notify(f"App updated to {__version__}", "Your settings were kept. If the goggles need new files, "
-                         "the Analog page offers Update now.")
+            self._set(app_updated=True)
         elif status == "rolled_back":
             self._log(f"App update: went back to {__version__}. {msg}")
             self._notify("The app update was undone", f"{last_line(msg)} This is still version {__version__}.",
@@ -1089,8 +1092,8 @@ class OpenN3DisplayApp(tk.Tk):
         if self.cfg.update_checks:
             if self._fsm.is_idle and not self.m.working:
                 self._check_app_update(manual=False)
-            else:
-                delay = 60_000
+            else:  # reading the goggles right after the start takes seconds; everything else takes longer
+                delay = 5_000 if self.m.connect else 60_000
         self._safe_after(delay, self._app_update_tick)
 
     def _on_app_update_check(self) -> None:
@@ -1102,7 +1105,7 @@ class OpenN3DisplayApp(tk.Tk):
         channel = self.cfg.update_channel
         if manual:
             self.m.notices.pop(self._page, None)
-            self._set(app_update="checking")
+            self._set(app_update="checking", app_later="")
 
         def work() -> None:
             res = update.check(channel, manual=manual)
@@ -1123,8 +1126,6 @@ class OpenN3DisplayApp(tk.Tk):
             m.app_can_install = update.can_install(self._app_layout, rel)
             m.app_update_error = ""
             self._log(f"App update: {rel.version} is available ({'can be installed here' if m.app_can_install else 'releases page'}).")
-            if manual or update.first_notice(rel.version):
-                m.notices[self._page] = app_update_notice(m)
         elif res.status in ("current", "none"):
             m.app_checked = True
             if manual:
@@ -1156,7 +1157,24 @@ class OpenN3DisplayApp(tk.Tk):
         except Exception as exc:
             self._log(f"Could not open {url}: {exc}")
 
+    def _on_app_update_later(self) -> None:
+        """Hide the bar until the app is opened again. The Device page still offers the update."""
+        self._set(app_later=self.m.app_new_version, app_updated=False)
+
+    def _on_app_update_stop(self) -> None:
+        self._on_stop_stream()
+        self._update_when_stopped()
+
+    def _update_when_stopped(self, tries: int = 120) -> None:
+        if self.m.stream in ("checking", "live") or self.m.app_update != "ready":
+            return  # started again, or something else happened meanwhile
+        if not self._app_busy_reason():
+            self._app_swap()
+        elif tries:
+            self._safe_after(500, lambda: self._update_when_stopped(tries - 1))
+
     def _on_app_update(self) -> None:
+        self.m.app_later = ""
         lay, rel = self._app_layout, self._app_release
         if rel is None or not self.m.app_can_install:
             self._on_open_releases()
@@ -1189,8 +1207,7 @@ class OpenN3DisplayApp(tk.Tk):
 
     def _app_update_failed(self, text: str) -> None:
         self._app_prepared = None
-        self._set(app_update="failed", app_update_error=text)
-        self._notify("The app update didn't finish", f"{last_line(text)} Nothing was changed.")
+        self._set(app_update="failed", app_update_error=text, app_restarting=False, app_later="")
 
     def _app_downloaded(self, prepared: update.Prepared) -> None:
         self._app_prepared = prepared
@@ -1202,8 +1219,10 @@ class OpenN3DisplayApp(tk.Tk):
         busy = self._app_busy_reason()
         prepared = self._app_prepared
         if busy or prepared is None:
-            self._notify("The app update is ready", f"{busy} Then click Update app.".strip())
+            self._log(f"App update: ready. {busy}".strip())  # the bar under the header says so too
+            self._set(app_later="")
             return
+        self._set(app_restarting=True)
         lay = self._app_layout
 
         def work() -> None:
@@ -1221,7 +1240,8 @@ class OpenN3DisplayApp(tk.Tk):
             self._log(f"App update: closing so {prepared.version} can take this app's place.")
             self._safe_after(0, self._on_close)
 
-        self._tasks.submit_background("app-update-swap", work)
+        if not self._tasks.submit_background("app-update-swap", work):
+            self._set(app_restarting=False)
 
     def _on_app_recover(self) -> None:
         lay = self._app_layout

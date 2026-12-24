@@ -404,6 +404,82 @@ def test_every_button_the_screens_offer_does_something(window: Any) -> None:
         window._act(action)  # KeyError for a button without an action
 
 
+def _settle(window: Any, done: Callable[[], object], timeout: float = 5.0) -> None:
+    end = time.monotonic() + timeout
+    while not done():
+        assert time.monotonic() < end, "the banner didn't settle"
+        window.update()
+        time.sleep(0.005)
+
+
+@pytest.mark.parametrize("window", [100, 150], indirect=True)
+def test_the_update_banner_slides_in_under_the_header_on_every_page(window: Any) -> None:
+    window._set(goggles=goggles())
+    window.update()
+    banner, main, px = window._banner, window._main, window.theme.px
+    before = main.winfo_y()
+    assert not banner.winfo_ismapped()
+    seen: list[int] = []
+    window._set(app_update="available", app_new_version="9.0.0", app_can_install=True)
+
+    def still() -> bool:
+        seen.append(main.winfo_y())
+        return banner.at_rest and banner.winfo_ismapped()
+
+    _settle(window, still)
+    window.update()
+    assert main.winfo_y() - before == banner.card.winfo_height() + px(12) >= px(70)
+    assert seen == sorted(seen)  # it only ever moves down
+    tabs = {n: b.winfo_rooty() for n, b in window._nav.items()}
+    for page in app_mod.PAGES:
+        window._select_page(page)
+        window.update()
+        assert banner.winfo_ismapped()
+    assert tabs == {n: b.winfo_rooty() for n, b in window._nav.items()}
+    # Every part of the card is inside it, also with the longest error.
+    window._set(app_update="failed", app_update_error="word " * 60)
+    window.update()
+    _settle(window, lambda: banner.at_rest)
+    window.update()
+    for b in banner.buttons:
+        right, bottom = b.winfo_rootx() + b.winfo_width(), b.winfo_rooty() + b.winfo_height()
+        assert right <= banner.card.winfo_rootx() + banner.card.winfo_width()
+        assert bottom <= banner.card.winfo_rooty() + banner.card.winfo_height()
+    assert banner.winfo_height() == banner.card.winfo_height() + px(12)
+    window._act("app_update_later")
+    _settle(window, lambda: not banner.winfo_manager())
+    window.update()
+    assert main.winfo_y() == before
+
+
+def test_download_progress_does_not_rebuild_the_banner(window: Any) -> None:
+    window._set(app_update="downloading", app_new_version="9.0.0", app_progress=1)
+    window.update()
+    first = window._banner.card.winfo_children()
+    for pct in (20, 60, 100):
+        window._set(app_progress=pct)
+        window.update()
+    assert window._banner.card.winfo_children() == first
+    assert "100%" in window._banner.title["text"]
+
+
+def test_the_download_line_can_be_seen(window: Any) -> None:
+    """Tk cuts off what lies outside the parent: the line was placed below its frame and never showed."""
+    window._set(app_update="downloading", app_new_version="9.0.0", app_progress=50)
+    window.update()
+    banner = window._banner
+    _settle(window, lambda: banner.at_rest)
+    window.update()
+    track, line, card = banner.track, banner.line, banner.card
+    x, y = track.winfo_rootx() + 2, track.winfo_rooty() + track.winfo_height() // 2
+    assert window.winfo_containing(x, y) is line  # what is really on the screen there
+    assert abs(line.winfo_width() - track.winfo_width() / 2) <= 1
+    assert track.winfo_rooty() + track.winfo_height() <= card.winfo_rooty() + card.winfo_height()
+    window._set(app_update="ready")
+    window.update()
+    assert not track.winfo_exists()
+
+
 def test_channel_chips_and_settings_work(window: Any) -> None:
     window._set(goggles=goggles())
     window.update()
