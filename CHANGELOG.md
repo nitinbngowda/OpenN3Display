@@ -2,6 +2,12 @@
 
 All notable changes to **OpenN3Display** are documented in this file.
 
+## [Unreleased]
+
+- **Analog DVR: MP4 recordings in QUAD keep their pictures (GitHub issue #68, `n3_avc.h`).** With Low Latency Mode off, a recording in QUAD lost 36 to 39 % of the pictures; now 0 to 0.7 % over USB and 1.85 % in a 2.5 minute clip on the SD card. With the menu open it still loses about 21 % (56 to 70 % before).
+  - The recorder runs ahead of DJI's programs (nice −4, was 8), still behind the live picture.
+  - When it falls behind, it scales every other row until the picture size changes. In QUAD such a clip has less vertical detail. Standard, Ultra and, on the bench, one antenna keep every row.
+
 ## [0.6.3] — (2026-12-21)
 
 - **Analog: lower glass-to-glass latency (`40–50 ms`) & stutter elimination (`s2_sdr_daemon`, `n3_analog_disp`).**

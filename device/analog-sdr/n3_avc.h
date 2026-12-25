@@ -388,6 +388,31 @@ static void avc_status(int active, const char *state) {
         rename(AVC_STATUS ".tmp", AVC_STATUS);
 }
 
+static struct {
+    avc_raws raws;
+    pthread_t thread;
+    shm_link link; /* follows a restarted receiver, so a recording survives a radio recovery */
+    int osd;
+    _Atomic int stop;
+} cap;
+/* A whole picture (480 rows, Low Latency Mode off) takes 13.6 ms of CPU, a field 7.9, and Quad leaves less than that
+ * (ANALOG_RESEARCH 25.6): the queue stays full and pictures are lost. So once four of them wait, every other row is
+ * scaled, for as long as the pictures keep that size: going back would change the sharpness back and forth. */
+static struct {
+    unsigned h, fmt, count;
+    int on;
+} avc_half;
+static int avc_half_rows(unsigned h, unsigned fmt, unsigned waiting) {
+    if (h != avc_half.h || fmt != avc_half.fmt) {
+        avc_half.h = h;
+        avc_half.fmt = fmt;
+        avc_half.on = 0;
+    }
+    if (waiting >= AVC_RAW_N / 2 && h >= 480 && !(fmt & SHM3_FMT_FIELD))
+        avc_half.on = 1;
+    avc_half.count += (unsigned)avc_half.on;
+    return avc_half.on;
+}
 static void avc_render(buffer *b, const avc_raw *r, unsigned seq, int wide, int osd, uint64_t *ts_us) {
     static uint32_t canvas[CANVAS_W * CANVAS_H];
     static ui_list ui;
@@ -412,7 +437,10 @@ static void avc_render(buffer *b, const avc_raw *r, unsigned seq, int wide, int 
             memcpy(canvas, r->ovl, sizeof r->ovl);
             ov.strip.rect[ov.strip.count++] = (overlay_rect){0, SHM3_OVL_H, 0, SHM3_OVL_W};
         }
-        render_yuv_finish(r->pixels, sl.h, sl.stride, sl.fmt, wide, b->pBuffer, &ov, 0, 1, 0);
+        /* Rows 0, 2, 4.. are where the top field has them. */
+        const int half = avc_half_rows(sl.h, sl.fmt, atomic_load(&cap.raws.tail) - atomic_load(&cap.raws.head));
+        render_yuv_finish(r->pixels, sl.h >> half, sl.stride << half, sl.fmt | (half ? SHM3_FMT_FIELD : 0u), wide,
+                          b->pBuffer, &ov, 0, 1, !(sl.fmt & SHM3_FMT_FIELD));
         return;
     }
     if (wide) {
@@ -426,16 +454,9 @@ static void avc_render(buffer *b, const avc_raw *r, unsigned seq, int wide, int 
     }
 }
 /* ---- Picture thread ---- */
-static struct {
-    avc_raws raws;
-    pthread_t thread;
-    shm_link link; /* follows a restarted receiver, so a recording survives a radio recovery */
-    int osd;
-    _Atomic int stop;
-} cap;
 static void *avc_capture_main(void *arg) {
     (void)arg;
-    /* ~0.3 ms per picture. Above the scaling (nice 8), so a picture is copied before it is replaced. */
+    /* ~0.3 ms per picture. Above the scaling (nice -4), so a picture is copied before it is replaced. */
     (void)setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), -5);
     uint64_t next_map = now_us() + 1000000;
     while (!cap.stop) {
@@ -498,12 +519,16 @@ static int avc_run(int synth, int wide, int osd) {
     CPU_ZERO(&allowed);
     for (int i = 1; i <= 3; ++i)
         CPU_SET(i, &allowed);
-    if (sched_setscheduler(0, SCHED_OTHER, &normal) || sched_setaffinity(0, sizeof allowed, &allowed) ||
-        setpriority(PRIO_PROCESS, 0, 8))
+    if (sched_setscheduler(0, SCHED_OTHER, &normal) || sched_setaffinity(0, sizeof allowed, &allowed))
+        return 1;
+    /* Ahead of DJI's programs, behind the live picture (its helpers have nice -10, the decoder is real time). At nice 8 a
+     * recording in Quad lost 16-19 % of the pictures even with every other row, at 0 3.5 %, at -4 0.1 % (goggles,
+     * 2026-12-25); the live picture stayed at 59.9 fps with the same delay. */
+    if (setpriority(PRIO_PROCESS, 0, -4) && setpriority(PRIO_PROCESS, 0, 8))
         return 1;
     /* Scaling one 1080p frame on this thread alone kept up with 41 of 59.94 fps
      * next to the live pipeline (bench, 2026-12-14). Split it like the live
-     * renderer does; the helpers inherit the background priority set above. */
+     * renderer does; the helpers inherit the priority set above. */
     render_background = 1;
     yuv_geom[0].vlinear = yuv_geom[1].vlinear = 1;
     render_helpers_start();
@@ -697,9 +722,9 @@ static int avc_run(int synth, int wide, int osd) {
     const char *state = !strncmp(why, "error", 5) ? why : kept ? "saved" : "stopped";
     if (!synth)
         avc_status(0, state);
-    fprintf(stderr, "AVC %s submitted=%u frames=%u lost=%u bitrate=%u ring_peak=%u segments=%u kept=%d "
-            "state=%s error=%x\n", enc.path, submitted, enc.movie.count, cap.raws.lost, bitrate, wr.ring.peak,
-            avc_segment + 1, kept, state, enc.error);
+    fprintf(stderr, "AVC %s submitted=%u frames=%u lost=%u half=%u bitrate=%u ring_peak=%u segments=%u kept=%d "
+            "state=%s error=%x\n", enc.path, submitted, enc.movie.count, cap.raws.lost, avc_half.count, bitrate,
+            wr.ring.peak, avc_segment + 1, kept, state, enc.error);
     if (!OMX_SendCommand(h, OMX_CommandStateSet, OMX_StateIdle, NULL) && !avc_wait(OMX_StateIdle) &&
         !OMX_SendCommand(h, OMX_CommandStateSet, OMX_StateLoaded, NULL)) {
         for (int i = 0; i < 4; i++)

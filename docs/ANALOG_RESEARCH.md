@@ -1080,6 +1080,23 @@ Decided by the owner. It replaces the internal-storage MP4 described in §25.2.
 - Only the colour-bar bench (`--avc-synth`) still writes to `/data`. Old clips there can still be listed and pulled.
 - Checked live without a card: MP4 and AVI starts from the PC and a direct `record-start` to the daemon were all refused, the notice was logged, and no file was created. The menu button uses the same `record_control` but was not pressed. With a card: not tested.
 
+### 25.6 Pictures lost in QUAD with Low Latency Mode off (GitHub issue #68, 2026-12-25)
+
+- **Cause.** The recorder does not get enough CPU. A 480-row picture takes it 13.6 ms of CPU, a field in Standard or Ultra 7.9 ms, and QUAD4R decoding (`dec_us` ~10.5 ms) leaves less time. The card is not the limit: `ring_peak` stayed under 1 of 8 MB.
+- **Change (`n3_avc.h`).** nice −4 instead of 8: ahead of DJI's programs, behind the live picture (NV12 helpers nice −10, decoder `SCHED_FIFO`). With four of the eight pictures waiting, `avc_half_rows` scales every other row, in the top field's geometry, until the picture size changes. `half=` in the `AVC` log line counts those pictures. Neither change is enough alone.
+- **Live, both recorders in turn beside one running session** (N3, F3 5780 MHz, NTSC, 4:3 live, 16:9 clip with HUD, written to `/data` over USB; 14 to 40 s a clip, the first 3 s left out):
+
+| Pictures lost | Before | Every other row, nice 8 | Every other row, nice 0 | Before, nice −4 | Now |
+|---|---|---|---|---|---|
+| QUAD4R, menu closed | 36–39 % | 16–19 % | 3.3–3.7 % | 18 % | 0–0.7 % |
+| QUAD4R, menu open | 56–70 % | 39–51 % | — | — | 21 % |
+| ANT2 | 0.9–1.2 % | 0 % | — | — | 0 %, `half=0` |
+| Standard, Ultra | — | 0 % | — | — | 0 %, `half=0` |
+
+- **The live picture did not change:** 59.9 fps, `lat_us` 5.0–5.1 ms in QUAD4R against 4.9–5.0, `rtdrop=0`, 42 °C.
+- **SD card, started from the goggles' menu, no cable** (QUAD4R, 147.7 s): 164 of 8852 pictures lost (1.85 %), at most two in a row, most of them in the first and last seconds. Why it loses more than over USB is not known.
+- **Open:** PAL, a long session, and the menu open in QUAD.
+
 ## 26. Live checks of the decoder and the radio (2026-12-15)
 
 Same session as §25.4.
