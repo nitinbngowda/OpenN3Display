@@ -37,7 +37,8 @@ To update the app later, open the **Device** page and click **Check for updates*
 4. **Stream.** Open the **Stream** page and click **Start streaming** (or press **`Ctrl+Alt+S`**, also inside a fullscreen sim). The app checks USB, ADB, firmware, Analog, the encoder and the network before it switches the DJI screen off.
    - **Fast** (25 to 30 ms) needs a fixed network address on this PC. The app sets it when you click **Set up**, and Windows asks for permission.
    - **Plug and play** needs no setup and is about 10 ms slower.
-5. Click **Stop streaming** (or press **`Ctrl+Alt+S`**) to bring the DJI screen back. The **Device** page shows the state of each part, and **Logs** saves a report for troubleshooting. The report lists the goggles' logs it could not find, and shows your Windows user folder as `%USERPROFILE%`.
+5. **Clean Feed.** While Analog is running, the **Clean Feed** page sends the received picture to this PC for OBS or a player, without the goggles' menu and status line. [Clean Feed](CLEAN_FEED.md) has the OBS settings.
+6. Click **Stop streaming** (or press **`Ctrl+Alt+S`**) to bring the DJI screen back. The **Device** page shows the state of each part, and **Logs** saves a report for troubleshooting. The report lists the goggles' logs it could not find, and shows your Windows user folder as `%USERPROFILE%`.
 
 A phone or an emulator may stay connected: the app sends its ADB commands to the goggles only. Connect only one pair of goggles at a time.
 

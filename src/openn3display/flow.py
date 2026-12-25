@@ -7,6 +7,8 @@ from dataclasses import dataclass, field
 from typing import Literal
 
 from . import __version__, package_check
+from .cleanfeed import ADDRESS, FEED_NAME, PLAYER_OPTIONS
+from .feedrecord import RecordStats
 from .install import MIN_BATTERY, Goggles, Outcome, Step
 from .stream_checks import ANALOG_IS_ON, CHECKS
 from .usb_state import UsbState
@@ -124,7 +126,12 @@ class Model:
     encoders: tuple[str, ...] | None = None  # None: not checked yet
 
     live: Live = Live()
-    analog_busy: str = ""  # start, stop, bars, scan, copy, tune or record
+    analog_busy: str = ""  # start, stop, bars, scan, copy, tune, record or feed
+    feed: bool = False  # the Analog picture is being sent to this PC (cleanfeed.py)
+    feed_wait: str | None = None  # the feed is on, but the goggles' end is gone: the last reason, or ""
+    feed_wide: bool = False  # the camera is 16:9: the 640-wide picture is to be shown that wide
+    feed_rec: RecordStats | None = None  # the recording of the feed on this PC, or how the last one ended
+    ffplay: bool = False  # a player for the preview button was found on this PC
     pc_files: bool = False  # copying the files for use with this PC only
     uninstall: Literal["", "ask", "run"] = ""
     dji_screen: bool | None = None
@@ -157,7 +164,8 @@ class Model:
 def allowed(m: Model, action: str) -> bool:
     """Whether a button may be used now. Leaving, reading and stopping always work."""
     if action in ("home", "stream_back", "uninstall_no", "report", "stop_stream", "scan_close", "notice_close",
-                  "open_logs", "open_clips", "clear_logs", "app_update_check", "app_update_later", "open_releases"):
+                  "open_logs", "open_clips", "clear_logs", "app_update_check", "app_update_later", "open_releases",
+                  "feed_copy", "feed_preview", "feed_record", "feed_record_stop"):
         return True
     if action == "app_update" and m.app_update in ("checking", "downloading"):
         return False
@@ -518,11 +526,110 @@ def tuner_note(m: Model) -> str:
             "copy": "Copying the last clip to this PC.",
             "tune": "Changing channel.",
             "record": "Asking the recorder.",
+            "feed": f"Switching {FEED_NAME}.",
         }[m.analog_busy]
     if m.live.running:
         signal = f"Signal {m.live.signal_db} dB. ".replace("-", "−") if m.live.signal_db is not None else ""
         return signal + "Pick a channel to switch right away."
     return "Analog is off"
+
+
+# ------------------------------------------------------------------ Clean Feed
+
+FEED_SUB = ("Sends the Analog picture to this PC while you fly, without the menu and the on-screen text. "
+            "Use it in OBS or any player.")
+# In OBS: Sources, +, Media Source. These are the fields to fill in.
+FEED_OBS = (
+    "Add a Media Source and clear Local File.",
+    f"Input: {ADDRESS}",
+    "Input Format: h264",
+    f"FFmpeg Options: {PLAYER_OPTIONS}",
+    "Reconnect Delay: 1 s. Clear Restart playback when source becomes active.",
+)
+FEED_OBS_NOTE = ("The same settings work for NTSC and PAL. A Media Source adds 0.1 to 1 s. For the shortest delay, open the "
+                 "preview and capture its window in OBS instead.")
+
+
+@dataclass(frozen=True)
+class FeedHero:
+    """The top card of the feed's page: wording and what its button does."""
+
+    title: str
+    sub: str
+    button: str
+    action: str
+    enabled: bool
+
+
+def feed_hero(m: Model) -> FeedHero:
+    if m.analog_busy == "feed":
+        return FeedHero("One moment", "The goggles are switching the feed.", f"Stop {FEED_NAME}" if m.feed else
+                        f"Start {FEED_NAME}", "feed_stop" if m.feed else "feed", False)
+    if m.feed and m.feed_wait is not None:
+        why = ("The goggles are not connected." if m.goggles is None else "Analog is closed on the goggles."
+               if not m.live.running else m.feed_wait or "The picture from the goggles stopped.")
+        return FeedHero(f"{FEED_NAME} is waiting", f"{why} It goes on by itself, and players can stay connected.",
+                        f"Stop {FEED_NAME}", "feed_stop", True)
+    if m.feed:
+        shape = "16:9" if m.feed_wide else "4:3"
+        return FeedHero(f"{FEED_NAME} is on",
+                        f"The picture is 640 wide, as received, and meant to be shown {shape}. "
+                        "The goggles do not record while the USB cable is in; record here instead.",
+                        f"Stop {FEED_NAME}", "feed_stop", True)
+    if m.goggles is None:
+        return FeedHero(FEED_NAME, "Connect the goggles first.", f"Start {FEED_NAME}", "feed", False)
+    if not m.live.running:
+        return FeedHero(FEED_NAME, "Start Analog first, on the Analog page. " + FEED_SUB, f"Start {FEED_NAME}", "feed",
+                        False)
+    return FeedHero(FEED_NAME, FEED_SUB, f"Start {FEED_NAME}", "feed", not m.working)
+
+
+@dataclass(frozen=True)
+class RecordCard:
+    """The feed's recording on this PC: wording and what its button does."""
+
+    title: str
+    sub: str
+    button: str
+    action: str
+    enabled: bool = True
+    tone: str = ""  # "red" while it records, "amber" when something went wrong
+
+
+def _clock(seconds: float) -> str:
+    s = int(seconds)
+    return f"{s // 3600}:{s // 60 % 60:02}:{s % 60:02}" if s >= 3600 else f"{s // 60}:{s % 60:02}"
+
+
+def record_card(m: Model) -> RecordCard:
+    r = m.feed_rec
+    start = ("Record", "feed_record", m.feed)
+    if r is None:
+        return RecordCard("Record on this PC", "Saves the picture as an MP4 in your Videos folder, under OpenN3Display. "
+                          "Players and OBS keep running.", *start)
+    file = f"{r.path.name}, {r.size / 1e6:.0f} MB" if r.path else ""
+    slow = " The disk was too slow at times, so pictures are missing." if r.lost else ""
+    if r.state == "waiting" and r.files:
+        return RecordCard("The recording waits for the picture", f"It goes on in a new file. Saved until now: {file}.",
+                          "Stop recording", "feed_record_stop", tone="amber")
+    if r.state == "waiting":
+        return RecordCard("Recording starts in a moment", "Waiting for the next complete picture.", "Stop recording",
+                          "feed_record_stop")
+    if r.state == "recording":
+        return RecordCard(f"Recording {_clock(r.seconds)}", file + slow if file else "Starting the file.",
+                          "Stop recording", "feed_record_stop", tone="red")
+    if r.state == "saving":
+        return RecordCard("Saving the recording", file, "Stop recording", "feed_record_stop", False)
+    if r.state == "empty":
+        return RecordCard("Nothing was recorded", "No picture arrived from the goggles.", *start, "amber")
+    if r.state == "failed":
+        return RecordCard("The recording didn't work", r.why, *start, "amber")
+    saved = f"{_clock(r.seconds)}, {file}."
+    if r.files > 1:
+        saved = f"{r.files} files. The last one: {saved}"
+    if r.why:
+        return RecordCard("The recording stopped early", f"{r.why} Saved until then: {saved}{slow}", *start, "amber")
+    return RecordCard("Recording saved", saved + slow, *start, "amber" if slow else "")
 
 
 # ------------------------------------------------------------------ Stream

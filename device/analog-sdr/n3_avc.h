@@ -11,20 +11,37 @@
 #include "n3_avc_queue.h"
 #endif
 #ifndef N3_AVC_TEST
+#include "n3_feed.h"
+#include "n3_stream.h"
 #include <dirent.h>
 #include <spawn.h>
 #include <stdatomic.h>
 #include <sys/prctl.h>
+#include <sys/file.h>
 #include <sys/resource.h>
 #include <sys/statfs.h>
 #include <sys/wait.h>
 #endif
+#ifndef DVR_DIR /* the tests have their own */
 #define DVR_DIR "/data/local/tmp/odji/"
+#endif
 #define AVC_REQUEST DVR_DIR "avc.request"
 #define AVC_STATUS DVR_DIR "avc.status"
 #define SD_ROOT "/mnt/media_rw/sdcard0"
 #define SD_FOLDER SD_ROOT "/DCIM/100MEDIA"
 #define BENCH_FOLDER DVR_DIR "dvr"
+#define AVC_LOCK DVR_DIR "avc.lock"       /* held by the one process that uses the encoder */
+#define FEED_STATUS DVR_DIR "feed.status" /* the live feed's state, for the PC */
+#define FEED_IDLE_US 30000000ULL          /* nobody reads the feed: it ends by itself */
+#ifndef FEED_BLANK_US
+#define FEED_BLANK_US 10000000ULL         /* nothing from the receiver: the session is over */
+#endif
+#ifndef FEED_LOCK_US
+#define FEED_LOCK_US 5000000ULL           /* the start waits this long for a camera; the app waits 10 s */
+#endif
+#define FEED_CHANGED 3                    /* pictures of another size in a row: another video system */
+#define SHM3_LOCKED 8u                    /* sdr_shm3_t.flags: a camera's picture, not the noise shown without one */
+#define FEED_BITRATE 8000000u             /* 640x480 at 60 pictures a second */
 
 typedef OMX_BUFFERHEADERTYPE buffer;
 static struct {
@@ -432,14 +449,21 @@ static struct {
     shm_link link; /* follows a restarted receiver, so a recording survives a radio recovery */
     int osd;
     _Atomic int stop;
+    _Atomic uint64_t alive; /* the receiver published something: a picture, noise or its scan screen */
 } cap;
 static void *avc_capture_main(void *arg) {
     (void)arg;
     /* ~0.3 ms per picture. Above the scaling (nice 8), so a picture is copied before it is replaced. */
     (void)setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), -5);
     uint64_t next_map = now_us() + 1000000;
+    uint32_t seen = 0;
     while (!cap.stop) {
         const uint32_t pub = __atomic_load_n(&cap.link.shm->pub_seq, __ATOMIC_ACQUIRE);
+        const uint32_t commit = __atomic_load_n(&cap.link.shm->commit_seq, __ATOMIC_ACQUIRE);
+        if (commit != seen) {
+            seen = commit;
+            cap.alive = now_us();
+        }
         if (!avc_raw_take(&cap.raws, cap.link.shm, cap.osd)) {
             struct timespec ts = {0, 20000000};
             syscall(SYS_futex, (uint32_t *)&cap.link.shm->pub_seq, FUTEX_WAIT, pub, &ts, NULL, 0);
@@ -488,8 +512,60 @@ static void avc_request_idr(void *h) {
     if (OMX_SetConfig(h, OMX_IndexConfigVideoIntraVOPRefresh, &idr))
         fprintf(stderr, "AVC IDR request not supported; rolling over at the next IDR\n");
 }
-static int avc_run(int synth, int wide, int osd) {
-    prctl(PR_SET_NAME, "n3_avc", 0, 0, 0);
+/* Live stream mode: an encoder buffer goes to the PC instead of a file. The parameter sets can come in
+ * the extra data behind the picture, as for the MP4. */
+static void avc_stream_output(n3_stream *st, const buffer *b) {
+    const size_t off = b->nOffset, len = b->nFilledLen, cap = b->nAllocLen;
+    if (!len || !b->pBuffer || off > cap || len > cap - off)
+        return;
+    if (b->nFlags & OMX_BUFFERFLAG_EXTRADATA) {
+        const uint8_t *p = b->pBuffer + ((off + len + 3) & ~(size_t)3);
+        for (size_t n = (off + len + 3) & ~(size_t)3; n <= cap && cap - n >= 20;) {
+            const uint32_t size = mp4_le(p), type = mp4_le(p + 12), bytes = mp4_le(p + 16);
+            if (!type || size < 20 || size > cap - n || bytes > size - 20)
+                break;
+            if (type == 0x7f000001)
+                stream_config(st, p + 20, bytes);
+            p += size;
+            n += size;
+        }
+    }
+    (void)stream_push(st, b->pBuffer + off, len);
+}
+/* The goggles have one H.264 encoder session to give: recording to MP4 and the live feed take turns.
+ * 0 when the other one has it. The lock is the open file, so it ends with the process, however it ends. */
+static int avc_claim(void) {
+    const int fd = open(AVC_LOCK, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0666);
+    if (fd < 0)
+        return 1; /* cannot tell: go on as before the lock existed */
+    if (flock(fd, LOCK_EX | LOCK_NB)) {
+        close(fd);
+        return 0;
+    }
+    return 1;
+}
+/* What the live feed is doing, for the PC app: rewritten every second while it runs. taken: pictures copied from
+ * the receiver; missed: published but not taken, queue_full of them because the encoder loop was behind.
+ * state is starting, live, stopped, ended:<why> or error:<what>. */
+static n3_stream feed;
+static const char *feed_end = "error:encoder"; /* how avc_run ended, when it ran as the live feed */
+static void feed_status(const char *state) {
+    int fd = open(FEED_STATUS ".tmp", O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+    if (fd < 0)
+        return;
+    int ok = dprintf(fd, "feed_pid=%d\nfeed_state=%s\nfeed_reader=%d\nfeed_sent=%u\nfeed_dropped=%u\nfeed_bytes=%llu\n"
+                     "feed_taken=%u\nfeed_missed=%u\nfeed_queue_full=%u\n",
+                     (int)getpid(), state, feed.q && feed.client >= 0, feed.sent, feed.dropped,
+                     (unsigned long long)feed.bytes, cap.raws.tail, cap.raws.lost, cap.raws.full);
+    if (!close(fd) && ok > 0)
+        rename(FEED_STATUS ".tmp", FEED_STATUS);
+}
+/* port 0: record to a file. Otherwise the live feed: no file, the H.264 goes to a PC that connects to
+ * this TCP port (n3_stream.h). It ends on SIGTERM, after seconds (when not 0), when nobody has read it
+ * for FEED_IDLE_US or when the receiver has published nothing for FEED_BLANK_US.
+ * Negative port: also on the USB network. */
+static int avc_run(int synth, int wide, int osd, int port, unsigned seconds) {
+    prctl(PR_SET_NAME, port ? "n3_feed" : "n3_avc", 0, 0, 0); /* the launcher waits for n3_avc when it stops */
     signal(SIGTERM, on_sig);
     signal(SIGINT, on_sig);
     /* posix_spawn inherits VIDEO0 FIFO priority and CPU affinity. */
@@ -508,14 +584,53 @@ static int avc_run(int synth, int wide, int osd) {
     yuv_geom[0].vlinear = yuv_geom[1].vlinear = 1;
     render_helpers_start();
     avc_rate rate = {60u << 16, MP4_TIMESCALE / 60u};
+    if ((port || !synth) && !avc_claim()) {
+        fprintf(stderr, "AVC encoder in use by %s\n", port ? "a recording" : "the live feed");
+        feed_end = "error:recording";
+        if (!port)
+            avc_status(0, "error:live feed on");
+        return 1;
+    }
     if (!synth) {
-        if (shm_attach(DEFAULT_SHM_PATH, &cap.link) < 0)
+        if (shm_attach(DEFAULT_SHM_PATH, &cap.link) < 0) {
+            feed_end = "error:no session";
             return 1;
+        }
+        /* Without a camera the receiver shows noise, and its size says nothing about the camera to come. It sets
+         * the flag just before it switches the slot, so the flag has to be there twice. */
+        const uint64_t limit = now_us() + FEED_LOCK_US;
+        int locked = 0;
+        while (port && locked < 2 && !g_stop && now_us() < limit) {
+            (void)shm_attach(DEFAULT_SHM_PATH, &cap.link);
+            locked = (cap.link.shm->flags & SHM3_LOCKED) ? locked + 1 : 0;
+            usleep(20000);
+        }
+        if (port && locked < 2) {
+            feed_end = g_stop ? "stopped" : "error:no picture";
+            return 1;
+        }
         unsigned slot = __atomic_load_n(&cap.link.shm->active_slot, __ATOMIC_ACQUIRE) % SHM3_NSLOTS;
         rate = avc_frame_rate(cap.link.shm->slot[slot].h, cap.link.shm->slot[slot].fmt);
     }
     int internal = synth; /* only the colour-bar bench writes to /data: no card, no recording */
-    unsigned bitrate = AVC_BITRATE_SD;
+    unsigned bitrate = port ? FEED_BITRATE : AVC_BITRATE_SD;
+    /* The encoder's picture. A recording is always the screen's size; the feed asks for the receiver's
+     * own (n3_feed.h) and takes the screen's size if the encoder refuses. */
+    unsigned pic_w = DISP_W, pic_h = DISP_H, pic_stride = DISP_STRIDE, pic_slice = DISP_H;
+    int native = port && !getenv("N3_FEED_1080");
+    if (native) {
+        pic_w = pic_stride = FEED_W;
+        pic_h = pic_slice = 480;
+        if (!synth) {
+            const unsigned slot = __atomic_load_n(&cap.link.shm->active_slot, __ATOMIC_ACQUIRE) % SHM3_NSLOTS;
+            const unsigned fmt = cap.link.shm->slot[slot].fmt;
+            const unsigned lines = feed_lines(cap.link.shm->slot[slot].h, fmt & SHM3_FMT_FIELD);
+            if (lines >= 240 && lines <= SHM3_MAX_H)
+                pic_h = pic_slice = lines;
+        }
+    }
+    if (port && !native)
+        bitrate = AVC_BITRATE_SD;
     void *hal = dlopen("libduml_hal.so", RTLD_NOW | RTLD_GLOBAL);
     void *core = dlopen("libOmxCore.so", RTLD_NOW);
     if (!hal || !core)
@@ -537,10 +652,32 @@ static int avc_run(int synth, int wide, int osd) {
         if (OMX_GetParameter(h, OMX_IndexParamPortDefinition, &p))
             return 1;
         unsigned count = i ? 6 : 4;
+        const OMX_PARAM_PORTDEFINITIONTYPE stock = p;
         p.nBufferCountActual = count;
         p.format.video.nBitrate = bitrate;
         p.format.video.xFramerate = rate.q16; /* PAL 50, NTSC 59.94 (audit P1-8) */
+        if (native) {
+            p.format.video.nFrameWidth = pic_w;
+            p.format.video.nFrameHeight = pic_h;
+            if (!i) {
+                p.format.video.nStride = (OMX_S32)pic_stride;
+                p.format.video.nSliceHeight = pic_slice;
+            }
+        }
         int refused = OMX_SetParameter(h, OMX_IndexParamPortDefinition, &p);
+        if (native && !i && (refused || OMX_GetParameter(h, OMX_IndexParamPortDefinition, &p) ||
+                             p.format.video.nFrameWidth != pic_w || p.format.video.nFrameHeight != pic_h ||
+                             p.format.video.nStride < (OMX_S32)pic_w || p.format.video.nSliceHeight < pic_h)) {
+            fprintf(stderr, "AVC feed: encoder refuses %ux%u, sending %ux%u\n", pic_w, pic_h, DISP_W, DISP_H);
+            native = 0;
+            pic_w = DISP_W, pic_h = DISP_H, pic_stride = DISP_STRIDE, pic_slice = DISP_H;
+            bitrate = AVC_BITRATE_SD;
+            p = stock;
+            p.nBufferCountActual = count;
+            p.format.video.nBitrate = bitrate;
+            p.format.video.xFramerate = rate.q16;
+            refused = OMX_SetParameter(h, OMX_IndexParamPortDefinition, &p);
+        }
         if (refused && bitrate != AVC_BITRATE_SAFE) {
             p.format.video.nBitrate = bitrate = AVC_BITRATE_SAFE;
             refused = OMX_SetParameter(h, OMX_IndexParamPortDefinition, &p);
@@ -549,21 +686,26 @@ static int avc_run(int synth, int wide, int osd) {
             OMX_GetParameter(h, OMX_IndexParamPortDefinition, &p))
             return 1;
         OMX_VIDEO_PORTDEFINITIONTYPE v = p.format.video;
-        if (p.nBufferCountActual != count || p.eDir != i || v.nFrameWidth != DISP_W ||
-            v.nFrameHeight != DISP_H ||
+        if (native && !i) { /* the encoder may round them up */
+            pic_stride = (unsigned)v.nStride;
+            pic_slice = v.nSliceHeight;
+        }
+        if (p.nBufferCountActual != count || p.eDir != i || v.nFrameWidth != pic_w ||
+            v.nFrameHeight != pic_h ||
             (i ? v.eCompressionFormat != OMX_VIDEO_CodingAVC
-               : (v.eColorFormat != OMX_COLOR_FormatYUV420SemiPlanar || v.nStride != DISP_STRIDE ||
-                  v.nSliceHeight != DISP_H)))
+               : (v.eColorFormat != OMX_COLOR_FormatYUV420SemiPlanar || (unsigned)v.nStride != pic_stride ||
+                  v.nSliceHeight != pic_slice)))
             return 1;
         for (unsigned j = 0; j < count; j++) {
             buffer **b = i ? &enc.out[j] : &enc.in[j];
             if (OMX_AllocateBuffer(h, b, i, NULL, p.nBufferSize) || !*b || !(*b)->pBuffer ||
-                (!i && (*b)->nAllocLen < DISP_STRIDE * DISP_H * 3 / 2))
+                (!i && (*b)->nAllocLen < pic_stride * pic_slice + pic_stride * (pic_h / 2)))
                 return 1;
             if (!i)
                 enc.ready[j] = 1;
         }
-        fprintf(stderr, "AVC port %u: %u bit/s, %u buffers of %u bytes\n", i, (unsigned)v.nBitrate, count,
+        fprintf(stderr, "AVC port %u: %ux%u stride %u slice %u, %u bit/s, %u buffers of %u bytes\n", i, pic_w, pic_h,
+                i ? 0 : pic_stride, i ? 0 : pic_slice, (unsigned)v.nBitrate, count,
                 (unsigned)p.nBufferSize);
     }
     if (OMX_SendCommand(h, OMX_CommandStateSet, OMX_StateIdle, NULL) || avc_wait(OMX_StateIdle) ||
@@ -573,9 +715,14 @@ static int avc_run(int synth, int wide, int osd) {
     for (int i = 0; i < 6; i++)
         if (OMX_FillThisBuffer(h, enc.out[i]))
             return 1;
+    if (port && stream_open(&feed, (unsigned)abs(port), port < 0)) {
+        fprintf(stderr, "AVC stream: port %d not available: %s\n", abs(port), strerror(errno));
+        feed_end = "error:port";
+        return 1;
+    }
     errno = 0;
-    FILE *f = avc_start_file(internal, &wr.original, 0);
-    if (!f) {
+    FILE *f = port ? NULL : avc_start_file(internal, &wr.original, 0);
+    if (!f && !port) {
         /* SELinux keeps a session that the PC started (su) off the SD card. */
         const char *why = errno == EACCES || errno == EPERM ? "error:no access" : "error:storage";
         fprintf(stderr, "AVC storage unavailable: %s\n", strerror(errno));
@@ -583,14 +730,14 @@ static int avc_run(int synth, int wide, int osd) {
         return 1;
     }
     enc.movie.frame_ticks = rate.ticks;
-    if (!synth)
+    if (!synth && !port)
         avc_status(1, "recording");
     wr.file = f;
     wr.internal = internal;
     wr.quiet = synth;
     wr.beat = now_us();
     cap.osd = osd;
-    if (pthread_create(&wr.thread, NULL, avc_writer_main, NULL)) {
+    if (!port && pthread_create(&wr.thread, NULL, avc_writer_main, NULL)) {
         avc_close(f, &wr.original);
         avc_status(0, "error:thread");
         return 1;
@@ -598,6 +745,9 @@ static int avc_run(int synth, int wide, int osd) {
     const char *why = "saved";
     unsigned seq = 0, submitted = 0, outputs = 0;
     uint64_t start = now_us(), last_out = start, drain = 0, first_us = 0, last_us = 0;
+    uint64_t last_reader = start, next_feed = 0;
+    int other = 0;
+    cap.alive = start;
     int failed = 0, capturing = !synth && !pthread_create(&cap.thread, NULL, avc_capture_main, NULL);
     if (!synth && !capturing)
         failed = 1, why = "error:thread";
@@ -606,8 +756,26 @@ static int avc_run(int synth, int wide, int osd) {
         wr.beat = now;
         if (wr.failed)
             break;
-        if (!drain && (wr.full || g_stop || (!synth && getppid() == 1) ||
-                       (synth ? submitted >= 120 : access(AVC_REQUEST, F_OK) != 0)))
+        if (port) {
+            stream_poll(&feed);
+            if (feed.client >= 0)
+                last_reader = now;
+            if (!drain) {
+                if (g_stop || (seconds && now - start > seconds * 1000000ULL))
+                    why = "stopped";
+                else if (!synth && now - last_reader > FEED_IDLE_US)
+                    why = "ended:no reader";
+                else if (!synth && now > cap.alive + FEED_BLANK_US)
+                    why = "ended:no picture";
+                if (strcmp(why, "saved"))
+                    drain = now;
+            }
+            if (now >= next_feed) {
+                feed_status(outputs ? "live" : "starting");
+                next_feed = now + 1000000;
+            }
+        } else if (!drain && (wr.full || g_stop || (!synth && getppid() == 1) ||
+                              (synth ? submitted >= 120 : access(AVC_REQUEST, F_OK) != 0)))
             drain = now;
         if (wr.want_idr) {
             wr.want_idr = 0;
@@ -615,7 +783,9 @@ static int avc_run(int synth, int wide, int osd) {
         }
         while (enc.head != enc.tail) {
             buffer *b = enc.queue[enc.head % 8];
-            int rc = avc_queue_output(&wr.ring, b);
+            int rc = port ? 1 : avc_queue_output(&wr.ring, b);
+            if (port)
+                avc_stream_output(&feed, b);
             if (!rc)
                 break; /* storage is far behind: the encoder waits, and pictures are dropped whole */
             /* AVC_QUEUE_EMPTY (nothing to write) counts as an output too: an encoder that answers a
@@ -658,7 +828,36 @@ static int avc_run(int synth, int wide, int osd) {
         }
         buffer *b = enc.in[i];
         uint64_t ts = 0;
-        avc_render(b, raw, ++seq, wide, osd, &ts);
+        if (native) {
+            static uint8_t made[SHM3_MAX_H * FEED_ROW];
+            const int noise = raw && !(raw->sl.fmt & SHM3_FMT_YUV) && !(raw->flags & SHM3_LOCKED); /* always ARGB */
+            unsigned rows = raw ? raw->sl.h : 480;
+            const int field = raw && (raw->sl.fmt & SHM3_FMT_FIELD);
+            /* NTSC became PAL or the other way round: the encoder's picture no longer fits */
+            if (!noise && feed_lines(rows, field) != pic_h) {
+                if (++other >= FEED_CHANGED) {
+                    why = "ended:picture changed";
+                    drain = now;
+                }
+                avc_raw_drop(&cap.raws);
+                continue;
+            }
+            other = 0;
+            const uint8_t *from = made;
+            if (!raw) {
+                feed_bars(made, 480, ++seq);
+            } else if (raw->sl.fmt & SHM3_FMT_YUV) {
+                from = (const uint8_t *)raw->pixels;
+            } else {
+                rows = field ? pic_h / 2u : pic_h;
+                feed_from_argb(raw->pixels, raw->sl.h, made, rows);
+            }
+            feed_picture(from, rows, field,
+                         raw && (raw->sl.fmt & SHM3_FMT_PARITY), b->pBuffer, pic_stride, pic_slice);
+            ts = raw && raw->sl.ts_us ? raw->sl.ts_us : now_us();
+        } else {
+            avc_render(b, raw, ++seq, wide, osd, &ts);
+        }
         if (raw)
             avc_raw_drop(&cap.raws);
         if (!first_us)
@@ -683,7 +882,16 @@ static int avc_run(int synth, int wide, int osd) {
     wr.closing = 1;
     if (capturing)
         pthread_join(cap.thread, NULL);
-    pthread_join(wr.thread, NULL);
+    if (port) {
+        fprintf(stderr, "AVC stream port=%d readers=%u sent=%u dropped=%u bytes=%llu taken=%u lost=%u full=%u end=%s\n", abs(port),
+                feed.clients, feed.sent, feed.dropped, (unsigned long long)feed.bytes, cap.raws.tail,
+                cap.raws.lost, cap.raws.full, why);
+        feed_end = !strcmp(why, "saved") ? "stopped" : why;
+        feed_status(feed_end); /* before the PC sees the end: closing the encoder takes a while */
+        stream_close(&feed);
+    } else {
+        pthread_join(wr.thread, NULL);
+    }
     if (wr.failed && !failed)
         failed = 1, why = wr.why;
     if (wr.full && !failed)
@@ -695,7 +903,7 @@ static int avc_run(int synth, int wide, int osd) {
                                      cpu.ru_utime.tv_usec + cpu.ru_stime.tv_usec));
     const int kept = wr.kept;
     const char *state = !strncmp(why, "error", 5) ? why : kept ? "saved" : "stopped";
-    if (!synth)
+    if (!synth && !port)
         avc_status(0, state);
     fprintf(stderr, "AVC %s submitted=%u frames=%u lost=%u bitrate=%u ring_peak=%u segments=%u kept=%d "
             "state=%s error=%x\n", enc.path, submitted, enc.movie.count, cap.raws.lost, bitrate, wr.ring.peak,

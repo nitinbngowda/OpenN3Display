@@ -31,6 +31,7 @@ typedef struct {
     volatile uint32_t commit_seq, active_slot;
     uint32_t freq_mhz;
     int32_t signal_db;
+    uint32_t flags;
     sdr_shm3_slot_t slot[SHM3_NSLOTS];
     uint32_t ovl[SHM3_OVL_W * SHM3_OVL_H];
     uint32_t pixels[SHM3_NSLOTS][SHM3_MAX_W * SHM3_MAX_H];
@@ -90,15 +91,51 @@ static void raw_test(void) {
         avc_raw_drop(&raws);
     }
     assert(!avc_raw_head(&raws));
-    assert(avc_raw_take(&raws, &shm, 0) && avc_raw_head(&raws)->sl.gen == gen);
-    assert(raws.lost == 41 - AVC_RAW_N - 1); /* every picture is either queued or counted */
-    avc_raw_drop(&raws);
+    for (unsigned n = gen - 1; n <= gen; n++) { /* the last two are still whole */
+        assert(avc_raw_take(&raws, &shm, 0) && avc_raw_head(&raws)->sl.gen == n);
+        assert(avc_raw_head(&raws)->pixels[95] == n * 1000 + 95);
+        avc_raw_drop(&raws);
+    }
+    assert(!avc_raw_take(&raws, &shm, 0));
+    assert(raws.lost == 41 - AVC_RAW_N - 2 && raws.full == raws.lost); /* every picture is queued or counted */
     publish(1), shm.slot[shm.active_slot].fmt |= SHM3_FMT_UI;
     assert(!avc_raw_take(&raws, &shm, 0));
     publish(1), shm.slot[shm.active_slot].h = SHM3_MAX_H + 1;
     assert(!avc_raw_take(&raws, &shm, 0));
     publish(1), shm.slot[shm.active_slot].gen = 0; /* being rewritten */
     assert(!avc_raw_take(&raws, &shm, 0));
+}
+/* A reader that comes late. Up to one picture late nothing is lost and the order holds; later than that, only what
+ * the daemon has overwritten is, and it is counted as missed and not as a full queue. */
+static void late_test(void) {
+    raw_reset();
+    unsigned next = 1;
+    for (unsigned i = 1; i <= 600; i++) {
+        publish(i * 16683ull);
+        if (i % 5 == 0) continue; /* 12 of 60 a second: the reader looks after the next one is out */
+        while (avc_raw_take(&raws, &shm, 0)) {
+            const avc_raw *r = avc_raw_head(&raws);
+            assert(r->sl.gen == next && r->sl.ts_us == next * 16683ull && r->pixels[95] == next * 1000 + 95);
+            next++;
+            avc_raw_drop(&raws);
+        }
+    }
+    printf("late reader: %u of 600 pictures taken, %u lost\n", raws.tail, raws.lost);
+    assert(raws.tail == 599 && raws.lost == 0); /* the 600th is still waiting */
+    raw_reset();
+    publish(1), avc_raw_take(&raws, &shm, 0);
+    for (unsigned i = 2; i <= 5; i++) publish(i);
+    shm.slot[(shm.active_slot + 1) % SHM3_NSLOTS].gen = 0; /* the next one is being written */
+    while (avc_raw_take(&raws, &shm, 0)) {}
+    assert(raws.tail == 3 && raws.q[1].sl.gen == 4 && raws.q[2].sl.gen == 5 && raws.lost == 2 && !raws.full);
+    /* The daemon's two stores seen half way: the newest slot is out, its number is not. Nothing is taken twice. */
+    raw_reset();
+    publish(1), avc_raw_take(&raws, &shm, 0);
+    publish(2), publish(3), shm.commit_seq--;
+    while (avc_raw_take(&raws, &shm, 0)) {}
+    shm.commit_seq++;
+    while (avc_raw_take(&raws, &shm, 0)) {}
+    assert(raws.tail == 3 && raws.q[1].sl.gen == 2 && raws.q[2].sl.gen == 3);
 }
 /* 60 s at 59.94 pictures/s. The cost per picture is fitted so that the old loop loses what it lost on the
  * goggles (2026-12-14: 8-10 %, mostly single pictures, gaps of up to 117 ms): 12 ms, 40 ms every 12th and
@@ -358,6 +395,7 @@ static void extra_agree_test(void) {
 }
 int main(void) {
     raw_test();
+    late_test();
     jitter_test();
     ring_test();
     extra_agree_test();

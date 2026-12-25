@@ -19,6 +19,7 @@ typedef struct {
     sdr_shm3_slot_t sl;
     uint32_t freq_mhz;
     int32_t signal_db;
+    uint32_t flags; /* SHM3_LOCKED and others */
     uint32_t ovl[SHM3_OVL_W * SHM3_OVL_H];
     uint32_t pixels[SHM3_MAX_W * SHM3_MAX_H];
 } avc_raw;
@@ -26,22 +27,15 @@ typedef struct {
     avc_raw q[AVC_RAW_N];
     _Atomic unsigned head, tail;
     _Atomic unsigned lost; /* pictures published but never queued */
+    _Atomic unsigned full; /* those of them that found the queue full; the others were replaced before a look */
     unsigned seq, gen;
+    int waited;            /* the queue was full at the last look */
     int primed;            /* seq is valid; cleared when the daemon re-creates the shared memory */
 } avc_raws;
 
-/* Copy the newest picture if it was not taken yet. 1 = queued. A full queue leaves it for the next call. */
-static int avc_raw_take(avc_raws *r, const sdr_shm3_t *s, int osd) {
-    const unsigned seq = __atomic_load_n(&s->commit_seq, __ATOMIC_ACQUIRE);
+/* Copy the picture in one slot of the shared memory, published as number seq. 1 = queued, 0 = it cannot be used. */
+static int avc_raw_copy(avc_raws *r, const sdr_shm3_t *s, unsigned slot, unsigned gen, unsigned seq, int osd) {
     const unsigned tail = atomic_load(&r->tail);
-    if (!seq || (r->primed && seq == r->seq) || tail - atomic_load(&r->head) >= AVC_RAW_N)
-        return 0;
-    const unsigned slot = __atomic_load_n(&s->active_slot, __ATOMIC_ACQUIRE) % SHM3_NSLOTS;
-    const unsigned gen = __atomic_load_n(&s->slot[slot].gen, __ATOMIC_ACQUIRE);
-    if (r->primed && gen == r->gen) { /* taken already, between the daemon's two stores */
-        r->seq = seq;
-        return 0;
-    }
     avc_raw *q = &r->q[tail % AVC_RAW_N];
     q->sl = s->slot[slot];
     if (s->magic != SDR_SHM3_MAGIC || !gen || q->sl.w != CANVAS_W || q->sl.stride != CANVAS_W || !q->sl.h ||
@@ -49,18 +43,57 @@ static int avc_raw_take(avc_raws *r, const sdr_shm3_t *s, int osd) {
         return 0;
     q->freq_mhz = s->freq_mhz;
     q->signal_db = s->signal_db;
+    q->flags = s->flags;
     memcpy(q->pixels, s->pixels[slot], (size_t)q->sl.h * q->sl.stride * ((q->sl.fmt & SHM3_FMT_YUV) ? 2u : 4u));
     if (osd)
         memcpy(q->ovl, s->ovl, sizeof q->ovl);
     atomic_thread_fence(memory_order_acquire);
     if (__atomic_load_n(&s->slot[slot].gen, __ATOMIC_ACQUIRE) != gen)
         return 0; /* overwritten while copying: a newer one is there */
-    if (r->primed && seq - r->seq < 1000u)
-        atomic_fetch_add(&r->lost, seq - r->seq - 1u);
     r->seq = seq;
     r->gen = gen;
     r->primed = 1;
     atomic_store(&r->tail, tail + 1u);
+    return 1;
+}
+static void avc_raw_missed(avc_raws *r, unsigned n) {
+    atomic_fetch_add(&r->lost, n);
+    if (r->waited)
+        atomic_fetch_add(&r->full, n);
+    r->waited = 0;
+}
+/* Copy the next picture that was not taken yet. 1 = queued: call again, a newer one may be there. A full queue
+ * leaves the pictures for the next call. The daemon writes three slots in turn, so the picture before the newest
+ * is whole until the one after the newest is started: a reader up to a picture late still gets every one. */
+static int avc_raw_take(avc_raws *r, const sdr_shm3_t *s, int osd) {
+    const unsigned seq = __atomic_load_n(&s->commit_seq, __ATOMIC_ACQUIRE);
+    if (!seq || (r->primed && seq == r->seq))
+        return 0;
+    if (atomic_load(&r->tail) - atomic_load(&r->head) >= AVC_RAW_N) {
+        r->waited = 1;
+        return 0;
+    }
+    const unsigned slot = __atomic_load_n(&s->active_slot, __ATOMIC_ACQUIRE) % SHM3_NSLOTS;
+    const unsigned gen = __atomic_load_n(&s->slot[slot].gen, __ATOMIC_ACQUIRE);
+    if (r->primed && gen == r->gen) { /* taken already, between the daemon's two stores */
+        r->seq = seq;
+        return 0;
+    }
+    unsigned missed = r->primed && seq - r->seq < 1000u ? seq - r->seq - 1u : 0;
+    if (r->primed) {
+        const unsigned before = (slot + SHM3_NSLOTS - 1u) % SHM3_NSLOTS;
+        const unsigned old = __atomic_load_n(&s->slot[before].gen, __ATOMIC_ACQUIRE);
+        if (old == r->gen) {
+            missed = 0; /* the one before the newest was the last one taken */
+        } else if (old && (int32_t)(old - r->gen) > 0 && (int32_t)(gen - old) > 0 &&
+                   avc_raw_copy(r, s, before, old, seq - 1u, osd)) {
+            avc_raw_missed(r, missed ? missed - 1u : 0);
+            return 1;
+        }
+    }
+    if (!avc_raw_copy(r, s, slot, gen, seq, osd))
+        return 0;
+    avc_raw_missed(r, missed);
     return 1;
 }
 static avc_raw *avc_raw_head(avc_raws *r) {

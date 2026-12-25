@@ -206,8 +206,8 @@ def test_the_recorder_gets_a_field_only_after_it_is_complete() -> None:
     # one thread writes the stores and copies them, so none is reused during the copy
     assert "dvr_submit" not in _between(DAEMON, "static void shm3_stage(", "\n}\n")
     # the MP4 worker checks the field's number around its copy (test_n3_avc_writer.c)
-    take = _between(_read("n3_avc_queue.h"), "static int avc_raw_take(", "\n}\n")
-    assert take.index("memcpy(q->pixels") < take.rindex("!= gen)")
+    copy = _between(_read("n3_avc_queue.h"), "static int avc_raw_copy(", "\n}\n")
+    assert copy.index("memcpy(q->pixels") < copy.rindex("!= gen)")
 
 
 def test_recording_does_not_end_ultra(tmp_path: Path) -> None:

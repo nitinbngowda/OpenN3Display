@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import bundle as _bundle
+from . import cleanfeed
 from .bundle import ANALOG_FILES, DEVICE_ANALOG_HOME, SUMS_NAME, Installed
 from .compat import check_device_compatibility
 from .config import StreamConfig
@@ -122,6 +123,33 @@ SD_CARD_CHECK = (
     "{ sd=$(stat -c %d /mnt/media_rw/sdcard0 2>/dev/null) && [ -n \"$sd\" ] && "
     '[ "$sd" != "$(stat -c %d /mnt/media_rw 2>/dev/null)" ]; }'
 )
+
+# The live feed of the Analog picture (cleanfeed.py). The worker is the renderer's binary in another
+# mode; it reports in feed.status and its process is called n3_feed.
+FEED_BINARY = f"{DEVICE_ANALOG_HOME}/n3_analog_disp"
+FEED_LAUNCHER = f"{DEVICE_ANALOG_HOME}/n3_analog_launcher.sh"
+FEED_PID = (
+    "pid=$(sed -n 's/^feed_pid=//p' feed.status 2>/dev/null); "
+    '[ -n "$pid" ] && [ "$(cat /proc/$pid/comm 2>/dev/null)" = n3_feed ]'
+)
+# What the worker's last state means for the person at the PC.
+FEED_PROBLEMS = {
+    "error:recording": "The goggles are recording to MP4, and that uses the same encoder. "
+                       "Stop the recording first, or record as AVI.",
+    "error:encoder": "The goggles' video encoder didn't start. Stop Analog, start it again and try once more.",
+    "error:port": f"Port {cleanfeed.DEVICE_PORT} on the goggles is in use.",
+    "error:no session": "Analog isn't running. Start Analog first.",
+    "error:no picture": "The goggles receive no camera picture. Check the channel and the transmitter, then try again.",
+    "error:thread": "The goggles couldn't start the feed. Try again.",
+    "ended:no picture": "Analog stopped sending pictures.",
+    "ended:no reader": "Nothing on this PC was reading the feed for 30 seconds.",
+    "ended:picture changed": "The camera changed between NTSC and PAL.",
+}
+FEED_SILENT = "The goggles didn't answer."
+FEED_NO_ADB = "ADB not connected"  # the cable is out, or was just put back
+# Reasons not to start that go away by themselves: the app tries again.
+FEED_WAITS = (FEED_SILENT, FEED_NO_ADB, *(FEED_PROBLEMS[k] for k in (
+    "error:no session", "error:no picture", "ended:no picture", "ended:picture changed")))
 
 # Device-owned /vendor rw window (runs as su). It takes a mkdir lock tagged with
 # boot_id and pid, remounts rw, and remounts ro when the host writes "done", when
@@ -1142,6 +1170,7 @@ class AnalogController:
         if not adb_ok:
             return False, adb_msg
         self.on_log("Stopping Analog mode & restoring stock Digital O4 UI...")
+        self.stop_feed()  # it holds the encoder and has nothing left to send
         r = self.dev.shell(f"/system/bin/sh {DEVICE_LAUNCHER} stop 2>&1", timeout=150.0)
         if not r.returncode and "ANALOG_RESTARTED" in (r.stdout or ""):
             return False, "Analog was started again on the goggles, so it is still running."
@@ -1232,8 +1261,11 @@ class AnalogController:
             f"pgrep -x s2_sdr_daemon >/dev/null 2>&1 || {ANALOG_LIVE_CHECK} || {{ echo NO_DAEMON; exit 0; }}; "
             + (
                 "" if act == "stop"
-                else "grep -q '^recording=1' avc.status analog.status 2>/dev/null || "
+                else "if ! grep -q '^recording=1' avc.status analog.status 2>/dev/null; then "
                 f"{SD_CARD_CHECK} || {{ echo NO_SD_CARD; exit 0; }}; "
+                # MP4 needs the encoder that the live feed is using. AVI does not.
+                + ("" if preset == "avi" else f"if {FEED_PID}; then echo FEED_ON; exit 0; fi; ")
+                + "fi; "
             )
             + f"if grep -q dvr.request {DEVICE_LAUNCHER}; then "
             f"echo '{act} {preset}' > dvr.request.tmp && mv dvr.request.tmp dvr.request || exit 1; "
@@ -1260,6 +1292,8 @@ class AnalogController:
             return False, "Analog mode is not running. Start Analog first before recording."
         if "NO_SD_CARD" in out:
             return False, "No SD card in the goggles. Put one in to record."
+        if "FEED_ON" in out:
+            return False, f"{cleanfeed.FEED_NAME} is using the goggles' encoder. Stop it to record."
         rec = re.search(r"^recording=([01])\b", out, re.M)
         fpath = re.search(r"^dvr_file=(/\S+)", out, re.M)
         frames = re.search(r"^dvr_frames=(\d+)\b", out, re.M)
@@ -1274,6 +1308,63 @@ class AnalogController:
             msg = f"DVR stopped{f' — saved {clip} ({nfr} frames)' if clip else ''}"
         self.on_log(msg)
         return True, msg
+
+    def start_feed(self, binary: str = FEED_BINARY) -> tuple[bool, str]:
+        """Have the goggles encode the Analog picture for this PC and bring its port here.
+
+        On success the text is "wide" for a 16:9 camera and "" for 4:3: the picture comes as received,
+        640 wide, and the player needs to know its shape.
+        """
+        if not self._has_adb():
+            return False, FEED_NO_ADB
+        r = self.dev.shell(
+            "cd /data/local/tmp/odji || exit 1; "
+            f"{ANALOG_LIVE_CHECK} || {{ echo NO_SESSION; exit 0; }}; "
+            # The goggles' grep stops at the first NUL, so a program can't be searched. The launcher is
+            # text, comes in the same bundle and names the worker it ends.
+            f"[ -x {binary} ] && grep -q n3_feed {FEED_LAUNCHER} || {{ echo OLD_FILES; exit 0; }}; "
+            f"if ! {{ {FEED_PID}; }}; then rm -f feed.status; "
+            f"({binary} --avc-stream 1 {cleanfeed.DEVICE_PORT} </dev/null >/dev/null 2>&1 &); fi; "
+            "i=0; while [ $i -lt 100 ]; do "
+            "case \"$(sed -n 's/^feed_state=//p' feed.status 2>/dev/null)\" in "
+            "live|error:*|ended:*|stopped) break ;; esac; sleep 0.1; i=$((i+1)); done; "
+            f"cat feed.status 2>/dev/null; grep '^aspect169=' {DEVICE_ANALOG_HOME}/analog.conf 2>/dev/null; true",
+            timeout=20.0,
+        )
+        out = r.stdout or ""
+        if r.returncode:
+            return False, FEED_SILENT
+        if "NO_SESSION" in out:
+            return False, FEED_PROBLEMS["error:no session"]
+        if "OLD_FILES" in out:
+            return False, "The Analog files on the goggles are older than this app. Update them on the Analog page."
+        state = re.search(r"^feed_state=(\S.*)$", out, re.M)
+        if not state or state.group(1) != "live":
+            found = state.group(1).strip() if state else ""
+            return False, FEED_PROBLEMS.get(found, "The goggles didn't start the feed. Try again.")
+        ok, msg = self.dev.setup_usb_forward(cleanfeed.LINK_PORT, cleanfeed.DEVICE_PORT)
+        if not ok:
+            self.stop_feed()
+            return False, msg
+        self.on_log(f"{cleanfeed.FEED_NAME} is on: {cleanfeed.ADDRESS}")
+        return True, "wide" if re.search(r"^aspect169=1\b", out, re.M) else ""
+
+    def stop_feed(self) -> tuple[bool, str]:
+        """End the feed on the goggles. The text says why it had already ended, if it had."""
+        self.dev.remove_usb_forward(cleanfeed.LINK_PORT)
+        try:
+            r = self.dev.shell(
+                "cd /data/local/tmp/odji || exit 0; before=$(sed -n 's/^feed_state=//p' feed.status 2>/dev/null); "
+                f"if {FEED_PID}; then kill $pid; i=0; "
+                "while [ -e /proc/$pid ] && [ $i -lt 30 ]; do sleep 0.1; i=$((i+1)); done; "
+                "[ ! -e /proc/$pid ] || kill -9 $pid; fi; "
+                'rm -f feed.status feed.status.tmp; echo "WAS=$before"',
+                timeout=8.0,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False, ""
+        was = re.search(r"^WAS=(\S.*)$", r.stdout or "", re.M)
+        return not r.returncode, FEED_PROBLEMS.get(was.group(1).strip(), "") if was else ""
 
     def list_dvr_clips(self) -> tuple[bool, list[dict[str, object]], str]:
         """List finalized clips by modification time across all supported roots."""

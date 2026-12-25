@@ -140,6 +140,8 @@ Plug in USB-C, click **Start streaming** and fly your simulator in the goggles: 
 - **Battery and temperature on the goggles**, not on your PC monitor.
 - **The DJI screen comes back by itself** when you stop, close the app or lose the connection.
 
+**The other way round:** the **Clean Feed** page shows the Analog picture live on the PC, for OBS or a player. Start Analog, open **Clean Feed** and click **Start Clean Feed**. **Record** saves it to an MP4 on the PC. See [Clean Feed](docs/CLEAN_FEED.md).
+
 <details>
 <summary><b>How the latency went from 95 ms to 25 ms</b></summary>
 

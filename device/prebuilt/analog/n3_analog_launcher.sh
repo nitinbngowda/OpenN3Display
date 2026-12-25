@@ -387,6 +387,9 @@ services_repause() {
 
 stop_daemons() {
     rm -f "$RUN_DIR/avc.request" "$RUN_DIR/dvr.request" "$RUN_DIR/guard_reset" "$RUN_DIR/guard_handoff"
+    # The live feed for the PC (n3_avc.h, --avc-stream) has nothing left to send.
+    pkill -x n3_feed 2>/dev/null || true
+    rm -f "$RUN_DIR/feed.status"
     j=0
     while pgrep -x n3_avc >/dev/null 2>&1 && [ "$j" -lt 30 ]; do
         sleep 0.1

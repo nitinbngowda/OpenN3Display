@@ -50,6 +50,8 @@ jobs:
           pytest -v tests/test_analog_native.py -k native_replay
           # The VIDEO0 receiver's framing loop over real loopback sockets.
           pytest -v tests/test_wave4_pcstream.py -k framing_loop_over_real_sockets
+          # Clean Feed: the goggles' stream sink and picture conversion (POSIX sockets, skipped on Windows).
+          pytest -v -rs tests/test_usb_stream.py
 
   manifests:
     runs-on: ubuntu-latest
