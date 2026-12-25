@@ -64,7 +64,7 @@ This takes about 15 minutes on any design, performance or hard bugfix task. Skip
 **Lens 3 — Find the one-line bottleneck** (before any rewrite)
 *Ask: which single number explains the slowdown, and which line sets it?*
 - **One instruction.** `pld [r0, #128]` in the 10 MHz CP loop cut the load from about 90 % to 69.8 %. The filter was not touched (B2).
-- **One threshold.** 8 strips looked too slow and were dropped. `parfor_dispatch` was running 30-row strips on two threads. Changing `45` to `24` gives them three. Checked offline; `exp_strips8` stays opt-in until it is benched again (B3).
+- **One threshold.** 8 strips looked too slow and were dropped. `parfor_dispatch` was running 30-row strips on two threads. Changing `45` to `24` gives them three. Checked offline; `exp_strips8` stays opt-in until it is benched again (B3). Since 2026-12-24 NTSC in Low Latency Mode uses 8 strips.
 - *Watch out:* the line must predict the number. Two threads instead of three predicts up to 1.5×, and we measured 1.55×.
 
 **Lens 4 — Reframe the maths or the data**

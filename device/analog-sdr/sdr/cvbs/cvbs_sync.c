@@ -155,20 +155,26 @@ int cvbs_grid_resume(cvbs_t *d, float *errors, int n, int tried)
 
 /* ---------------------------------------------------------------- one H edge */
 
-/* 50 % falling sync edge nearest to `pred` within +-win, with the line's tip and back-porch medians.
- * Returns 1 if found and the levels look like a sync pulse of the tracked height. */
-int cvbs_measure(const cvbs_t *d, const cvbs_view_t *v, double pred, double win, double *edge, float *tip, float *blank,
-                 float *x)
+#ifndef FILTER_EDGE
+#define FILTER_EDGE 4.5e6f              /* Hz: below this the 10 MHz filter of the receiver cuts the sync tip */
+#endif
+#ifndef PORCH_FLAT
+#define PORCH_FLAT 0.3f                /* sync heights: the burst and a little noise */
+#endif
+#ifndef FLAT_ENDS
+#define FLAT_ENDS 0.35f                 /* sync heights: noise of the flat picture beside the blanking */
+#endif
+#define WHITE_SYNCS 2.5f               /* white above black, in sync heights */
+#ifndef SHIFT_MIN
+#define SHIFT_MIN 0.3f                 /* sync heights: smaller shifts are left to the tracked level */
+#endif
+/* 50 % falling sync edge nearest to c (+-win) in x[0..n), for a sync tip near `level`, with the line's tip and
+ * back-porch medians. Returns 1 if found and the levels look like a sync pulse of the tracked height. */
+static int sync_edge(const cvbs_t *d, const float *x, int n, double c, double win, float level, double *edge, float *tip,
+                     float *blank)
 {
     const double spu = d->spu;
-    int64_t s0 = (int64_t)m_floor(pred - win) - 2;
-    int n = (int)(2.0 * win + 9.0 * spu) + 6;
-    if (n > LRAW) return 0;
-    if (s0 < 0 || !avail(v, (double)s0, (double)(s0 + n)) || cvbs_in_hole(v, (double)s0, (double)(s0 + n))) return 0;
-    for (int i = 0; i < n; i++) x[i] = cvbs_vget(d, v, (uint64_t)(s0 + i));
-
-    const float thr = d->tip + 0.5f * d->sync_h;
-    const double c = pred - (double)s0;
+    const float thr = level + 0.5f * d->sync_h;
     const int r0 = (int)(1.2 * spu), r1 = (int)(3.4 * spu);
     int lo = (int)(c - win), hi = (int)(c + win) + 1;
     if (lo < 2) lo = 2;
@@ -198,9 +204,82 @@ int cvbs_measure(const cvbs_t *d, const cvbs_view_t *v, double pred, double win,
     for (int i = a; i < b && i < n && k < 160; i++) tmp[k++] = x[i];
     if (k < 8) return 0;
     *blank = median_f(tmp, k);
-    *edge = (double)s0 + best;
+    *edge = best;
     float sh = *blank - *tip;
-    return sh > 0.55f * d->sync_h && sh < 1.6f * d->sync_h && m_fabsf(*blank - d->blank) < 0.6f * d->sync_h;
+    return sh > 0.55f * d->sync_h && sh < 1.6f * d->sync_h && m_fabsf(*blank - d->blank - (level - d->tip)) < 0.6f * d->sync_h;
+}
+
+/* The H edge of the line predicted at `pred`. A sudden change of light moves all levels of an AC-coupled transmitter by
+ * more than half a sync pulse, faster than they are tracked: then look again at the level of this line's own tip and
+ * return 2. Noise passes that test in one line of five: the caller needs neighbours that agree. */
+int cvbs_measure(const cvbs_t *d, const cvbs_view_t *v, double pred, double win, double *edge, float *tip, float *blank,
+                 float *x)
+{
+    const double spu = d->spu;
+    const int64_t s0 = (int64_t)m_floor(pred - win) - 2;
+    const int n = (int)(2.0 * win + 9.0 * spu) + 6;
+    if (n > LRAW) return 0;
+    if (s0 < 0 || !avail(v, (double)s0, (double)(s0 + n)) || cvbs_in_hole(v, (double)s0, (double)(s0 + n))) return 0;
+    for (int i = 0; i < n; i++) x[i] = cvbs_vget(d, v, (uint64_t)(s0 + i));
+    const double c = pred - (double)s0;
+    int ok = sync_edge(d, x, n, c, win, d->tip, edge, tip, blank);
+    if (!ok) {
+        const int w = (int)(3.2 * spu), last = (int)(2.0 * win + 1.5 * spu) + 2;
+        float sum = 0.0f;
+        for (int i = 0; i < w; i++) sum += x[i];
+        float low = sum;
+        for (int i = 0; i < last && i + w < n; i++) {
+            sum += x[i + w] - x[i];
+            if (sum < low) low = sum;
+        }
+        low /= (float)w;
+        if (m_fabsf(low - d->tip) > SHIFT_MIN * d->sync_h && sync_edge(d, x, n, c, win, low, edge, tip, blank)) ok = 2;
+    }
+    *edge += (double)s0;
+    return ok;
+}
+
+/* The brightest light moves the whole blanking interval out of the filter: noise in its place, between two ends of
+ * picture that are flat. Returns 1 with the black of a white picture. */
+static int blanking_gone(const cvbs_t *d, const cvbs_view_t *v, double pred, float *blank, float *x)
+{
+    const double spu = d->spu, h = d->sync_h;
+    const int64_t s0 = (int64_t)m_floor(pred - 5.0 * spu);
+    const int n = (int)(19.0 * spu), a = (int)(2.8 * spu), b = (int)(5.6 * spu), c = (int)(13.6 * spu), e = (int)(15.8 * spu);
+    if (s0 < 0 || n > LRAW || !avail(v, (double)s0, (double)(s0 + n)) || cvbs_in_hole(v, (double)s0, (double)(s0 + n))) return 0;
+    for (int i = 0; i < n; i++) x[i] = cvbs_vget(d, v, (uint64_t)(s0 + i));
+    float t[160], m1, m2, near = 0.0f, in = 0.0f;
+    if (a > 160 || n - e > 160) return 0;
+    for (int i = 0; i < a; i++) t[i] = x[i];
+    m1 = median_f(t, a);
+    for (int i = e; i < n; i++) t[i - e] = x[i];
+    m2 = median_f(t, n - e);
+    const float low = m1 < m2 ? m1 : m2;
+    if (m_fabsf(m1 - m2) > h) return 0;
+    *blank = (m1 > m2 ? m1 : m2) - WHITE_SYNCS * (float)h;
+    if ((*blank - (float)h) * (float)d->cfg.fs > -256.0f * FILTER_EDGE) return 0;
+    for (int i = 0; i < a; i++) near += m_fabsf(x[i] - m1);
+    for (int i = e; i < n; i++) near += m_fabsf(x[i] - m2);
+    for (int i = b; i < c; i++) in += m_fabsf(x[i] - low);
+    return near < FLAT_ENDS * (float)h * (float)(a + n - e) && in > 0.8f * (float)h * (float)(c - b);
+}
+
+/* A strong light moves the sync tip out of the receiver's filter: the pulse is gone, the back porch behind it is not.
+ * Returns 1 for a flat porch at the place the grid predicts, when the tip below it would be outside the filter. */
+int cvbs_porch(const cvbs_t *d, const cvbs_view_t *v, double pred, float *blank, float *x)
+{
+    const double spu = d->spu;
+    const int64_t s0 = (int64_t)m_floor(pred + 5.4 * spu);
+    const int n = (int)(3.2 * spu);
+    if (s0 < 0 || n > 160 || !avail(v, (double)s0, (double)(s0 + n))) return 0;
+    float dev[160];
+    for (int i = 0; i < n; i++) dev[i] = x[i] = cvbs_vget(d, v, (uint64_t)(s0 + i));
+    *blank = median_f(x, n);
+    if ((*blank - d->sync_h) * (float)d->cfg.fs <= -256.0f * FILTER_EDGE) {
+        for (int i = 0; i < n; i++) dev[i] = m_fabsf(dev[i] - *blank);
+        if (median_f(dev, n) < PORCH_FLAT * d->sync_h) return 1;
+    }
+    return blanking_gone(d, v, pred, blank, x);
 }
 
 /* ---------------------------------------------------------------- V-sync */
@@ -341,6 +420,98 @@ static void acq_smooth(int8_t *restrict a, int n)
     a[1] = mean5(2 * m[0] + m[1] + m[2] + m[3]);
     a[n - 2] = mean5(m[n - 4] + m[n - 3] + m[n - 2] + 2 * m[n - 1]);
     a[n - 1] = mean5(m[n - 3] + m[n - 2] + 3 * m[n - 1]);
+}
+
+/* After an antenna change the camera is the same: its line period, levels and field cadence still hold, and only the
+ * place in the new stream is unknown. Looking for a known rhythm needs no single line to be readable: count per place
+ * in the line how often the signal is below the sync level, over a whole field. The same count over the half lines
+ * then finds the broad pulses. Returns 1 with a grid, 0 without, -1 while the field is not complete. */
+#define CARRY_CLEAR 2.0f                /* the pulse stands out at least this much more than anything else */
+int cvbs_carry_on(cvbs_t *d, const cvbs_view_t *v)
+{
+    enum { BINS = 1100, HALVES = 700 };
+    static uint16_t low[BINS];
+    static float half[HALVES];
+    const cvbs_std_t *S = d->std;
+    const double L = d->carry, spu = d->spu;
+    const int bins = (int)L, lines = S->field_lines + 12, bn = S->broad_n;
+    const uint64_t n = (uint64_t)((lines + 1) * L) + 2;
+    if (bins > BINS || n > ACQ_MAX || 2 * lines > HALVES) return 0;
+    if (v->wr - v->floor < n) { d->need = v->floor + n; return -1; }
+    const uint64_t s = v->wr - n;
+    const float level = d->tip + 0.5f * d->sync_h;
+    int8_t *a = d->acq;
+    for (uint64_t i = 0; i < n; i++) a[i] = cvbs_vget(d, v, s + i) < level;
+
+    for (int i = 0; i < bins; i++) low[i] = 0;
+    for (int l = 0; l < lines; l++) {
+        const int8_t *p = a + (int)(l * L + 0.5);
+        for (int i = 0; i < bins; i++) low[i] += (uint16_t)p[i];
+    }
+    const int w = (int)(4.7 * spu), apart = (int)(8.0 * spu);
+    int sum = 0, best = -1, at = 0, second = -1;
+    int64_t all = 0;
+    for (int i = 0; i < bins; i++) { all += low[i]; if (i < w) sum += low[i]; }
+    for (int pass = 0; pass < 2; pass++) {                /* the sum is back at its start after a turn */
+        for (int i = 0; i < bins; i++) {
+            int far = i > at ? i - at : at - i;
+            if (far > bins / 2) far = bins - far;
+            if (!pass && sum > best) { best = sum; at = i; }
+            if (pass && far > apart && sum > second) second = sum;
+            sum += low[(i + w) % bins] - low[i];
+        }
+    }
+    const float floor_h = (float)(all - best) / (float)(bins - w) * (float)w;
+    if ((float)best - floor_h < 0.08f * (float)(w * lines) ||
+        (float)best - floor_h < CARRY_CLEAR * ((float)second - floor_h)) return 0;
+    /* the falling edge: half way up, on a mean of 9 */
+    const float mid = 9.0f * 0.5f * ((float)best + floor_h) / (float)w;
+    double edge = at;
+    for (int i = -(int)(1.5 * spu); i < (int)(1.5 * spu); i++) {
+        int m0 = 0, m1 = 0;
+        for (int k = -4; k <= 4; k++) { m0 += low[(at + i + k + bins) % bins]; m1 += low[(at + i + 1 + k + bins) % bins]; }
+        if ((float)m0 < mid && (float)m1 >= mid) { edge = at + i + (mid - (float)m0) / (float)(m1 - m0); break; }
+    }
+    if (edge < 0.0) edge += L;
+
+    const int hn = 2 * lines - 2;
+    for (int j = 0; j < hn; j++) {
+        const int b = (int)(edge + (j + 0.1) * 0.5 * L), e = (int)(edge + (j + 0.9) * 0.5 * L);
+        int c = 0;
+        for (int i = b; i < e; i++) c += a[i];
+        half[j] = (float)c / (float)(e - b);
+    }
+    float mean = 0.0f, top = -1.0f, next = -1.0f;
+    int jv = 0;
+    for (int j = 0; j < hn; j++) mean += half[j];
+    mean *= (float)bn / (float)hn;
+    for (int pass = 0; pass < 2; pass++) {
+        for (int j = 0; j + bn <= hn; j++) {
+            float x = 0.0f;
+            for (int k = 0; k < bn; k++) x += half[j + k];
+            const int far = j > jv ? j - jv : jv - j;
+            if (!pass && x > top) { top = x; jv = j; }
+            if (pass && far > bn && far < 2 * S->field_lines - 4 && x > next) next = x;
+        }
+    }
+    if (jv == 0 || jv + bn >= hn || top - mean < 0.12f * (float)bn || top - mean < CARRY_CLEAR * (next - mean)) return 0;
+
+    const int par = jv & 1;
+    d->gl = 0;
+    d->ga = (double)s + edge;
+    d->gb = L;
+    d->lam0 = (jv + par) / 2 - S->vs_line;
+    d->par = par;
+    d->eh_n = d->eh_w = 0;
+    d->last_h = d->lam_meas = lines - 1;
+    d->trusted_fit_line = -1000;
+    d->cut_run = 0;
+    d->carry = 0.0;
+    d->vs_done = 1;
+    d->vs_prev_ok = 0;
+    d->have_grid = d->locked = 1;
+    d->st.reacq++;
+    return 1;
 }
 
 /* Lock onto the newest ~1.3 fields: levels, standard, line grid of the newest contiguous stretch, newest V-sync.
@@ -511,6 +682,7 @@ int cvbs_acquire(cvbs_t *d, const cvbs_view_t *v, int probe)
     d->tip = tip;
     d->blank = blank;
     d->sync_h = blank - tip;
+    d->cut_run = 0;
     d->black = blank;
     d->depth = d->depth_f = d->sync_h;
 

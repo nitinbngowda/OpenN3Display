@@ -228,7 +228,7 @@ def test_bench_flags_are_opt_in_and_read_before_the_threads_start() -> None:
     b = main.index("g_dec_cpus = path_exists(PATH_EXP_DEC_CORES12) ? N3_DEC_CPUS_CORES12 : N3_DEC_CPUS_DEFAULT;")
     assert max(a, b) < main.index("spawn_worker_thread(par_helper_0") < main.index("spawn_worker_thread(demod_worker_main")
     cfg = _func(DAEMON, "static void demod_ensure_config(u32 vmode, int reset_demod, u32 ant_sel, int low_latency)")
-    assert "c.n_strips   = g_strips8 ? CVBS_STRIPS_MAX : low_latency && g_locked_ntsc ? CVBS_STRIPS_LOW : CVBS_STRIPS;" in cfg
+    assert "c.n_strips   = g_strips8 || (low_latency && g_locked_ntsc) ? CVBS_STRIPS_MAX : CVBS_STRIPS;" in cfg
     # no analog.cmd command for either: thread placement and the strip grid are fixed for a daemon run
     assert '"set-strips' not in DAEMON and '"set-dec-cores' not in DAEMON
 

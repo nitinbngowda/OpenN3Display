@@ -1,21 +1,20 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Beam (Low Latency Mode Ultra): when a surface may go to VIDEO0 with only its upper rows drawn. No drawing, files or clock.
  *
- * The LCD (59.94 Hz, 1155 lines) starts a surface at a VSYNC and takes 8.1 ms to reach row BEAM_CUT. The rows
- * below it need the end of the field, so the surface goes out as soon as the rows above the cut are ready and
- * the others are drawn in the meantime. Any doubt about the time left means a complete frame instead. */
+ * The LCD (59.94 Hz, 1155 lines) starts a surface at a VSYNC and takes 15.6 ms to its last row. The receiver decodes a field in 8
+ * strips. So the surface goes out with the rows of the first one, and each strip after it is drawn before the scan reaches it.
+ * Any doubt about the time left means a complete frame instead. beam_pace() sets how far the LCD runs ahead of the field. */
 #ifndef N3_BEAM_H
 #define N3_BEAM_H
 #include <stdint.h>
 
-#define BEAM_CUT 560
+#define BEAM_LINES 30               /* of the field in a strip */
 #define BEAM_PERIOD_US 16683u
-#define BEAM_SCAN_TO_CUT_US 8088u   /* BEAM_CUT of 1155 lines */
-#define BEAM_SCAN_RESERVE_US 1800u  /* drawing the lower rows takes 1.2 ms and starts before the deadline */
+#define BEAM_LAST_US 13049u         /* from the VSYNC until the last strip must be there: the scan of its first row, 945, less 0.6 ms */
 #define BEAM_LATCH_US 1250u         /* a push closer to the VSYNC can miss it (seen from 1.1 ms) */
-#define BEAM_JITTER_US 2000u        /* between two fields of a steady signal: up to 1.9 ms on two antennas */
-#define BEAM_READY_FLOOR_US 2000u   /* end of the field until it is decoded, measured 2.1 ms */
-#define BEAM_DRAW_FLOOR_US 2200u    /* the lower rows, measured 1.2 ms, seldom 2.7 */
+#define BEAM_JITTER_US 5000u        /* between two fields of a steady signal. Less than that beam_pace() makes room for */
+#define BEAM_READY_US 2200u         /* end of the field until the last strip is decoded and its first rows drawn */
+#define BEAM_CHUNK_US 200u          /* the scan follows the drawing: only the first rows of a strip are in a hurry */
 #define BEAM_HOLD_US 1000000u       /* after a field that came late */
 #define BEAM_AGAIN 60u              /* fields since Beam ran in which it may begin again without waiting for the queue */
 enum { BEAM_HEALTHY = 10,           /* steady fields before the first try */
@@ -29,7 +28,6 @@ typedef enum { BEAM_GO, BEAM_WAIT, BEAM_PHASE, BEAM_MARGIN, BEAM_QUEUE, BEAM_LAT
 typedef struct {
     uint32_t gen, healthy;                  /* last complete field, steady fields up to it */
     uint64_t end, hold_until;               /* the field's last samples */
-    uint64_t ready_peak, draw_peak;         /* slowly falling maxima */
     uint32_t decided, sent, resume, good_gen, good;
     uint32_t blocked_gen, skip_gen, blocked, need;
     int replace;                            /* see beam_decide */
@@ -41,11 +39,46 @@ typedef struct {
     uint64_t early_sum, margin_min;
 } beam_state;
 
-static uint64_t beam_peak(uint64_t old, uint64_t seen, uint64_t floor)
+/* When the scan reaches a row, us after the VSYNC. */
+static uint32_t beam_scan_us(int row) { return (uint32_t)row * 14444u / 1000u; }
+
+/* How far the LCD may run ahead of the field: as far as the slack allows. slack: once per field, the least time left before its
+ * VSYNC at the push or before the scan at any strip, us, below 0 when it was too late. Little slack in one second: the LCD goes
+ * later at once. Much slack for a while: earlier again. An earlier step soon taken back doubles the wait before the next one,
+ * so a camera or a signal with uneven fields keeps the time it needs. */
+#define BEAM_SLACK_LOW_US 300
+#define BEAM_SLACK_AIM_US 1300
+#define BEAM_SLACK_HIGH_US 2300
+#define BEAM_STEP_MAX_US 2000
+enum { BEAM_REST_S = 6, BEAM_WAIT_S = 20, BEAM_WAIT_MAX_S = 600, BEAM_TAKEN_BACK_S = 60 }; /* a step takes up to 4 s */
+typedef struct { int least, quiet_least; uint32_t fields, seconds, quiet, wait, rest, earlier_at; } beam_pacer;
+
+/* Returns the us by which the LCD should go later (above 0) or earlier now, mostly 0. */
+static int beam_pace(beam_pacer *p, int slack)
 {
-    uint64_t v = old - old / 24u;
-    if (v < seen) v = seen;
-    return v < floor ? floor : v;
+    if (!p->fields || slack < p->least) p->least = slack;
+    if (++p->fields < 60u) return 0;
+    const int least = p->least;
+    p->fields = 0;
+    p->seconds++;
+    if (!p->wait) p->wait = BEAM_WAIT_S;
+    if (p->rest) { p->rest--; p->quiet = 0; return 0; } /* the last step is still under way */
+    if (least < BEAM_SLACK_LOW_US) {
+        if (p->earlier_at && p->seconds - p->earlier_at <= BEAM_TAKEN_BACK_S && p->wait < BEAM_WAIT_MAX_S) p->wait *= 2u;
+        p->earlier_at = 0;
+        p->quiet = 0;
+        p->rest = BEAM_REST_S;
+        const int later = BEAM_SLACK_AIM_US - least;
+        return later > BEAM_STEP_MAX_US ? BEAM_STEP_MAX_US : later;
+    }
+    if (least < BEAM_SLACK_HIGH_US) { p->quiet = 0; return 0; }
+    if (!p->quiet || least < p->quiet_least) p->quiet_least = least;
+    if (++p->quiet < p->wait) return 0;
+    p->quiet = 0;
+    p->rest = BEAM_REST_S;
+    p->earlier_at = p->seconds;
+    const int earlier = p->quiet_least - BEAM_SLACK_AIM_US;
+    return -(earlier > BEAM_STEP_MAX_US ? BEAM_STEP_MAX_US : earlier);
 }
 
 /* Every complete field. steady: NTSC fields; good: its sync pulses came on time; end: its last samples; seen: when it was
@@ -56,12 +89,13 @@ static void beam_field(beam_state *b, uint32_t gen, int steady, int good, uint64
     const uint64_t step = end - b->end;
     const int forgiven = !good && !b->poor && b->healthy >= BEAM_HEALTHY;
     b->poor = !good;
-    if (!steady || !(good || forgiven) || !b->end || gen != b->gen + 1u || seen < end ||
-        step < BEAM_PERIOD_US - BEAM_JITTER_US || step > BEAM_PERIOD_US + BEAM_JITTER_US) b->healthy = 0;
+    /* The display thread was held up and never drew one field. The receiver went on in step: no reason to count again. */
+    const uint32_t n = b->healthy >= BEAM_HEALTHY && gen == b->gen + 2u ? 2u : 1u;
+    if (!steady || !(good || forgiven) || !b->end || gen != b->gen + n || seen < end ||
+        step < n * BEAM_PERIOD_US - BEAM_JITTER_US || step > n * BEAM_PERIOD_US + BEAM_JITTER_US) b->healthy = 0;
     else if (b->healthy < BEAM_HEALTHY) b->healthy++;
     b->gen = gen;
     b->end = end;
-    if (steady && good && seen >= end) b->ready_peak = beam_peak(b->ready_peak, seen - end, BEAM_READY_FLOOR_US);
 }
 
 /* 1 if the field being decoded may go early. locked: the sync of the last complete field was good. */
@@ -73,13 +107,12 @@ static beam_reason beam_time(const beam_state *b, uint32_t gen, uint64_t now, ui
     *deadline = 0;
     if (now < b->hold_until || b->healthy < BEAM_HEALTHY || gen != b->gen + 1u) return BEAM_WAIT;
     if (!vs || now < vs || now - vs >= BEAM_PERIOD_US - BEAM_LATCH_US) return BEAM_PHASE;
-    const uint64_t ready = b->end + BEAM_PERIOD_US + b->ready_peak;
-    const uint64_t draw = b->draw_peak > BEAM_DRAW_FLOOR_US ? b->draw_peak : BEAM_DRAW_FLOOR_US;
-    *deadline = vs + BEAM_PERIOD_US + BEAM_SCAN_TO_CUT_US - BEAM_SCAN_RESERVE_US;
-    return (ready > now ? ready : now) + draw <= *deadline ? BEAM_GO : BEAM_MARGIN;
+    const uint64_t ready = b->end + BEAM_PERIOD_US + BEAM_READY_US;
+    *deadline = vs + BEAM_PERIOD_US + BEAM_LAST_US;
+    return (ready > now ? ready : now) <= *deadline ? BEAM_GO : BEAM_MARGIN;
 }
 
-/* Once per field, with the rows above the cut drawn. queue_free: VIDEO0 holds only the frame on the LCD.
+/* Once per field, with the rows of its first strip drawn. queue_free: VIDEO0 holds only the frame on the LCD.
  *
  * replace: now and then the display takes a surface one refresh late. When two are ready VIDEO0 shows the newer one and
  * gives both others back, so this field may go out early all the same and takes the late one's place. If the next decision
@@ -142,11 +175,10 @@ static int beam_skip(beam_state *b, uint32_t gen)
     return 1;
 }
 
-/* The field sent early at `sent`: its lower rows were drawn from begin to finish, or not at all (drawn 0). */
-static void beam_done(beam_state *b, uint64_t sent, uint64_t begin, uint64_t finish, uint64_t deadline, int drawn)
+/* The field sent early at `sent`: its last rows were drawn at `finish`, or not at all (drawn 0). */
+static void beam_done(beam_state *b, uint64_t sent, uint64_t finish, uint64_t deadline, int drawn)
 {
     if (drawn) {
-        b->draw_peak = beam_peak(b->draw_peak, finish - begin, BEAM_DRAW_FLOOR_US);
         const uint64_t margin = finish < deadline ? deadline - finish : 0;
         if (!b->fields || margin < b->margin_min) b->margin_min = margin;
         b->early_sum += finish - sent;

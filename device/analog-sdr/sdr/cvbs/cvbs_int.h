@@ -46,6 +46,8 @@ typedef struct {
     int     ok;                      /* 0 = in a hole / not available */
     int     dead;                    /* not ok because it was received, but holds no signal */
     int     bbad;                    /* lone burst outlier (cvbs_line_chroma_ref): chroma muted, out of the comb */
+    int   beat0, beat1;              /* pixels [beat0, beat1) broken by a DC jump of the receiver, none: equal */
+    int   stray;                     /* phase jumps outside [beat0, beat1) */
     int   nclk, nin;               /* FM clicks removed / input samples (noise telemetry) */
     float nzy;                     /* weak_adapt / chroma_smooth: mean |px - pedestal| on the porch after the burst */
 } cvbs_aline_t;
@@ -90,6 +92,8 @@ struct cvbs {
 
     /* levels (codes, polarity applied) */
     float   tip, blank, sync_h;     /* slow averages: slicing, clip limits, telemetry */
+    int     cut_run;                 /* lines since the last sync pulse, all kept by their back porch */
+    float   shift_at; int shift_run; /* lines in a row at one level far from `blank`, and that level */
     float   black, black_at[NAL];   /* picture black: follows the level drift along a field, one value per line */
     float   depth, depth_f;         /* picture contrast: sync depth averaged over fields / used for this field */
     float   ae_black, ae_gain;      /* OpenGoggles 32-bin p2/p98 auto-level black offset & gain */
@@ -138,6 +142,7 @@ struct cvbs {
     uint8_t  gamma_lut[256];             /* HYBRID native rows: Y' = lut[Y] */
     /* weak-signal experiments (cfg.weak_adapt, cfg.chroma_smooth); untouched while both are 0 */
     int      wa, cs;                     /* sub-rules in use (WA_*, CS_*), 0 = off */
+    float    stray;                      /* phase jumps a line outside the broken stretches, running mean */
     float    nz, nz_f;                   /* picture noise, porch mean |deviation| in codes: running / fixed per field */
     int64_t  cs_lam;                     /* chroma_smooth: line held in cs_last, INT64_MIN = none */
     uint8_t  cs_last[CVBS_YUV_ROW];      /* ... that row before smoothing (the last row of the previous strip) */
@@ -163,6 +168,7 @@ struct cvbs {
     int previous_h_edges;
     int64_t trusted_fit_line;
     uint32_t clock_anchor_count, blanking_corrections;
+    double carry;                    /* line period of the camera before cvbs_restart, until there is a grid again; 0: none */
     int stable_clock_used, blanking_votes, blanking_strong_votes;
     int32_t blanking_phase_ns, blanking_delta_ns;
     cvbs_stats_t st;
@@ -181,6 +187,7 @@ void   cvbs_grid_add(cvbs_t *d, int64_t lam, double t);
 void   cvbs_grid_fit(cvbs_t *d);
 void   cvbs_coast_blanking(cvbs_t *d, const cvbs_view_t *v, int first, int end);
 int    cvbs_grid_resume(cvbs_t *d, float *errors, int n, int tried);
+int    cvbs_porch(const cvbs_t *d, const cvbs_view_t *v, double pred, float *blank, float *x);
 int    cvbs_measure(const cvbs_t *d, const cvbs_view_t *v, double pred, double win, double *edge, float *tip, float *blank,
                     float *x);   /* x: LRAW scratch */
 void   cvbs_vsync_check(cvbs_t *d, const cvbs_view_t *v);
@@ -191,6 +198,7 @@ int    cvbs_vsync_at_level(cvbs_t *d, const cvbs_view_t *v, int64_t lam0,
 int    cvbs_vsync(cvbs_t *d, const cvbs_view_t *v, int64_t lam0, int jlo, int jhi, int jexp, int coast, int64_t *lam0_new, int *par);
 enum { CVBS_ACQUIRE_FAILED, CVBS_ACQUIRE_PENDING, CVBS_ACQUIRE_LOCKED };
 int    cvbs_acquire(cvbs_t *d, const cvbs_view_t *v, int probe);
+int    cvbs_carry_on(cvbs_t *d, const cvbs_view_t *v);
 void   cvbs_set_std(cvbs_t *d, const cvbs_std_t *s);
 
 /* cvbs_line.c */
@@ -204,6 +212,11 @@ void   cvbs_line_render(const cvbs_t *d, int64_t lam, const cvbs_rowc_t *rc, cvb
 int    cvbs_despike_line(const cvbs_t *d, int64_t lam, float blank, int color, const float *s, const float *u,
                          const float *w, cvbs_scr_t *sc, float *out);
 void   cvbs_sharpen_chunk_f32(const float *y, float *Y, float thr, float k, float pmax);   /* test hook */
+
+/* More stray jumps a line than this are noise, and its clicks look like broken stretches: the repair rests. A DC jump alone
+ * leaves up to 1.6 (it can break a line in two places), noise 2.3 and more at 12 dB, 8 (the cap) at 10 dB and below. */
+#define BEAT_NOISE 2.0f
+#define BEAT_MAX 260                 /* samples: a longer broken stretch is a weak signal, not a DC jump */
 
 /* Despiker (cfg.despike), thresholds as fractions of the picture span (blank .. white). */
 #define DSP_MIN   0.14f              /* both notched line differences at least this large (~31 Y codes) ... */

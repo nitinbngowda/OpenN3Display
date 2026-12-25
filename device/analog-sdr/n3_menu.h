@@ -238,8 +238,16 @@ static menu_action menu_back(n3_menu *m)
 
 static int menu_low_latency_locked(const n3_menu *m, int kind)
 {
-    return m->low_latency && (kind == SET_STATUS_LINE || kind == SET_DECODER ||
-                              kind == SET_CHROMA_SMOOTH || kind == SET_DESPIKE);
+    return (m->low_latency && (kind == SET_STATUS_LINE || kind == SET_DECODER ||
+                               kind == SET_CHROMA_SMOOTH || kind == SET_DESPIKE)) ||
+           (m->low_latency == LOW_LATENCY_ULTRA && kind == SET_ANTENNA);
+}
+
+/* Ultra always runs on Dual: a change of antenna holds the picture for about 60 ms, and Auto makes one just when the signal is
+ * bad. The setting stays for the other modes. Quad needs no change, the receiver runs it as Dual. */
+static int menu_antenna(const n3_menu *m, int setting)
+{
+    return m->low_latency == LOW_LATENCY_ULTRA && setting != ANT_QUAD ? ANT_DUAL : setting;
 }
 
 /* Low Latency Mode runs Quad as Dual (s2_sdr_daemon_n3.c). The setting stays, so Quad is back when the mode ends, and OK

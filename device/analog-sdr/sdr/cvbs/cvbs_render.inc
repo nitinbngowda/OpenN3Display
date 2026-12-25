@@ -100,6 +100,8 @@ RATTR static void RNAME(const cvbs_t *d, int64_t lam, const cvbs_rowc_t *rc, cvb
     const float *line = a->px;
     if (d->cfg.despike && up && dn && sc && cvbs_despike_line(d, lam, rc->blank, color, a->px, up->px, dn->px, sc, sc->raw))
         line = sc->raw;
+    else if (a->beat1 > a->beat0 && d->stray < BEAT_NOISE && sc && mend_beat(d, a, up, dn, color, sc->raw))
+        line = sc->raw;
     /* comb (comb_): 3-line, 2-line or 1-D. Missing neighbour: an infinite mismatch. In colour, a lone burst outlier
      * (bbad: its chroma is turned) is missing too, on its own row (1-D) and as the neighbour of another. */
     const int cbad = color && a->bbad;

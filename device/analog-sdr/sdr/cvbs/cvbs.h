@@ -20,8 +20,7 @@
 #define CVBS_W      640
 #define CVBS_H_MAX  288
 #define CVBS_STRIPS 4                 /* default strips per field */
-#define CVBS_STRIPS_LOW 6             /* NTSC in Low Latency Mode: 64 64 32 32 24 24, a shorter wait after the last line */
-#define CVBS_STRIPS_MAX 8             /* cfg.n_strips range: CVBS_STRIPS .. CVBS_STRIPS_MAX */
+#define CVBS_STRIPS_MAX 8             /* cfg.n_strips range: CVBS_STRIPS .. CVBS_STRIPS_MAX. NTSC in Low Latency Mode has 8, of 30 rows */
 #define CVBS_ADJ_MAX 20               /* cfg.contrast / brightness / gamma range: -CVBS_ADJ_MAX .. +CVBS_ADJ_MAX */
 #define CVBS_SHARP_MAX 3              /* cfg.sharpness range: 0 .. CVBS_SHARP_MAX */
 #define CVBS_CFG_EXT_MAGIC 0x43564231u   /* "CVB1": cfg.ext_magic, enables the picture-tuning fields below it */
@@ -121,7 +120,8 @@ typedef struct cvbs cvbs_t;
 uint32_t cvbs_sizeof(void);
 void     cvbs_init(cvbs_t *d, const cvbs_cfg_t *cfg);
 void     cvbs_config(cvbs_t *d, const cvbs_cfg_t *cfg);
-void     cvbs_reset(cvbs_t *d);                         /* drop lock (retune, antenna, epoch restart) */
+void     cvbs_reset(cvbs_t *d);                         /* drop lock (retune, epoch restart) */
+void     cvbs_restart(cvbs_t *d);                       /* the same for another antenna: one camera, so auto_level goes on where it was */
 
 int      cvbs_has_grid(const cvbs_t *d);
 int      cvbs_field_open(const cvbs_t *d);   /* strips of a field are out and it is not closed yet: a new deint, preset

@@ -40,9 +40,9 @@ def test_decoder_config_carries_the_tuning_fields_with_the_magic() -> None:
     for field, source in (("despike", "g_despike"), ("mono_comb", "g_mono_comb"), ("contrast", "g_contrast"),
                           ("brightness", "g_brightness"), ("gamma", "g_gamma"), ("sharpness", "g_sharpness")):
         assert re.search(rf"c\.{field}\s*= .*{source}", cfg), field
-    # L4 was rejected on the bench (W3/W4): the decoder's default 4-strip grid (NTSC in Low Latency Mode: 6), 8 strips only with the
+    # L4 was rejected on the bench (W3/W4): the decoder's default 4-strip grid (NTSC in Low Latency Mode: 8), 8 strips otherwise only with the
     # exp_strips8 bench file since the parfor row-threshold fix (ANALOG_RESEARCH §40.2, tests/test_parfor_plan.py)
-    assert re.search(r"c\.n_strips\s*= g_strips8 \? CVBS_STRIPS_MAX : low_latency && g_locked_ntsc \? CVBS_STRIPS_LOW : CVBS_STRIPS;", cfg)
+    assert re.search(r"c\.n_strips\s*= g_strips8 \|\| \(low_latency && g_locked_ntsc\) \? CVBS_STRIPS_MAX : CVBS_STRIPS;", cfg)
     # The magic and the fields are set before either decoder call reads c.
     assert cfg.index("c.ext_magic") < cfg.index("cvbs_init(g_cv, &c)") < cfg.index("cvbs_config(g_cv, &c)")
 
@@ -184,14 +184,16 @@ def test_shm3_line_keeps_its_fields_and_adds_the_timing() -> None:
 
 
 def test_latency_is_field_arrival_to_push() -> None:
-    """lat_us= measures from when the field's last samples arrived at the receiver to the VIDEO0 push."""
+    """lat_us= measures from the end of the field, by the sample clock, to the VIDEO0 push."""
     commit = _function(DAEMON, "shm3_commit")
     assert "n3_lat_capture_us(cap_us, now_us())" in commit
     assert commit.index("n3_lat_capture_us(") < commit.index("sl->ts_us = t;") < commit.index("g_shm->frame_ts_us  = t;")
     worker = _function(DAEMON, "demod_worker_main")
-    # the arrival is looked up before the commit and handed to it; arr2buf_us keeps the same origin
+    # the arrival is looked up before the commit, the sample clock evens it out and the commit gets that;
+    # arr2buf_us is still measured from the arrival itself
     arr = worker.index("const u64 arr = (!late && step_need) ? bb_arrival_us(step_need) : 0ULL;")
-    assert arr < worker.index("++g_shm_seq_counter, 1, NULL, 0u, arr);") < worker.index("p_arr_us += r1 - arr;")
+    end = worker.index("const u64 field_end = n3_field_end(&field_clock, step_need, arr, g_cv_fs);")
+    assert arr < end < worker.index("++g_shm_seq_counter, 1, NULL, 0u, field_end);") < worker.index("p_arr_us += r1 - arr;")
     assert "shm3_commit(slot, 1u, freq_mhz, sig_db, ant_sel, hsync_score, sflags, hud_meta, cap_us);" in DAEMON
     assert "shm3_commit(slot, mode, freq_mhz, sig_db, ant_sel, hsync_score, 0u, 0u, 0ULL);" in DAEMON  # UI screens
     main = _function(DISP, "main")
@@ -278,11 +280,12 @@ static const char *k_ant_names[ANT_MODES] = { "AUTO", "ANT2", "ANT3", "DUAL", "Q
 static const char *k_ant_cmds[ANT_MODES] = { "set-antenna auto\n", "set-antenna ant2\n", "set-antenna ant3\n",
                                              "set-antenna dual\n", "set-antenna quad\n" };
 static int dvr_mode;
+typedef struct { int low_latency; } n3_menu;
 typedef struct {
     int band_idx, ch_idx, std_mode, fast_bw, preset, auto_level, ant_mode, vsign_pos, aspect_16_9, show_osd;
     int saturation, brightness, contrast, gamma, sharpness, despike, mono_comb;
     int chroma_smooth, weak_adapt, rf_bw;
-    struct { int low_latency; } menu;
+    n3_menu menu;
     const char *cmd_path;
 } input_ctl_t;
 static char sent[4096];
@@ -432,6 +435,14 @@ int main(void)
         load_and_apply_analog_conf(&back, 0, 0);
         CHECK(back.menu.low_latency == mode && strstr(sent, mode ? "set-low-latency 1\n" : "set-low-latency 0\n"));
     }
+    /* Ultra runs on Dual, and the antenna that was chosen stays for the other modes. */
+    ic = fresh();
+    ic.menu.low_latency = LOW_LATENCY_ULTRA;
+    save_analog_conf(&ic);
+    back = fresh();
+    back.ant_mode = 1;
+    load_and_apply_analog_conf(&back, 0, 0);
+    CHECK(back.ant_mode == 1 && strstr(sent, "set-antenna dual\n") && !strstr(sent, "set-antenna ant2\n"));
     ic = fresh();
     put("conf_v=3\nlow_latency=9\n");
     load_and_apply_analog_conf(&ic, 0, 0);
@@ -485,7 +496,7 @@ def conf_harness(tmp_path_factory: pytest.TempPathFactory) -> Path:
                                 for n in ("MENU_DESPIKE_DEFAULT", "MENU_MONO_COMB_DEFAULT", "MENU_CHROMA_SMOOTH_DEFAULT",
                                           "MENU_WEAK_ADAPT_DEFAULT", "MENU_RF_BW_DEFAULT"))
     defines += "\n" + re.search(r"^enum \{ LOW_LATENCY_OFF.*$", MENU, re.M)[0]
-    functions = "\n\n".join(_function(DISP, n) for n in (
+    functions = _function(MENU, "menu_antenna") + "\n\n" + "\n\n".join(_function(DISP, n) for n in (
         "picture_adj_load", "picture_adj_step", "picture_adj_text", "send_picture_tuning", "save_analog_conf",
         "load_and_apply_analog_conf"))
     work = tmp_path_factory.mktemp("conf")

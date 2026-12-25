@@ -1264,6 +1264,21 @@ The eight captures of §27.9 through the decoder, bright patch, rows 56-59 again
 
 Scripts and captures: `build/bench/dcq/` (`dctrack.py`, `step.py`, `fixsim*.py`, `proto*.py`, `ctest.py`, `stepseg.py`, `replay_dcf.c`, `iq/`, and `live/` for the goggles test: `home.sh`, `run4.sh`, `fm.py`, `dec.c`, `dec_log.c`, `lev.c`), not in git.
 
+### 27.12 Short lines that were left (2026-12-24)
+
+A few short light or dark pieces of line were still there, in Standard and Ultra. They are already in the received samples: spikes in a row,
+about 3 us long, in step with the 1 ms clock of 27.1. `[ASSUMPTION]` The offset jump of 27.6, with the carrier turning against it; no I/Q was taken.
+The spike repair handled single spikes only, and one past +-127 comes out with the other sign, so the mean of the stretch is wrong too.
+
+The decoder now finds such a stretch (four jumps or more, up to 260 samples) and draws it from the lines above and below, as the
+streak filter does. A longer one counts as weak signal and stays.
+
+- `[LIVE]` Strong ones, per minute, one session with all versions: Ultra 766 to 32, Standard 838 to 88.
+- `[MODEL]` Jump of 0.9 and 1.2 of the carrier, NTSC and PAL: 40 to 56 pieces a field before, 4 or fewer now (`test_dc_lines`).
+- In noise, clicks look like such stretches. Above two stray jumps a line (running mean) the repair rests. A DC jump alone leaves up to 1.6,
+  noise 2.3 and more at 12 dB, and the cap of 8 at 10 dB and below. `[MODEL]` Below that limit the numbers above stay the same.
+- Not tested on the goggles: PAL, and the limit for noise.
+
 ## 28. Two antennas in one format (2026-12-15)
 
 Tested on the goggles with a temporary hook on 15-16 December. The shipped radio hooks are unchanged.
@@ -2542,7 +2557,7 @@ Branch `feat/analog-latency-cpu-opt` (from v0.6.3). No VTX was connected: everyt
 | FM discriminator step 5: no carried dependency for tiles without a blanked sample (`n3_iq_lut_hold`) | on (output byte-identical) | — |
 | `parfor_dispatch`: three threads from 24 rows on (was 45) | on (output byte-identical) | — |
 | Decode thread and parfor helpers on Cores 1-2 (`0x6u`), parfor in two | off | `exp_dec_cores12` |
-| 8 decoder strips per field | off | `exp_strips8` |
+| 8 decoder strips per field | off (since 2026-12-24 on for NTSC in Low Latency Mode) | `exp_strips8` |
 | Pre-staging split over three cores | off | `exp_prestage_par` |
 
 ### 40.1 QUAD4R I/Q path: Core 0 contention, the hand-over chunk and the LUT step
@@ -2556,7 +2571,7 @@ Branch `feat/analog-latency-cpu-opt` (from v0.6.3). No VTX was connected: everyt
 
 - **The bug.** `parfor_dispatch` woke two helpers only for `rows >= 45` and one for 24-44 rows. NTSC with 8 strips gives 240 / 8 = **30 rows** a strip, PAL 288 / 8 = 36, and 6 strips give 40 (NTSC). Each per-strip parfor stage of the W3/W4 runs therefore ran on two threads, not three. The bench measured `dec_us` ~13 ms against 8.4 ms with 4 strips (§36.3), a ratio of **1.55**. Two threads instead of three on the parallel stages predict up to 1.5. §36.4 put the loss down to per-strip overhead, but this threshold explains most of it.
 - **Fix.** The helper count and the slices now come from `sdr/n3_parfor_plan.h`: below `N3_PARFOR_MIN_ROWS = 24` the caller runs alone, and from 24 rows (8 a slice) every core of the decode mask gets a slice: three threads on `7u`, two on `6u`. The slice edges are v0.6.3's (caller `[0, n/3)`, helpers `[n/3, 2n/3)` and `[2n/3, n)`; two-way `[0, n/2)` and `[n/2, n)`). The decoder gives the same bytes for any split (`test_cvbs_quality.c`, `parfor_reversed` / `parfor_tiny`), so the default 4-strip output does not change: 60- and 72-row strips already had two helpers. `[perf]` has a new field `par3=`, the parfor calls that ran on three threads (cumulative, like `par=`).
-- **8 strips stay opt-in (`exp_strips8`).** 8 strips are not byte-identical to 4: the H grid is refitted after every strip, so line positions move by a fraction of a sample (`test_cvbs.c` `test_strips`: within Y mean 0.1, max 6). They also have not been benched since the fix. `c.n_strips = g_strips8 ? CVBS_STRIPS_MAX : CVBS_STRIPS`. The golden hashes (`test_cvbs_quality.c`, 4 strips) are unchanged.
+- **8 strips stay opt-in (`exp_strips8`).** Since 2026-12-24 they are the default for NTSC in Low Latency Mode, see [ANALOG_LCD_TIMING.md](ANALOG_LCD_TIMING.md); this still holds elsewhere. 8 strips are not byte-identical to 4: the H grid is refitted after every strip, so line positions move by a fraction of a sample (`test_cvbs.c` `test_strips`: within Y mean 0.1, max 6). They also have not been benched since the fix. `c.n_strips = g_strips8 ? CVBS_STRIPS_MAX : CVBS_STRIPS`. The golden hashes (`test_cvbs_quality.c`, 4 strips) are unchanged.
 - **Tests [offline].** `tests/test_parfor_plan.py` compiles `par_helper_loop` and `parfor_dispatch` verbatim on host pthreads (futex replaced by a yield loop) for every row count 0-1080, on both masks. Every row runs exactly once. Row counts 23 / 24 / 30 / 36 / 44 / 45 / 72 run on 1 / 3 / 3 / 3 / 3 / 3 / 3 threads with `7u`, and on 1 / 2 / 2 / 2 / 2 / 2 / 2 with `6u`. Both helpers take the decode mask.
 
 ### 40.3 Pre-staging on three cores (`exp_prestage_par`, `n3_analog_disp.c`)

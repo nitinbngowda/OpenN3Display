@@ -13,7 +13,7 @@
 /* Always evaluated (side effects inside), also under -DNDEBUG. */
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "%s:%d: CHECK(%s) failed\n", __FILE__, __LINE__, #c); exit(1); } } while (0)
 
-/* Field n ends 11.5 ms after a VSYNC, is decoded 2.1 ms later, and its upper rows are ready 3.1 ms before its end. */
+/* Field n ends 11.5 ms after a VSYNC, is decoded 2.1 ms later, and its first strip was sent 3.1 ms before its end. */
 #define T0 100000000ull
 static uint64_t vsync_at(uint32_t n) { return T0 + n * 16683ull; }
 static uint64_t field_end(uint32_t n) { return vsync_at(n) + 11500; }
@@ -27,9 +27,9 @@ static beam_reason step(beam_state *b, uint32_t n, uint64_t vs, int queue_free)
     const uint64_t now = field_end(n) - 3100;
     const beam_reason r = beam_decide(b, n, now, vs, queue_free, &deadline);
     if (r == BEAM_GO) {
-        CHECK(deadline > field_end(n) + 2100 && deadline < vs + 16683 + 8088);
+        CHECK(deadline > field_end(n) + 2100 && deadline == vs + 16683 + BEAM_LAST_US);
         beam_sent(b, n);
-        beam_done(b, now, field_end(n) + 2100, field_end(n) + 3300, deadline, 1);
+        beam_done(b, now, field_end(n) + 3300, deadline, 1);
     }
     complete(b, n);
     return r;
@@ -56,7 +56,7 @@ static void test_entry(void)
     CHECK(!b.fields && !b.count[BEAM_WAIT] && step(&b, n, vsync_at(n), 1) == BEAM_GO);
 }
 
-/* The samples of two antennas come in 1 ms steps: fields 14.8 and 18.6 ms apart keep Beam, 14.2 ms does not. */
+/* The samples of two antennas come in 1 ms steps: fields 14.8 and 18.6 ms apart keep Beam, 11.5 ms does not. */
 static void test_arrival(void)
 {
     beam_state b;
@@ -66,11 +66,11 @@ static void test_arrival(void)
         uint64_t deadline;
         CHECK(beam_decide(&b, n, end - 3100, vsync_at(n), 1, &deadline) == BEAM_GO && deadline > end + 2100 + 1200);
         beam_sent(&b, n);
-        beam_done(&b, end - 3100, end + 2100, end + 3300, deadline, 1);
+        beam_done(&b, end - 3100, end + 3300, deadline, 1);
         beam_field(&b, n, 1, 1, end, end + 2100);
     }
     CHECK(!b.count[BEAM_LATE]);
-    beam_field(&b, n, 1, 1, b.end + 14200, b.end + 14200 + 2100);
+    beam_field(&b, n, 1, 1, b.end + 11500, b.end + 11500 + 2100);
     CHECK(step(&b, n + 1, vsync_at(n + 1), 1) == BEAM_WAIT);
 }
 
@@ -90,24 +90,26 @@ static void test_fallback(void)
     for (int i = 1; i < BEAM_STABLE; i++, n++) CHECK(step(&b, n, vsync_at(n), 1) == BEAM_WAIT);
     CHECK(step(&b, n, vsync_at(n), 1) == BEAM_GO);
 
-    n = started(&b);                                             /* late in the refresh, and decoding got slower */
-    b.ready_peak = 2600;
-    CHECK(step(&b, n, vsync_at(n) - 7000, 1) == BEAM_MARGIN);
+    uint64_t deadline;                                           /* the last strip would come after the scan */
+    n = started(&b);
+    CHECK(beam_decide(&b, n, field_end(n) - 10000, field_end(n) - 27532, 1, &deadline) == BEAM_PHASE);
+    n = started(&b);
+    CHECK(beam_decide(&b, n, field_end(n) + 14000, field_end(n) - 1000, 1, &deadline) == BEAM_GO);
+    n = started(&b);
+    CHECK(beam_decide(&b, n, field_end(n) + 14800, field_end(n) - 16683 + 1500, 1, &deadline) != BEAM_GO);
+    n = started(&b);
+    CHECK(beam_decide(&b, n, field_end(n) - 12500, field_end(n) - 27600, 1, &deadline) == BEAM_MARGIN && b.trouble == 1);
     n = started(&b);                                             /* a push this late can miss its VSYNC */
     CHECK(step(&b, n, field_end(n) - 3100 - (BEAM_PERIOD_US - BEAM_LATCH_US), 1) == BEAM_PHASE);
-    n = started(&b);                                             /* drawing got slow */
-    b.draw_peak = 20000;
-    CHECK(step(&b, n, vsync_at(n), 1) == BEAM_MARGIN && b.trouble == 1);
-    CHECK(step(&b, n + 1, vsync_at(n + 1), 1) != BEAM_GO && b.trouble == 1);   /* once per fallback */
+    CHECK(b.trouble == 1 && step(&b, n + 1, vsync_at(n + 1), 1) != BEAM_GO && b.trouble == 1);   /* once per fallback */
 
     /* A field that never came, and one drawn too late: a second of complete frames. */
     for (int drawn = 0; drawn < 2; drawn++) {
-        uint64_t deadline;
         n = started(&b);
         const uint64_t now = field_end(n) - 3100;
         CHECK(beam_decide(&b, n, now, vsync_at(n), 1, &deadline) == BEAM_GO);
         beam_sent(&b, n);
-        beam_done(&b, now, deadline - 10, deadline + 1000, deadline, drawn);
+        beam_done(&b, now, deadline + 1000, deadline, drawn);
         CHECK(b.count[BEAM_LATE] == 1 && b.trouble == 1);
         complete(&b, n);
         uint32_t k = n + 1;
@@ -115,14 +117,21 @@ static void test_fallback(void)
         CHECK(k - n >= 60);
     }
 
-    /* A weak field, a missing one, and one that came at another time each start the clock again. */
+    /* A weak field, one that came at another time, and two missing ones each start the clock again. One missing field
+     * does not, unless the next one is out of step. */
     for (int kind = 0; kind < 3; kind++) {
         n = started(&b);
         if (kind == 0) beam_field(&b, n, 0, 1, field_end(n), field_end(n) + 2100);
-        if (kind == 2) beam_field(&b, n, 1, 1, field_end(n) + 2100, field_end(n) + 4200);
+        if (kind == 2) beam_field(&b, n, 1, 1, field_end(n) + 5100, field_end(n) + 7200);
         CHECK(step(&b, n + 1, vsync_at(n + 1), 1) == BEAM_WAIT);
-        CHECK(b.healthy <= 1);
+        CHECK(kind == 1 ? b.healthy == BEAM_HEALTHY : b.healthy <= 1);
     }
+    n = started(&b);
+    beam_field(&b, n + 1, 1, 1, field_end(n + 1) + 5100, field_end(n + 1) + 7200);
+    CHECK(!b.healthy);
+    n = started(&b);
+    complete(&b, n + 2);
+    CHECK(!b.healthy);
 }
 
 /* The receiver starts again and counts its fields from 1: a pause of its last run does not hold for the new one. */
@@ -197,8 +206,9 @@ static void test_replace(void)
 /* A sudden change of light: `poor` fields from number 100 on with few sync pulses on time, their ends as punctual as
  * ever. VIDEO0 as seen on the goggles: at a VSYNC it takes the newest surface that came 1.1 ms before, and gives every
  * older one back. Ultra's phase: a field ends 1.7 ms before a VSYNC, complete frames are pushed 1.15 ms after its end.
+ * missed: fields from number 100 on that the display thread, held up, never drew.
  * Returns the refreshes in 2 s that showed something older than Beam shows. *lost: fields never shown. */
-static int light_step(int poor, int replace, int *lost, int *pause)
+static int light_step(int missed, int poor, int replace, int *lost, int *pause)
 {
     beam_state b;
     memset(&b, 0, sizeof b);
@@ -207,6 +217,7 @@ static int light_step(int poor, int replace, int *lost, int *pause)
     int held = 0, late = 0;
     *lost = *pause = 0;
     for (uint32_t n = 1; n < 220; n++) {
+        if (n >= 100 && n < 100u + (uint32_t)missed) { ++*pause; late++; continue; }
         const uint64_t end = T0 + n * 16683ull, vs = end + 1700, now = end - 3100;
         const int locked = !(n > 100 && n <= 100u + (uint32_t)poor);          /* of the field before this one */
         const int good = !(n >= 100 && n < 100u + (uint32_t)poor);
@@ -216,7 +227,7 @@ static int light_step(int poor, int replace, int *lost, int *pause)
         if (early) {
             queue[held++] = n;
             beam_sent(&b, n);
-            beam_done(&b, now, end + 1150, end + 1250, deadline, 1);
+            beam_done(&b, now, end + 1250, deadline, 1);
         }
         beam_field(&b, n, 1, good, end, end + 1150);
         if (n > 40 && !early) ++*pause;
@@ -237,14 +248,18 @@ static int light_step(int poor, int replace, int *lost, int *pause)
 static void test_light(void)
 {
     int lost, pause;
-    CHECK(light_step(0, 1, &lost, &pause) == 0 && !lost && !pause);
-    CHECK(light_step(1, 1, &lost, &pause) == 0 && !lost && !pause);            /* was 20 fields, 0.33 s */
-    const int three = light_step(3, 1, &lost, &pause);
+    CHECK(light_step(0, 0, 1, &lost, &pause) == 0 && !lost && !pause);
+    CHECK(light_step(0, 1, 1, &lost, &pause) == 0 && !lost && !pause);            /* was 20 fields, 0.33 s */
+    const int three = light_step(0, 3, 1, &lost, &pause);
     printf("light step, 3 poor fields: %d refreshes late, %d fields paused, %d not shown\n", three, pause, lost);
     CHECK(three <= 15 && lost == 1);
-    const int without = light_step(3, 0, &lost, &pause);                       /* no_beam_replace: waits for the queue */
+    const int without = light_step(0, 3, 0, &lost, &pause);                       /* no_beam_replace: waits for the queue */
     printf("  without replace: %d late, %d paused, %d not shown\n", without, pause, lost);
     CHECK(without == three + BEAM_SKIP_FIRST && lost == 1);
+
+    const int one = light_step(1, 0, 1, &lost, &pause);
+    printf("one field never drawn: %d refreshes late, %d fields paused\n", one, pause);
+    CHECK(one <= 4 && pause <= 4);                                             /* was 14 */
 
     /* Two poor fields in a row end Beam, and so does one before it has settled. */
     beam_state b;
@@ -255,7 +270,7 @@ static void test_light(void)
     CHECK(!b.healthy && !beam_sync(&b, 0) && step(&b, n + 2, vsync_at(n + 2), 1) == BEAM_WAIT);
     /* A poor field that also ends at another time is no field to count on. */
     n = started(&b);
-    beam_field(&b, n, 1, 0, field_end(n) + 2100, field_end(n) + 4200);
+    beam_field(&b, n, 1, 0, field_end(n) + 5100, field_end(n) + 7200);
     CHECK(!b.healthy && !beam_sync(&b, 0));
     /* The queue stays busy: one try, then complete frames as before. */
     n = started(&b);
@@ -264,6 +279,59 @@ static void test_light(void)
     int go = 0;
     for (uint32_t k = n + 1; k < n + 50; k++) go += step(&b, k, vsync_at(k), 0) == BEAM_GO;
     CHECK(go == 1);
+}
+
+/* beam_pace(). The slack is what the LCD's place leaves (lead: us, more is earlier), less what each field comes late. */
+typedef struct { int lead, most, steps, late; } paced;
+static paced pace_run(beam_pacer *p, int lead, int seconds, int jitter, double drift)
+{
+    paced r = { lead, lead, 0, 0 };
+    double at = lead;
+    for (int i = 0; i < seconds * 60; i++) {
+        at += drift / 3600.0;                                    /* us a minute by which the camera slows the fields */
+        const int slack = 3500 - (int)at - (jitter && i % 97 == 0 ? jitter : 0);
+        const int us = beam_pace(p, slack);
+        CHECK(abs(us) <= BEAM_STEP_MAX_US);
+        if (us) { r.steps++; at -= us; }
+        r.late += slack < 0;
+        if ((int)at > r.most) r.most = (int)at;
+    }
+    r.lead = (int)at;
+    return r;
+}
+
+static void test_pace(void)
+{
+    beam_pacer p = {0};
+    paced r = pace_run(&p, 0, 60, 0, 0);                         /* even fields: earlier until 1.3 to 2.3 ms are left, and no more */
+    CHECK(r.steps == 1 && r.lead == 2000 && !r.late);
+    r = pace_run(&p, r.lead, 1800, 0, 0);
+    CHECK(!r.steps && !r.late);
+
+    r = pace_run(&p, r.lead, 120, 2500, 0);                      /* a camera with uneven fields: later within a second or so */
+    CHECK(r.steps >= 1 && r.steps <= 3 && r.lead <= 700 && r.late <= 5);
+    r = pace_run(&p, r.lead, 1800, 2500, 0);
+    CHECK(!r.steps && !r.late);
+    r = pace_run(&p, r.lead, 700, 0, 0);                         /* and even again */
+    CHECK(r.lead >= 1200 && !r.late);
+
+    p = (beam_pacer){0};                                         /* a drift of 0.42 ms a minute, as measured, either way */
+    r = pace_run(&p, 1500, 1800, 0, 420);
+    printf("pace, 30 min of drift: %d steps, %d late\n", r.steps, r.late);
+    CHECK(r.steps <= 14 && !r.late);
+    p = (beam_pacer){0};
+    r = pace_run(&p, 1500, 1800, 0, -420);
+    CHECK(r.steps <= 14 && !r.late && r.lead > 700);
+
+    p = (beam_pacer){0};                                         /* unevenness that comes and goes: the tries get rarer */
+    int steps = 0, lead = 2200;
+    for (int i = 0; i < 40; i++) {
+        r = pace_run(&p, lead, 45, i % 2 ? 0 : 2500, 0);
+        lead = r.lead;
+        steps += r.steps;
+    }
+    printf("pace, uneven every other 45 s for 30 min: %d steps, wait %u s\n", steps, p.wait);
+    CHECK(steps <= 40);
 }
 
 /* Ultra gives way to Standard on a weak signal: 10 ms steps, returns the time at which ultra_held() became want (0: never). */
@@ -385,6 +453,7 @@ int main(void)
     test_restart();
     test_queue();
     test_replace();
+    test_pace();
     test_light();
     test_hold();
 #ifdef __linux__

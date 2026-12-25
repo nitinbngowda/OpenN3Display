@@ -600,6 +600,15 @@ line keeps its field count. No `pal/` line, no eight-strip case and no radio-sid
 Linux, where the decoder before this change (`9f0dbc8`) gives all 3,273 lines of the Windows table. `scale.geom` leaves
 out the new `hlinear` field, so `expected_disp.txt` did not change.
 
+### 11.4 Short lines left by a DC jump (2026-12-25)
+
+The spike repair now also mends a stretch of several spikes (`BEAT_*` in `cvbs_int.h`, ANALOG_RESEARCH 27.12). Its first version did so in
+noise too, where clicks look the same: 1,257 of 3,273 lines moved, and the quality bench lost up to 5.8 dB (NTSC scene 13, CNR 8, WA). It now
+rests above two stray jumps a line. `expected_sdr.txt`: 9 of 3,273 lines moved, `dec.field`, `dec.native` and `dec.canvas` of `ntsc/cpm8`,
+`pal/cpm8` and `pal/fs7680`, with the same field counts. With the model of the radio's front end, NTSC and PAL at 6 to 12 dB, the picture is the
+same with and without the repair (PSNR within 0.1 dB). `GOLDEN[]` and all 384 rows of the quality bench are unchanged. Made with GCC on x86-64
+Linux, where the decoder before the repair (`a17f552`) gives all 3,273 lines of the Windows table.
+
 ## 12. Commits
 
 `git log --oneline origin/main..HEAD` before this report's own commit (the report is the next commit on the branch):

@@ -55,6 +55,36 @@ weak-signal fades remain unmeasured.
   continuous. A confirmed replacement, stream change, or invalid sample
   history can still reset it. Without usable picture samples the output can
   still be noise.
+- After an antenna change on the same channel keep the line period, the levels
+  and the field cadence. Only the place in the new samples is unknown: it is
+  found by adding up a whole field at the known period, so no single line has
+  to be readable (`cvbs_carry_on`). If nothing stands out clearly enough, the
+  usual search from nothing runs as before.
+
+`[OFFLINE]` A recording in pit mode with noise added to its FM codes (the sync
+is 24 codes high), the decoder restarted at 12 places with 60 to 68 ms lost,
+time until the first field in its right place:
+
+| Added noise (codes, 1 sigma) | Search from nothing | With the known rhythm |
+| ---: | --- | --- |
+| 0 | median 40 ms, worst 48 ms | median 26 ms, worst 34 ms |
+| 14 | median 109 ms, worst 352 ms | median 26 ms, worst 33 ms |
+| 18 | 11 of 12 not within 500 ms | median 26 ms, worst 33 ms |
+| 24 to 40 | none within 500 ms | median 26 ms, worst 33 ms |
+| 60 | not run | median 93 ms, worst 330 ms, 4 of 12 with a field in a wrong place |
+
+`[LIVE]` 2026-12-25, one N3, Standard, NTSC on 5780 MHz, transmitter in pit
+mode, eight changes between Dual, Ant 2 and Ant 3 with each build. Tuned 1 MHz
+beside the channel, close to where sync was lost, -55 to -60 dB: 2 or 3 fields
+missing after each change before (22 in all), 1 after seven of them and 2 after
+one now (9 in all). On the channel, -48 to -57 dB: 1 or 2 before, 0 to 2 now.
+Decoder time was the same, about 5.4 ms. The 5 s loss seen once at -72 dB did
+not come back with either build, so its cure is shown by the replay only. The
+radio's own pause of 50 to 68 ms stays.
+
+With noise alone it never locked. Limits: with a strobe light and noise
+together some fields land in a wrong place first, where the search from nothing
+mostly finds nothing at all.
 
 ## Bench history
 

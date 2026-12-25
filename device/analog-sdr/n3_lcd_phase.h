@@ -32,17 +32,25 @@ _Static_assert(sizeof(n3_lcd_req) == 0x420, "N3 display timing ioctl size");
 #define N3_LCD_PHASE_MIN 2000.0
 #define N3_LCD_PHASE_MAX 6000.0
 #define N3_LCD_TARGET 3700.0
-/* Beam (n3_beam.h) counts from the end of the field instead: complete frames are pushed 3.3 ms after it, and Beam
- * sends the upper rows 3.1 ms before it. Below 1 ms the lower rows run out of time in the slowest fields. */
+/* Beam (n3_beam.h) counts from the end of the field instead: complete frames are pushed 3.3 ms after it. The
+ * lock aims for these; where the phase can move, beam_pace goes on from there. Below 1 ms the lower rows run out of time
+ * in the slowest fields. */
 #define N3_LCD_BEAM_MIN 1000.0
 #define N3_LCD_BEAM_MAX 7500.0
 #define N3_LCD_BEAM_TARGET 2500.0
-/* Target and range this much earlier: 1 ms, or for the bench the us written in this file (0: as above). A push needs 1.25 ms
- * before the VSYNC, so the VSYNC may come with the end of the field but not much before it. Read before a lock, so it never
- * causes a timing change. After N3_LCD_TROUBLES fields without enough time in one lock, later locks use the usual phase. */
+/* Where the watcher can move the phase in a lock (n3_lcd_step), Ultra begins with the VSYNC 8 ms before the end of the field and the
+ * renderer moves it from there (beam_pace). Range then: from where the first strip just reaches its VSYNC to 3 ms after the end.
+ * Where only the driver changes the timing, the phase stays as it was locked: 1.5 ms earlier than the target above, and the usual
+ * one after N3_LCD_TROUBLES fields without enough time in one lock.
+ * For the bench: the us earlier written in this file instead (0: as above). Read before a lock, so it never causes a timing change. */
 #define N3_LCD_EARLY_PATH "/data/local/tmp/odji/exp_beam_early"
-#define N3_LCD_BEAM_EARLIER 1000.0
-#define N3_LCD_BEAM_EARLIER_MAX 3000.0
+#define N3_LCD_BEAM_EARLIER 1500.0
+#define N3_LCD_BEAM_DEEP 10500.0
+#define N3_LCD_BEAM_FIXED_MAX 3000.0  /* above: a phase that is moved */
+#define N3_LCD_BEAM_EARLIER_MAX 13000.0
+#define N3_LCD_DEEP_MIN (-13500.0)
+#define N3_LCD_DEEP_MAX 3000.0
+#define N3_LCD_DEEP_FITS (-3000.0)    /* another camera with a VSYNC later than this: a new lock is sooner than the renderer's steps */
 #define N3_LCD_TROUBLES 3u
 /* What the change to 59.94 Hz takes off the phase: the driver's by its pause, n3_lcd_regs.h by ending the frame early. */
 #define N3_LCD_DRIVER_SHIFT 9500.0
@@ -63,6 +71,7 @@ typedef struct {
     int beam;        /* the phase wanted: 1 for Beam */
     uint32_t trouble; /* beam_state.trouble */
     uint32_t lag;    /* from the end of a field to the push of its complete frame, smoothed */
+    int move;        /* us by which the renderer wants the VSYNC later (above 0) or earlier; taken by the watcher */
     int retuned;     /* another channel, or a longer time without a picture, since the last lock */
 } n3_lcd_shared;
 
@@ -309,10 +318,11 @@ static void n3_lcd_timings(n3_lcd_req *stock, n3_lcd_req *tuned)
 
 static double n3_lcd_earlier(void)
 {
-    double us = N3_LCD_BEAM_EARLIER;
+    const double usual = n3_regs_lcdc && !n3_lcd_by_driver ? N3_LCD_BEAM_DEEP : N3_LCD_BEAM_EARLIER;
+    double us = usual;
     FILE *f = fopen(N3_LCD_EARLY_PATH, "r");
     if (!f) return us;
-    if (fscanf(f, "%lf", &us) != 1 || !(us >= 0 && us <= N3_LCD_BEAM_EARLIER_MAX)) us = N3_LCD_BEAM_EARLIER;
+    if (fscanf(f, "%lf", &us) != 1 || !(us >= 0 && us <= N3_LCD_BEAM_EARLIER_MAX)) us = usual;
     fclose(f);
     return us;
 }
@@ -330,6 +340,27 @@ static int n3_lcd_lock(int fd, const n3_lcd_req *stock, const n3_lcd_req *tuned,
     return n3_lcd_apply(fd, tuned);
 }
 
+/* Moves the VSYNC by us, later above 0, without a pause: some frames with a line more, or with one less. A frame begins when the
+ * output is turned on, just after the end of a picture. So each of the two changes also skips the 42 empty lines before the VSYNC.
+ * 0: a change went wrong. */
+#define N3_LCD_LINE_US 14.444
+#define N3_LCD_SKIP_US 610
+static int n3_lcd_step(pid_t owner, const n3_lcd_req *tuned, int us)
+{
+    const int run = us + 2 * N3_LCD_SKIP_US;
+    const uint64_t frames = (uint64_t)(abs(run) / N3_LCD_LINE_US + 0.5);
+    n3_lcd_find_driver();
+    n3_lcd_driver_priority(1);
+    int done = n3_regs_set(n3_regs_known(2145, run > 0 ? 1156 : 1154));
+    n3_lcd_driver_priority(0);
+    const uint64_t end = now_us() + frames * (uint64_t)N3_LCD_NTSC_US;
+    while (done && n3_lcd_live(owner) && now_us() + 60000u < end) usleep(20000); /* n3_regs_set looks at the link for 60 ms */
+    n3_lcd_driver_priority(1);
+    done = n3_regs_set(n3_lcd_known(tuned)) && done;
+    n3_lcd_driver_priority(0);
+    return done;
+}
+
 static void n3_lcd_control(pid_t owner)
 {
     signal(SIGTERM, SIG_IGN);
@@ -343,7 +374,7 @@ static void n3_lcd_control(pid_t owner)
 
     n3_lcd_req stock, tuned;
     n3_lcd_timings(&stock, &tuned);
-    if (n3_lcd_matches(fd, &tuned)) /* a session that was killed left it behind */
+    if (n3_lcd_matches(fd, &tuned) || n3_regs_now() >= N3_REGS_MOVING) /* a session that was killed left it behind */
         fprintf(stderr, "LCDPHASE %s left by an earlier session\n", n3_lcd_apply(fd, &stock) ? "restored 60 Hz" : "restore failed");
 
     int owned = 0, hits = 0, beam = 0, lost = 0, restarts = 0;
@@ -395,6 +426,18 @@ static void n3_lcd_control(pid_t owner)
             next = at + 1000000u;
         }
         const int signal_state = n3_lcd_signal(good, at, owned);
+        const int move = __atomic_exchange_n(&n3_lcd->move, 0, __ATOMIC_ACQ_REL);
+        if (move && owned && beam && signal_state == 2 && n3_regs_lcdc && !n3_lcd_by_driver) {
+            const int done = n3_lcd_step(owner, &tuned, move);
+            fprintf(stderr, "LCDPHASE moved by %d us%s\n", move, done ? "" : ": failed");
+            if (!done) {
+                if (!n3_lcd_apply(fd, &stock)) break;
+                n3_lcd_own(owned = hits = 0);
+            }
+            next = now_us() + 1000000u;
+            drift_since = 0;
+            continue;
+        }
         if (!__atomic_load_n(&n3_lcd->retuned, __ATOMIC_ACQUIRE)) moved_at = 0;
         else if (!moved_at) moved_at = at;
         if (signal_state < 2) {
@@ -415,10 +458,12 @@ static void n3_lcd_control(pid_t owner)
                 n3_lcd_angle(n3_lcd->vsync, at, owned ? N3_LCD_NTSC_US : N3_LCD_STOCK_US, &v)) {
                 const double period = owned ? N3_LCD_NTSC_US : N3_LCD_STOCK_US;
                 double phase = fmod(period + (v - p) * period / N3_LCD_TAU, period);
+                const int deep = beam && earlier > N3_LCD_BEAM_FIXED_MAX;
                 if (owned) {
-                    if (beam && phase > period - 4000.0) phase -= period; /* the VSYNC comes before the end of the field */
+                    if (beam && phase > (deep ? N3_LCD_DEEP_MAX + 100.0 : period - 4000.0)) phase -= period; /* the VSYNC comes before the end of the field */
                     if (beam) { known = phase; known_at = at; }
-                    if (phase < (beam ? N3_LCD_BEAM_MIN - earlier : N3_LCD_PHASE_MIN) || phase > (beam ? N3_LCD_BEAM_MAX : N3_LCD_PHASE_MAX)) {
+                    if (phase < (deep ? N3_LCD_DEEP_MIN : beam ? N3_LCD_BEAM_MIN - earlier : N3_LCD_PHASE_MIN) ||
+                        phase > (deep ? moved_at ? N3_LCD_DEEP_FITS : N3_LCD_DEEP_MAX : beam ? N3_LCD_BEAM_MAX : N3_LCD_PHASE_MAX)) {
                         if (!drift_since) drift_since = at;
                     } else {
                         drift_since = 0;
@@ -435,10 +480,12 @@ static void n3_lcd_control(pid_t owner)
                         next = at + 1000000u;
                     }
                 } else {
-                    if (earlier > 0 && __atomic_load_n(&n3_lcd->trouble, __ATOMIC_ACQUIRE) - trouble >= N3_LCD_TROUBLES) careful = 1;
+                    if (earlier > 0 && earlier <= N3_LCD_BEAM_FIXED_MAX && __atomic_load_n(&n3_lcd->trouble, __ATOMIC_ACQUIRE) - trouble >= N3_LCD_TROUBLES) careful = 1;
                     earlier = beam && !careful ? n3_lcd_earlier() : 0;
                     trouble = __atomic_load_n(&n3_lcd->trouble, __ATOMIC_ACQUIRE);
-                    hits = fabs(phase - (beam ? N3_LCD_BEAM_TARGET - earlier : N3_LCD_TARGET) - (n3_regs_lcdc && !n3_lcd_by_driver ? N3_LCD_REGS_SHIFT : N3_LCD_DRIVER_SHIFT)) < 400.0 ? hits + 1 : 0;
+                    double off = phase - (beam ? N3_LCD_BEAM_TARGET - earlier : N3_LCD_TARGET) - (n3_regs_lcdc && !n3_lcd_by_driver ? N3_LCD_REGS_SHIFT : N3_LCD_DRIVER_SHIFT);
+                    if (off > period / 2) off -= period;
+                    hits = fabs(off) < 400.0 ? hits + 1 : 0;
                     if (hits >= 2 && n3_lcd_live(owner) &&
                         __atomic_load_n(&n3_lcd->good, __ATOMIC_ACQUIRE)) {
                         const int done = n3_lcd_lock(fd, &stock, &tuned, &owned);
@@ -455,10 +502,10 @@ static void n3_lcd_control(pid_t owner)
         }
         if (left_at && !owned) {
             const double lag = __atomic_load_n(&n3_lcd->lag, __ATOMIC_ACQUIRE);
-            const double phase = fmod(known - lag - (double)(at - left_at) * (N3_LCD_NTSC_US - N3_LCD_STOCK_US) / N3_LCD_NTSC_US + 4 * N3_LCD_NTSC_US, N3_LCD_NTSC_US);
+            const double phase = fmod(known - lag - N3_LCD_SKIP_US - (double)(at - left_at) * (N3_LCD_NTSC_US - N3_LCD_STOCK_US) / N3_LCD_NTSC_US + 4 * N3_LCD_NTSC_US, N3_LCD_NTSC_US);
             if (at > left_at + 20000000u || __atomic_load_n(&n3_lcd->retuned, __ATOMIC_ACQUIRE)) {
                 left_at = 0; /* another camera, or its moment has passed */
-            } else if (at >= next && fabs(phase - N3_LCD_TARGET - N3_LCD_REGS_SHIFT) < N3_LCD_COUNT_NEAR && good && at < good + N3_LCD_NEW_US) {
+            } else if (at >= next && fabs(phase - N3_LCD_TARGET - N3_LCD_REGS_SHIFT) < N3_LCD_COUNT_NEAR && good && at < good + 1000000u) { /* a picture a second ago: not a camera that restarts */
                 if (!n3_lcd_lock(fd, &stock, &tuned, &owned)) break;
                 fprintf(stderr, "LCDPHASE locked 59.94006 Hz (counted phase %.0f us)\n", phase);
                 locked_at = at;
@@ -512,6 +559,12 @@ static void n3_lcd_enable(int good)
 static void n3_lcd_retuned(void)
 {
     if (n3_lcd) __atomic_store_n(&n3_lcd->retuned, 1, __ATOMIC_RELEASE);
+}
+
+/* Ultra: the VSYNC later (above 0) or earlier by us. */
+static void n3_lcd_move(int us)
+{
+    if (n3_lcd && us) __atomic_store_n(&n3_lcd->move, us, __ATOMIC_RELEASE);
 }
 
 static void n3_lcd_trouble(uint32_t count)

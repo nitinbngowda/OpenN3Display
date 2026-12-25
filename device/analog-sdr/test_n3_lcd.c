@@ -11,6 +11,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <math.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <time.h>
@@ -58,7 +59,7 @@ static int sim_sched(pid_t tid, int policy, const struct sched_param *param)
     return 0;
 }
 static void (*sim_signal(int sig, void (*handler)(int)))(int) { (void)sig; return handler; }
-static int early_file;           /* the bench's own phase for Beam; without the file it is 1 ms earlier */
+static int early_file;           /* the bench's own phase for Beam */
 static char early_text[16];       /* what is written in it */
 static FILE *sim_fopen(const char *path, const char *mode)
 {
@@ -94,6 +95,10 @@ static FILE *sim_fopen(const char *path, const char *mode)
 /* mode: 0 Off, 1 Standard, 2 Ultra. field: a stable NTSC field of the live picture. */
 typedef struct { int mode, field; double phase; int channel; } sim_input;
 static double standard_wait;     /* push to VSYNC in the last lock of Standard */
+static double beam_wait;         /* end of the field to VSYNC in Ultra, at the last field */
+static int with_regs;            /* the goggles let us at the controller */
+/* The phase of Ultra is one that is moved: with the controller, unless the bench wants another. */
+static int sim_deep(void) { return early_file && atof(early_text) <= 30000 && *early_text ? atof(early_text) > N3_LCD_BEAM_FIXED_MAX : with_regs && !n3_lcd_by_driver; }
 static struct {
     n3_lcd_shared shm;
     uint32_t timing[13], driver[13]; /* what the LCD runs with, what the driver believes */
@@ -154,13 +159,14 @@ static void sim_run(uint64_t until)
                     n3_lcd_submitted(push + 3300, push);
                     if (sim.shm.owned && sim.timing[4] != 2200) {
                         double wait = fmod(sim.vsync - (double)push - (in.mode == 2 ? 0 : 3300) + 10 * sim_period(), sim_period());
-                        if (in.mode == 2 && wait > 12000) wait -= sim_period();
+                        if (in.mode == 2 && wait > (sim_deep() ? N3_LCD_DEEP_MAX : 12000)) wait -= sim_period();
+                        if (in.mode == 2) beam_wait = wait;
                         if (in.mode == 1) standard_wait = wait;
                         if (in.mode == 2 && sim.shm.beam_since && sim.shm.beam_since != sim.lock_seen && sim.locks < 8) {
                             sim.lock_seen = sim.shm.beam_since;
                             sim.locked_at[sim.locks++] = wait;
                         }
-                        if (in.mode == 2 ? wait < N3_LCD_BEAM_MIN - (early_file && *early_text == '0' ? 0 : N3_LCD_BEAM_EARLIER) || wait > N3_LCD_BEAM_MAX : wait < N3_LCD_PHASE_MIN || wait > N3_LCD_PHASE_MAX)
+                        if (in.mode == 2 && sim_deep() ? wait < N3_LCD_DEEP_MIN : in.mode == 2 ? wait < N3_LCD_BEAM_MIN - (early_file && *early_text == '0' ? 0 : N3_LCD_BEAM_EARLIER) || wait > N3_LCD_BEAM_MAX : wait < N3_LCD_PHASE_MIN || wait > N3_LCD_PHASE_MAX)
                             sim.out_of_range += (uint64_t)sim_field_us;
                     }
                 }
@@ -169,7 +175,6 @@ static void sim_run(uint64_t until)
         }
     }
 }
-static int with_regs;           /* the goggles let us at the controller */
 static unsigned fail_every;     /* every n-th change leaves the link failing */
 static unsigned slip_every;     /* every n-th change leaves the link with an error in every frame */
 static int stubborn, hopeless;  /* a reset of the link does not help; nor does the driver */
@@ -191,14 +196,16 @@ static void *sim_mmap(void *at, size_t size, int prot, int flags, int fd, long o
     CHECK(offset == N3_REGS_LCDC || offset == N3_REGS_DSI);
     return offset == N3_REGS_LCDC ? sim.lcdc : sim.dsi;
 }
-static int in_gap(void) { return sim.vsync - (double)sim_now <= 250; }
+/* The empty lines between a picture and its VSYNC: 12 at 60 Hz, 42 at 59.94 Hz. */
+static double sim_porch(void) { return (double)sim.timing[4] / 148.5 * ((double)sim.timing[9] - 1113); }
+static int in_gap(void) { return sim.vsync - (double)sim_now <= sim_porch(); }
 static uint32_t sim_read(volatile uint32_t *p)
 {
     if (p == &sim.lcdc[N3_LCDC_STATUS / 4]) {
         sim_run(sim_now + 1);
         const double left = sim.vsync - (double)sim_now;
         if (sim_now >= sim.stale_from && sim_now < sim.stale_to) return 0x384;
-        return left <= 250 ? 0x384 : left <= 1170 ? 8 : 3;
+        return left <= sim_porch() ? 0x384 : left <= 1170 ? 8 : 3;
     }
     if (p == &sim.dsi[N3_DSI_ERROR / 4]) {
         if (sim.failing) return 0x80000;
@@ -357,13 +364,54 @@ static sim_input weak_after_fitting_channel(uint64_t at)
 }
 static int near(double a, double b) { return a > b - 500 && a < b + 500; }
 
+/* Ultra's phase moved in the lock, by what was asked and without a pause. */
+static int move_us[8];
+static sim_input moving(uint64_t at)
+{
+    static uint64_t last;
+    const uint64_t t = t_s(at);
+    if (t != last && t >= 40 && t % 10 == 0 && t < 120) n3_lcd_move(move_us[(t - 40) / 10]);
+    last = t;
+    return (sim_input){ 2, 1, 0, 0 };
+}
+static void test_moves(void)
+{
+    static const int one[] = { 1000, -1000, 2000, -2000, 300, -300, -1220 };
+    with_regs = 1;
+    for (unsigned i = 0; i < sizeof one / sizeof *one; i++) {
+        memset(move_us, 0, sizeof move_us);
+        session(moving, 60, 0);
+        const double before = beam_wait;
+        move_us[0] = one[i];
+        session(moving, 60, 0);
+        printf("asked for %d us, moved by %.0f\n", one[i], beam_wait - before);
+        CHECK(fabs(beam_wait - before - one[i]) < 150 && sim.changes == 4 && sim.direct == 4 && sim.locks == 1 && !sim.out_of_range && sim.longest < 17000);
+    }
+    static const int all[8] = { 1500, 1500, -1500, -1500, 700, -700, 2000, -2000 };
+    memcpy(move_us, all, sizeof move_us);
+    fail_every = 5;                              /* and with a link to repair now and then */
+    session(moving, 200, 0);
+    CHECK(sim.changes == 18 && sim.locks == 1 && !sim.out_of_range);
+    fail_every = 0;
+    for (int i = 0; i < 200; i++) session(moving, 60, 140 * S + (uint64_t)rand() % (4 * S)); /* killed in the middle of one */
+    stubborn = 1;                                /* one goes wrong: the driver does the rest, at its own phase */
+    fail_every = 2;
+    session(moving, 300, 0);
+    CHECK(sim.changes > sim.direct && n3_lcd_by_driver);
+    fail_every = 0;
+    stubborn = 0;
+    with_regs = 0;                               /* only the driver changes the timing: nothing moves */
+    session(moving, 200, 0);
+    CHECK(sim.changes == 2);
+}
+
 /* The earlier phase: another target and range, no more timing changes, and the usual phase again after trouble. */
 static void test_early(void)
 {
     unsigned usual[2];
     for (with_regs = 0; with_regs < 2; with_regs++) {
         for (int early = 0; early < 2; early++) {
-            const double target = N3_LCD_BEAM_TARGET - early * N3_LCD_BEAM_EARLIER;
+            const double target = N3_LCD_BEAM_TARGET - early * (with_regs ? N3_LCD_BEAM_DEEP : N3_LCD_BEAM_EARLIER);
             early_file = !early;
             strcpy(early_text, "0");
             session(steady_ultra, 300, 0);
@@ -371,7 +419,7 @@ static void test_early(void)
             session(steady, 300, 0);             /* Standard does not know the file */
             CHECK(sim.changes == 2 && !sim.out_of_range);
             session(drifting, 1500, 0);
-            CHECK(sim.locks > 3 && sim.locks < 8 && sim.out_of_range < 60 * S);
+            CHECK(sim.locks > (sim_deep() ? 0 : 3) && sim.locks < 8 && sim.out_of_range < 60 * S);
             for (unsigned i = 0; i < sim.locks; i++) CHECK(near(sim.locked_at[i], target));
             if (!early) usual[with_regs] = sim.changes;
             else CHECK(sim.changes <= usual[with_regs] + 2);
@@ -382,10 +430,12 @@ static void test_early(void)
         CHECK(sim.changes == 2 && sim.locks == 1 && near(sim.locked_at[0], -500));
         strcpy(early_text, "99999");
         session(steady_ultra, 60, 0);
-        CHECK(near(sim.locked_at[0], 1500));
+        CHECK(near(sim.locked_at[0], with_regs ? -8000 : 1500));
         *early_text = 0;
         session(in_trouble, 400, 0);
-        CHECK(sim.changes == 6 && sim.locks == 3 && near(sim.locked_at[0], 1500) && near(sim.locked_at[1], 2500) && near(sim.locked_at[2], 2500));
+        /* a phase that is moved needs no other one */
+        CHECK(sim.changes == 6 && sim.locks == 3 && near(sim.locked_at[0], with_regs ? -8000 : 1500) &&
+              near(sim.locked_at[1], with_regs ? -8000 : 2500) && near(sim.locked_at[2], with_regs ? -8000 : 2500));
         early_file = 0;
     }
     with_regs = 0;
@@ -546,8 +596,8 @@ static void test_counted(void)
     with_regs = 1;
     moved = 0;
     session(weak_after_ultra, 200, 0);
-    /* From 1.5 ms after the end of the field to 3.3 + 3.7 ms, the other way round and 1 ms a second: 11 s. */
-    CHECK(sim.changes == 4 && tuned_since > 170 * S && tuned_since < 173 * S && !sim.out_of_range);
+    /* From 8 ms before the end of the field to 3.3 + 3.7 ms after it, the other way round and 1 ms a second. */
+    CHECK(sim.changes == 4 && tuned_since > 160 * S && tuned_since < 164 * S && !sim.out_of_range);
     CHECK(near(standard_wait, N3_LCD_TARGET));
     moved = 1;
     session(weak_after_ultra, 200, 0);
@@ -558,7 +608,7 @@ static void test_counted(void)
     CHECK(sim.changes == 4 && !sim.out_of_range);
     moved = 0;
     stubborn = 1;                    /* the link fails in the count: the driver's restart moves the phase */
-    later.fails_at = 165 * S;
+    later.fails_at = 160500000;
     session(weak_after_ultra, 200, 0);
     CHECK(sim.changes == 3 && !tuned_since);
     stubborn = 0;
@@ -577,6 +627,7 @@ int main(void)
     test_priorities("odji_s2_sdr_dae");
     test_faults();
     test_early();
+    test_moves();
     test_counted();
     puts("lcd: ok");
     return 0;

@@ -44,7 +44,7 @@ corresponding source or a written offer for it (section 5).
 - everything under `device/analog-sdr/sdr/` (`cvbs/*`, `dvr_mjpeg.h`,
   `s2_cp_offload.h`, `s2_dcf.h`, `sdr_gain.h`, `sdr_shm3.h`, `video_lock.h`,
   `sdr_command_reader.h`, `analg3n_version.h`, `n3_fast_gain.h`,
-  `n3_agc_step.h`, `n3_path_align.h`, `n3_freeze.h`, `n3_log_ring.h`, `n3_rt_budget.h`, `s2_rate.h`, `n3_gain_map.h`, `n3_scan_slot.h`, and the tests)
+  `n3_agc_step.h`, `n3_path_align.h`, `n3_freeze.h`, `n3_log_ring.h`, `n3_rt_budget.h`, `s2_rate.h`, `n3_gain_map.h`, `n3_scan_slot.h`, `n3_field_clock.h`, and the tests)
 
 These files descend from the AnalG3N `sdr/` tree after its relicensing to
 GPL-3.0-or-later (AnalG3N commit `2365b05`, 2026-12-09), which itself grew from

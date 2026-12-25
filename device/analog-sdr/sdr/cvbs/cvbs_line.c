@@ -268,7 +268,15 @@ void cvbs_line_load(cvbs_t *d, const cvbs_view_t *v, int64_t lam, cvbs_scr_t *sc
     const int8_t *b1 = (const int8_t *)v->buf + rs, *b2 = (const int8_t *)v->buf;
     for (int i = 0; i < n1; ++i) sc->fm[i] = b1[i];
     for (int i = n1; i < nin; ++i) sc->fm[i] = b2[i - n1];
-    a->nclk = repair_phase(sc->fm, nin, (int)span);
+    int s0, s1;
+    a->nclk = repair_phase_burst(sc->fm, nin, (int)span, &s0, &s1, &a->stray);
+    a->beat0 = a->beat1 = 0;
+    if (s1 - s0 > 0 && s1 - s0 <= BEAT_MAX) {
+        const int j0 = (int)((s0 - 8 + (double)i0 - pos0) / pp), j1 = (int)((s1 + 8 + (double)i0 - pos0) / pp) + 1;
+        a->beat0 = j0 < PXO ? PXO : j0;
+        a->beat1 = j1 > PXO + CVBS_W ? PXO + CVBS_W : j1;
+        if (a->beat1 < a->beat0) a->beat1 = a->beat0;
+    }
     /* A missing sync alone never hides picture. Detect digital silence
      * or near-random full-scale noise across the entire active line. */
     if (d->lost[lam & (NAL - 1)]) {
@@ -633,6 +641,23 @@ int cvbs_despike_line(const cvbs_t *d, int64_t lam, float blank, int color, cons
         if (color)
             out[j] -= b0 * m2 + b1 * (u[j - 1] + w[j - 1] + u[j + 1] + w[j + 1]) + b2 * (u[j - 2] + w[j - 2] + u[j + 2] + w[j + 2]);
     }
+    return 1;
+}
+
+/* Draw the stretch of a line that a DC jump broke (beat0, beat1) as the comb models it from its neighbours, like the
+ * despiker: their luma and, in colour, their chroma turned over. A neighbour that is missing or broken there too is
+ * left out; with neither, the line stays. */
+static int mend_beat(const cvbs_t *d, const cvbs_aline_t *a, const cvbs_aline_t *u, const cvbs_aline_t *w, int color, float *out)
+{
+    const int j0 = a->beat0, j1 = a->beat1;
+    if (u && (u->bbad || (u->beat0 < j1 && u->beat1 > j0))) u = 0;
+    if (w && (w->bbad || (w->beat0 < j1 && w->beat1 > j0))) w = 0;
+    if (!u && !w) return 0;
+    const float *p = u ? u->px : w->px, *q = w ? w->px : u->px;
+    const float b0 = color ? d->bp[0] : 0.0f, b1 = color ? d->bp[1] : 0.0f, b2 = color ? d->bp[2] : 0.0f;
+    for (int j = 0; j < PX_N; j++) out[j] = a->px[j];
+    for (int j = j0; j < j1; j++)
+        out[j] = (0.5f - b0) * (p[j] + q[j]) - b1 * (p[j - 1] + q[j - 1] + p[j + 1] + q[j + 1]) - b2 * (p[j - 2] + q[j - 2] + p[j + 2] + q[j + 2]);
     return 1;
 }
 

@@ -114,7 +114,7 @@ void cvbs_reset(cvbs_t *d)
     d->reset_reason = CVBS_RESET_EXTERNAL;
     d->clock_fit.inliers = 0;
     d->clock_anchor_count = 0;
-    d->trusted_period = 0.0;
+    d->trusted_period = d->carry = 0.0;
     d->stable_clock_used = d->blanking_votes = d->blanking_strong_votes = 0;
     d->raw_blanking_votes = 0;
     d->blanking_pending = 0.0;
@@ -137,7 +137,7 @@ void cvbs_reset(cvbs_t *d)
     d->agree_n = 1.0f;               /* an interferer until shown otherwise: colour waits for both averages */
     d->ref_re = d->ref_im = d->ref_mag = 0.0f;
     d->color_on = d->burst_rej = 0;
-    d->nz = d->nz_f = 0.0f;
+    d->nz = d->nz_f = d->stray = 0.0f;
     d->cs_lam = INT64_MIN;
     d->need = 0;
     ae_reset(d);
@@ -219,6 +219,21 @@ int cvbs_carrier_khz(const cvbs_t *d)
     return (int)m_round(middle * (float)d->cfg.fs / 256000.0f);
 }
 
+void cvbs_restart(cvbs_t *d)
+{
+    const float black = d->ae_black, gain = d->ae_gain;
+    const uint32_t anchors = d->clock_anchor_count;
+    const double trusted = d->trusted_period, carry = !d->have_grid ? d->carry : anchors >= 32 ? trusted : d->gb;
+    cvbs_reset(d);
+    d->carry = carry;
+    if (carry != 0.0) {
+        d->clock_anchor_count = anchors;
+        d->trusted_period = trusted;
+    }
+    d->ae_black = black;
+    d->ae_gain = gain;
+}
+
 /* ---------------------------------------------------------------- geometry */
 
 /* strip k of d->n_str (fixed within a field: a cfg change waits for field_advance) */
@@ -227,12 +242,6 @@ static void strip_rows(const cvbs_t *d, int k, int *r0, int *r1)
     if (d->rows == 240 && d->n_str == 4) {     /* NTSC: 64 + 64 + 64 + 48, the field ends on the shortest strip */
         *r0 = k * 64;
         *r1 = k == 3 ? 240 : *r0 + 64;
-    } else if (d->rows == 240 && d->n_str == CVBS_STRIPS_LOW) {
-        /* Low Latency Mode. Two of 64: the rows Ultra sends early (n3_beam.h) are out as soon as with 4 strips.
-         * Two of 24 at the end: the least that three threads share (n3_parfor_plan.h). */
-        static const uint8_t edge[CVBS_STRIPS_LOW + 1] = { 0, 64, 128, 160, 192, 216, 240 };
-        *r0 = edge[k];
-        *r1 = edge[k + 1];
     } else {
         *r0 = k * d->rows / d->n_str;
         *r1 = (k + 1) * d->rows / d->n_str;
@@ -477,11 +486,18 @@ static void load_slice(int i0, int i1, int sl, void *ctx)
  * (average over ~BLACK_LINES), and its contrast from many fields (~DEPTH_LINES), fixed within a field. */
 #define BLACK_LINES 16
 #define DEPTH_LINES 1024
+#ifndef CUT_LINES
+#define CUT_LINES 2100                /* 8 fields of NTSC without one sync pulse */
+#endif
+#ifndef SHIFT_LINES
+#define SHIFT_LINES 8                 /* lines in a row before a new level is taken for a change of light */
+#endif
 #define MEAS_MAX 128                 /* lines measured per strip (a strip + comb look-ahead + 10) */
 typedef struct {
     cvbs_t *d; const cvbs_view_t *v; int64_t lo;
     double win;
-    double e[MEAS_MAX]; float tp[MEAS_MAX], bl[MEAS_MAX]; signed char st[MEAS_MAX];   /* -1 in a hole, 0, 1 found */
+    double e[MEAS_MAX]; float tp[MEAS_MAX], bl[MEAS_MAX]; signed char st[MEAS_MAX];   /* -1 in a hole, 0, 1 found, 2 at its own level */
+    signed char cut[MEAS_MAX]; float pb[MEAS_MAX];
 } meas_job_t;
 
 static void meas_slice(int i0, int i1, int sl, void *ctx)
@@ -490,9 +506,47 @@ static void meas_slice(int i0, int i1, int sl, void *ctx)
     cvbs_t *d = j->d;
     for (int i = i0; i < i1; i++) {
         double pred = cvbs_gt(d, j->lo + i);
+        j->cut[i] = 0;
         if (cvbs_in_hole(j->v, pred - 2.0 * d->spu, pred + 10.0 * d->spu)) { j->st[i] = -1; continue; }
         j->st[i] = (signed char)cvbs_measure(d, j->v, pred, j->win, &j->e[i], &j->tp[i], &j->bl[i],
                                              d->scr[sl & (NSL - 1)].raw);
+        if (j->st[i] != 1) j->cut[i] = (signed char)cvbs_porch(d, j->v, pred, &j->pb[i], d->scr[sl & (NSL - 1)].raw);
+    }
+}
+
+/* Lines found only at their own level count when most lines that the tracked level missed agree with the one before. */
+static void meas_shifted(meas_job_t *j, int n, int allow)
+{
+    int missed = 0, agree = 0, prev = -1;
+    for (int i = 0; i < n; i++) {
+        missed += j->st[i] == 0 || j->st[i] == 2;
+        if (j->st[i] != 2) continue;
+        const double off = j->e[i] - cvbs_gt(j->d, j->lo + i);
+        agree += m_fabs(off) < 0.3 * j->d->spu && prev >= 0 && m_fabsf(j->tp[i] - j->tp[prev]) < 0.15f * j->d->sync_h;
+        prev = i;
+    }
+    const signed char found = allow && agree >= 4 && agree * 2 >= missed;
+    for (int i = 0; i < n; i++) if (j->st[i] == 2) j->st[i] = found;
+}
+
+/* Lines without a sync pulse are kept on the line grid when most of them have a flat porch at one new level. */
+static void meas_cut(meas_job_t *j, int n, int allow)
+{
+    int missed = 0, agree = 0, prev = -1;
+    for (int i = 0; i < n; i++) {
+        missed += j->st[i] == 0;
+        if (j->st[i] != 0 || !j->cut[i]) continue;
+        agree += prev >= 0 && m_fabsf(j->pb[i] - j->pb[prev]) < 0.15f * j->d->sync_h;
+        prev = i;
+    }
+    const int keep = allow && agree >= 4 && agree * 3 >= missed * 2 && j->d->cut_run < CUT_LINES;
+    for (int i = 0; i < n; i++) {
+        j->cut[i] = keep && j->st[i] == 0 && j->cut[i];
+        if (!j->cut[i]) continue;
+        j->st[i] = 1;
+        j->e[i] = cvbs_gt(j->d, j->lo + i);
+        j->bl[i] = j->pb[i];
+        j->tp[i] = j->pb[i] - j->d->sync_h;
     }
 }
 
@@ -772,6 +826,7 @@ static void render_tracked_strip(cvbs_t *d, const cvbs_view_t *v, int r0, int r1
     for (int r = r0; r < r1; r++) {
         int64_t lam = row_lam(d, r);
         const cvbs_aline_t *a = &d->al[lam & (NAL - 1)];
+        if (a->lam == lam && a->ok) d->stray += ((float)(a->stray < 8 ? a->stray : 8) - d->stray) * (1.0f / 32);
         if (a->lam == lam && a->ok) { d->clk_n += (uint32_t)a->nclk; d->clk_s += (uint32_t)a->nin; }
         if ((d->wa || d->cs) && a->lam == lam && a->ok && !d->lost[lam & (NAL - 1)]) {
             /* picture noise from the porch (no picture there, so no motion and no detail): an FM click is capped */
@@ -808,7 +863,9 @@ void cvbs_step(cvbs_t *d, const cvbs_view_t *v, cvbs_out_t *o)
     if (d->adv_pending) { field_advance(d); d->adv_pending = 0; }
     if (!d->have_grid) {
         if (v->wr < d->need) return;
-        if (cvbs_acquire(d, v, 0) != CVBS_ACQUIRE_LOCKED) {
+        const int carried = d->carry != 0.0 ? cvbs_carry_on(d, v) : 0;
+        if (carried < 0) return;
+        if (!carried && cvbs_acquire(d, v, 0) != CVBS_ACQUIRE_LOCKED) {
             o->err = d->st.std ? CVBS_E_NOVSYNC : CVBS_E_NOSIG;
             d->need = v->wr + (uint64_t)(0.016 * d->cfg.fs);   /* no signal: a try costs ~4 ms on the A55 */
             return;
@@ -867,6 +924,8 @@ void cvbs_step(cvbs_t *d, const cvbs_view_t *v, cvbs_out_t *o)
     mj.d = d; mj.v = v; mj.lo = lo;
     mj.win = (recovering ? 3.0 : 1.0) * d->spu;
     run_slices(d, (int)(hi - lo + 1), meas_slice, &mj);    /* measure in parallel, feed the grid in order */
+    meas_shifted(&mj, (int)(hi - lo + 1), !recovering || d->locked);
+    meas_cut(&mj, (int)(hi - lo + 1), d->locked);
     /* A few false pulses must not steer the flywheel or extend its timeout. */
     float errors[MEAS_MAX];
     for (int i = 0; i <= hi - lo; i++) {
@@ -909,6 +968,7 @@ void cvbs_step(cvbs_t *d, const cvbs_view_t *v, cvbs_out_t *o)
         d->locked = 0;
     }
     found = 0;
+    int edges = 0;
     for (int64_t lam = lo; lam <= hi; lam++) {
         const int i = (int)(lam - lo);
         const int valid = mj.st[i] == 1 &&
@@ -918,14 +978,22 @@ void cvbs_step(cvbs_t *d, const cvbs_view_t *v, cvbs_out_t *o)
         if (!valid) continue;
         if (lam >= row_lam(d, 0) && lam < row_lam(d, d->rows))
             d->active_h_edges++;
-        cvbs_grid_add(d, lam, mj.e[i]);
+        if (mj.cut[i]) d->cut_run++;
+        else { d->cut_run = 0; cvbs_grid_add(d, lam, mj.e[i]); edges++; }
         last = lam;
         /* The porch and tip are already medians. Reject large, isolated
-         * shifts and slew the black reference from the first valid line. */
+         * shifts and slew the black reference from the first valid line.
+         * Many lines in a row at one new level are a change of light: follow them faster. */
         const float delta = mj.bl[i] - d->blank;
-        if (m_fabsf(delta) <= 0.30f * d->sync_h) {
-            d->blank += delta * (1.0f / 64);
-            d->tip += (mj.tp[i] - d->tip) * (1.0f / 64);
+        const int shifted = m_fabsf(delta) > 0.30f * d->sync_h;
+        if (!shifted) d->shift_run = 0;
+        else if (d->shift_run && m_fabsf(mj.bl[i] - d->shift_at) < 0.15f * d->sync_h) d->shift_run++;
+        else d->shift_run = 1;
+        d->shift_at = mj.bl[i];
+        if (!shifted || d->shift_run >= SHIFT_LINES) {
+            const float rate = shifted ? 1.0f / BLACK_LINES : 1.0f / 64;
+            d->blank += delta * rate;
+            d->tip += (mj.tp[i] - d->tip) * rate;
             d->sync_h = d->blank - d->tip;
             d->black += (mj.bl[i] - d->black) * (1.0f / BLACK_LINES);
             d->black_at[lam & (NAL - 1)] = d->black;
@@ -936,8 +1004,9 @@ void cvbs_step(cvbs_t *d, const cvbs_view_t *v, cvbs_out_t *o)
     if (hi + 1 > d->lam_meas) d->lam_meas = hi + 1;
     PROF_ADD(1, tm);
     PROF_T(tf);
-    /* Keep the normal fit while tracking. Recovery uses the retained clock. */
-    if (!recovering && found >= 3) cvbs_grid_fit(d);
+    /* Keep the normal fit while tracking. Recovery uses the retained clock. Only for new edges: each fit moves the period,
+     * so with the lines of meas_cut alone the old edges bent the grid by 2 us in a bright field. */
+    if (!recovering && edges >= 3) cvbs_grid_fit(d);
     PROF_ADD(2, tf);
     if (k == 0) d->depth_f = d->depth;
     if (k == 0) d->nz_f = d->nz;

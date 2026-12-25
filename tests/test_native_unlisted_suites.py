@@ -2,6 +2,7 @@
 """C test programs that no other pytest file compiled, so neither the local run nor CI ever ran them.
 
 sdr/test_n3_freeze.c   which picture pauses count as a freeze, and what they are blamed on (n3_freeze.h)
+sdr/test_n3_field_clock.c when a field ended, by the sample clock (n3_field_clock.h)
 sdr/test_n3_log_ring.c log lines handed from the real-time thread to the background writer (n3_log_ring.h)
 
 test_every_c_test_program_is_run_by_pytest keeps the list complete: a new test_*.c that no pytest file
@@ -20,6 +21,7 @@ import pytest
 REPO = Path(__file__).resolve().parents[1]
 SDR = REPO / "device" / "analog-sdr" / "sdr"
 SUITES = {
+    "n3_field_clock": ([SDR / "test_n3_field_clock.c"], []),
     "n3_freeze": ([SDR / "test_n3_freeze.c"], []),
     "n3_log_ring": ([SDR / "test_n3_log_ring.c"], ["-lpthread"]),
 }

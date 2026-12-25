@@ -245,6 +245,12 @@ static void menu_tiles(void)
     CHECK(menu_low_latency_locked(&m, SET_DESPIKE));
     CHECK(menu_quad_locked(&m, SET_ANTENNA, "Quad") && !menu_quad_locked(&m, SET_ANTENNA, "Dual"));
     CHECK(!menu_quad_locked(&m, SET_FORMAT, "Quad") && !menu_low_latency_locked(&m, SET_ANTENNA));
+    for (int a = 0; a < ANT_MODES; a++) CHECK(menu_antenna(&m, a) == a);
+    m.low_latency = LOW_LATENCY_ULTRA; /* always Dual: no change of antenna in flight */
+    CHECK(menu_low_latency_locked(&m, SET_ANTENNA) && !menu_low_latency_locked(&m, SET_AUTOLEVEL));
+    CHECK(menu_antenna(&m, ANT_AUTO) == ANT_DUAL && menu_antenna(&m, ANT_2) == ANT_DUAL && menu_antenna(&m, ANT_3) == ANT_DUAL);
+    CHECK(menu_antenna(&m, ANT_QUAD) == ANT_QUAD && menu_antenna(&m, ANT_DUAL) == ANT_DUAL);
+    m.low_latency = LOW_LATENCY_STANDARD;
     CHECK(!menu_low_latency_locked(&m, SET_WEAK_ADAPT) && !menu_low_latency_locked(&m, SET_LOW_LATENCY));
 
     /* every setting is a tile somewhere, and OK steps it to its next value */
@@ -1338,7 +1344,7 @@ static void draw_help(void)
     v.value[SET_LOW_LATENCY] = "Ultra";
     draw_checked(&v, r);
     CHECK(drew("Ultra") && drew("Fastest, tearing might occur"));
-    /* Quad is locked in Low Latency Mode, the other antennas are not, and OK steps on from it */
+    /* Quad is locked in Low Latency Mode, and OK steps on from it. The other antennas are locked in Ultra only */
     for (int low = 0; low < LOW_LATENCY_MODES; low++)
         for (int quad = 0; quad < 2; quad++) {
             v = view(MP_RECEIVER);
@@ -1347,8 +1353,8 @@ static void draw_help(void)
             v.value[SET_ANTENNA] = quad ? "Quad" : "Dual";
             draw_checked(&v, r);
             CHECK(drew(quad ? "Quad" : "Dual"));
-            CHECK(drew(!quad ? "Joins antennas 2 and 3" : low ? "Locked: Low Latency uses Dual" : "Joins all 4 antenna inputs"));
-            CHECK(menu_key(&g_m, MK_OK, 11 * S).act == ACT_SET);
+            CHECK(drew(low == LOW_LATENCY_ULTRA ? "Locked by Low Latency Mode" : !quad ? "Joins antennas 2 and 3" : low ? "Locked: Low Latency uses Dual" : "Joins all 4 antenna inputs"));
+            CHECK((menu_key(&g_m, MK_OK, 11 * S).act == ACT_SET) == (low != LOW_LATENCY_ULTRA));
         }
     CHECK(!strcmp(ui_help(SET_FORMAT, "AVI", 1), "Stop recording first"));
     CHECK(!strcmp(ui_help(SET_FORMAT, "AVI", 0), "Bigger files, simple format"));

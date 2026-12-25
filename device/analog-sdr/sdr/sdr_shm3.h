@@ -54,8 +54,8 @@ typedef struct {
     unsigned fmt;                   /* SHM3_FMT_* */
     volatile unsigned rows_ready;   /* stored rows [0..rows_ready) are final for this gen */
     unsigned reserved0;
-    unsigned long long ts_us;       /* CLOCK_MONOTONIC: staged rows published; at commit, the field's last samples
-                                     * arrived (commit time if unknown). Renderer lat_us= = push - ts_us */
+    unsigned long long ts_us;       /* CLOCK_MONOTONIC: staged rows published; at commit, when the field's last samples
+                                     * were due by the sample clock (n3_field_clock.h; commit time if unknown). Renderer lat_us= = push - ts_us */
     unsigned reserved[6];
 } sdr_shm3_slot_t;
 

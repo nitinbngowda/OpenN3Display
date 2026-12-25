@@ -42,7 +42,10 @@ static const n3_regs_timing n3_regs_timings[] = {
     {2145, 1155, {0x00870058, 0x00020861, 0x002a001f, 0x00020483, 0x43d}, {0x71b, 42}},
     {2216, 1118, {0x00ce0058, 0x000208a8, 0x0005001f, 0x0002045e, 0x41a}, {0x758, 5}},
     {2218, 1117, {0x00d00058, 0x000208aa, 0x0004001f, 0x0002045d, 0x419}, {0x759, 4}},
+    {2145, 1156, {0x00870058, 0x00020861, 0x002b001f, 0x00020484, 0x43e}, {0x71b, 43}}, /* 59.94 Hz with a line more, or one less: */
+    {2145, 1154, {0x00870058, 0x00020861, 0x0029001f, 0x00020482, 0x43c}, {0x71b, 41}}, /* moves the phase 14.4 us a frame */
 };
+#define N3_REGS_MOVING 4 /* the first of these two; the driver does not know them */
 #define N3_REGS_TIMINGS ((int)(sizeof n3_regs_timings / sizeof *n3_regs_timings))
 static const unsigned n3_regs_lcdc_at[5] = {0x08, 0x0c, 0x10, 0x14, 0x1c}, n3_regs_dsi_at[2] = {0x50, 0x5c};
 static volatile uint32_t *n3_regs_lcdc, *n3_regs_dsi;
