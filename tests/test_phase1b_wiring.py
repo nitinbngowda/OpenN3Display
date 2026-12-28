@@ -198,14 +198,16 @@ def test_shm3_line_keeps_its_fields_and_adds_the_timing() -> None:
 
 
 def test_latency_is_field_arrival_to_push() -> None:
-    """lat_us= measures from when the field's last samples arrived at the receiver to the VIDEO0 push."""
+    """lat_us= measures from the end of the field, by the sample clock, to the VIDEO0 push."""
     commit = _function(DAEMON, "shm3_commit")
     assert "n3_lat_capture_us(cap_us, now_us())" in commit
     assert commit.index("n3_lat_capture_us(") < commit.index("sl->ts_us = t;") < commit.index("g_shm->frame_ts_us  = t;")
     worker = _function(DAEMON, "demod_worker_main")
-    # the arrival is looked up before the commit and handed to it; arr2buf_us keeps the same origin
+    # the arrival is looked up before the commit, the sample clock evens it out and the commit gets that;
+    # arr2buf_us is still measured from the arrival itself
     arr = worker.index("const u64 arr = (!late && step_need) ? bb_arrival_us(step_need) : 0ULL;")
-    assert arr < worker.index("++g_shm_seq_counter, 1, NULL, 0u, arr);") < worker.index("p_arr_us += r1 - arr;")
+    end = worker.index("const u64 field_end = n3_field_end(&field_clock, step_need, arr, g_cv_fs);")
+    assert arr < end < worker.index("++g_shm_seq_counter, 1, NULL, 0u, field_end);") < worker.index("p_arr_us += r1 - arr;")
     assert "shm3_commit(slot, 1u, freq_mhz, sig_db, ant_sel, hsync_score, sflags, hud_meta, cap_us);" in DAEMON
     assert "shm3_commit(slot, mode, freq_mhz, sig_db, ant_sel, hsync_score, 0u, 0u, 0ULL);" in DAEMON  # UI screens
     main = _function(DISP, "main")

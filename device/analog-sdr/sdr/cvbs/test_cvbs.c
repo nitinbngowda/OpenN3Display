@@ -156,6 +156,7 @@ static double pulse(const gen_t *g, int h, int *vbi, int *field2)
 }
 
 /* composite at time t (s): blank 0, white 1 */
+static double g_white, g_white_s;        /* a white picture from g_white s on, for g_white_s: what lies below g_cut is noise then */
 static float level(const gen_t *g, double t)
 {
     const cvbs_std_t *S = g->S;
@@ -202,6 +203,7 @@ static float level(const gen_t *g, double t)
         float yy, uu, vv;
         picture(g, 2 * row + par, x, (int)(frame * 2 + f2), &yy, &uu, &vv);
         lvl += yy + a * (uu * sin(ph) + sw * vv * cos(ph));
+        if (g_white_s > 0.0 && t >= g_white && t < g_white + g_white_s) lvl = 1.0;
     }
     return (float)(lvl * (1.0 - low) + low * tip);
 }
@@ -213,6 +215,12 @@ static unsigned g_seed = 12345;
 static double (*g_cnr_at)(double);
 static double g_tilt;                    /* drift of all levels along a field (AC-coupled transmitter), +- codes */
 static double g_detune;                  /* raw steps of 60 kHz that the transmitter is above the tuning */
+/* A change of light on an AC-coupled transmitter: all levels jump by g_step codes at g_step_at s, and come back with g_step_tau */
+static double g_step, g_step_at, g_step_tau;
+/* The end of the receiver's filter: a level below g_cut comes out a little above it, as measured on the goggles */
+static double g_cut;
+/* The radio's DC offset jumps on its 1 ms clock: for 50 samples the carrier is off centre by g_dc_jump of its own size */
+static double g_dc_jump;
 static double g_gap;                     /* lines missing from the stream after 0.15 s, without a mark */
 /* one-line timing glitch (the Sparrow2 RFIC DC update landing on a line's H sync and burst): every g_glitch_every
  * lines, line n with n % g_glitch_every == 7 arrives g_glitch_dt seconds late, sync, burst and picture alike. 0 = off. */
@@ -276,7 +284,7 @@ static run_t run(const gen_t *g, long n, void (*cb)(const cvbs_t *, int, void *)
     const double blank = -29.0 + g_detune, sync = 22.0, gain = sync * g->S->span_ratio;
     double sig_n = g->cnr_db != 0 ? pow(10.0, -g->cnr_db / 20.0) / sqrt(2.0) : 0.0, phase = 0, pi_ = 1, pq_ = 0;
     unsigned seed = g_seed;
-    const int cached = g_sig_key.ok && !g_cnr_at && g_sig_key.S == g->S && g_sig_key.fs == g->fs &&
+    const int cached = g_sig_key.ok && !g_cnr_at && g_dc_jump == 0.0 && g_sig_key.S == g->S && g_sig_key.fs == g->fs &&
                        g_sig_key.cnr == g->cnr_db && g_sig_key.att == g->chroma_att && g_sig_key.picture == g->picture &&
                        g_sig_key.n == n && g_sig_key.seed == g_seed && g_sig_key.bars == bars && g_sig_key.tilt == g_tilt &&
                        g_sig_key.detune == g_detune && g_sig_key.gap == g_gap && g_sig_key.cpm_on == g_cpm.on &&
@@ -289,6 +297,7 @@ static run_t run(const gen_t *g, long n, void (*cb)(const cvbs_t *, int, void *)
         if (g_glitch_every > 0 && (long)floor(tk * g->S->fh) % g_glitch_every == 7) tk -= g_glitch_dt;
         double code = blank + gain * level(g, tk);
         code += g_tilt * sin(2 * M_PI * g->S->fh * 2.0 / (g->S->id == CVBS_PAL ? 625 : 525) * k / g->fs);
+        if (g_step != 0.0 && tk >= g_step_at) code += g_step * exp(-(tk - g_step_at) / g_step_tau);
         if (g_cnr_at && k % 1024 == 0) sig_n = pow(10.0, -g_cnr_at(k / g->fs) / 20.0) / sqrt(2.0);
         if (sig_n > 0.0) {
             phase += M_PI * code / 127.0;
@@ -297,14 +306,16 @@ static run_t run(const gen_t *g, long n, void (*cb)(const cvbs_t *, int, void *)
             seed = seed * 1103515245u + 12345u; double r2 = ((seed >> 8) & 0xffffff) / 16777216.0;
             gn1 = sqrt(-2 * log(r1)) * cos(2 * M_PI * r2); gn2 = sqrt(-2 * log(r1)) * sin(2 * M_PI * r2);
             double i = cos(phase) + sig_n * gn1, q = sin(phase) + sig_n * gn2;
+            if (g_dc_jump > 0 && k > 1500000 && k % 15360 < 50) { const double an = (double)(k / 15360) * 2.4; i += g_dc_jump * cos(an); q += g_dc_jump * sin(an); }
             if (g_cpm.on) code = cpm_step(i, q);
             else code = atan2(q * pi_ - i * pq_, i * pi_ + q * pq_) * 127.0 / M_PI;
             pi_ = i; pq_ = q;
         }
+        if (g_cut != 0.0 && code < g_cut) code = g_white_s > 0.0 ? g_cut - 24 + (double)((uint32_t)(k * 2654435761u) >> 27) : g_cut + 12;
         long c = lround(code);
         sig[k] = (int8_t)(c < -127 ? -127 : (c > 127 ? 127 : c));
     }
-    if (!g_cnr_at) {
+    if (!g_cnr_at && g_step == 0.0 && g_dc_jump == 0.0) {
         g_sig_key.S = g->S; g_sig_key.fs = g->fs; g_sig_key.cnr = g->cnr_db; g_sig_key.att = g->chroma_att;
         g_sig_key.picture = g->picture; g_sig_key.n = n; g_sig_key.seed = g_seed; g_sig_key.bars = bars;
         g_sig_key.tilt = g_tilt; g_sig_key.detune = g_detune; g_sig_key.gap = g_gap; g_sig_key.ok = 1;
@@ -1549,6 +1560,7 @@ static void test_measure(void)
         float t0 = 0, t1 = 0, b0 = 0, b1 = 0;
         const double pred = at + 0.37 + t % 9 - 4, win = (t % 3 ? 1.0 : 3.0) * d.spu;
         const int r0 = measure_ref(&d, &v, pred, win, &e0, &t0, &b0), r1 = cvbs_measure(&d, &v, pred, win, &e1, &t1, &b1, x);
+        if (r1 != 1) { bad += r0; continue; }               /* 2: found at the line's own level, which the reference does not try */
         bad += r0 != r1 || memcmp(&e0, &e1, sizeof e0) || memcmp(&t0, &t1, sizeof t0) || memcmp(&b0, &b1, sizeof b0);
         found += r1;
     }
@@ -1984,6 +1996,167 @@ static void test_raw_grid(int second, const char *path, int intervals)
     free(data);
 }
 
+/* No field may lose its sync when the light changes, and the picture comes back to its brightness. */
+static struct { int n, poor; double before, worst, at, moved; } g_sc;
+static void step_field(const cvbs_t *d, int idx, void *ctx)
+{
+    (void)ctx;
+    if (idx < 6) return;
+    double y = 0;
+    for (int r = 40; r < 200; r += 4)
+        for (int x = 200; x < 440; x += 8) {
+            float R, G, B;
+            px(((const uint32_t *)d->fb)[r * CVBS_W + x], &R, &G, &B);
+            y += (0.3 * R + 0.59 * G + 0.11 * B) / 1200;
+        }
+    g_sc.n++;
+    g_sc.poor += d->active_h_edges * 2 < d->rows;
+    const double line = d->gb * (d->std->id == CVBS_PAL ? 15625 : 15734.2657) / d->cfg.fs, t = cvbs_gt(d, d->lam0 + 100) * line / d->gb;
+    if (idx < 9) { g_sc.before = y; g_sc.at = t - floor(t); }
+    double moved = fabs(t - floor(t) - g_sc.at);
+    if (moved > 0.5) moved = 1 - moved;
+    if (moved > g_sc.moved) g_sc.moved = moved;
+    if (idx >= 12 && fabs(y - g_sc.before) > g_sc.worst) g_sc.worst = fabs(y - g_sc.before);
+}
+
+static void test_light_step(void)
+{
+    const double jump[] = { -1.4, -1.0, 1.0, 1.4 };
+    for (int i = 0; i < 4; i++) {
+        gen_t g = { &CVBS_STD_NTSC_M, 15.36e6, 20, 0.6, 0, 0 };
+        memset(&g_sc, 0, sizeof g_sc);
+        g_step = 22 * jump[i]; g_step_at = 0.205; g_step_tau = 0.1;
+        run(&g, (long)(0.33 * g.fs), step_field, 0);
+        g_step = 0.0;
+        printf("light step %+.1f sync: %d fields, %d without sync, brightness off by %.3f\n", jump[i], g_sc.n, g_sc.poor,
+               g_sc.worst);
+        CHECK(g_sc.n >= 8 && g_sc.poor == 0, "a change of light loses no field");
+        CHECK(g_sc.worst < 0.3, "the picture follows the new level");
+    }
+}
+
+/* A strong light moves the sync tips out of the receiver's filter for a few fields: the line grid must go on by itself. */
+static void test_strong_light(void)
+{
+    const double jump[] = { -1.5, -2.0, -2.5 };
+    for (int pal = 0; pal < 2; pal++)
+        for (int i = 0; i < 3; i++) {
+            gen_t g = { std_of(pal), 15.36e6, 24, 0.6, 0, 0 };
+            memset(&g_sc, 0, sizeof g_sc);
+            g_step = 22 * jump[i]; g_step_at = pal ? 0.245 : 0.205; g_step_tau = 0.1; g_cut = -75;
+            run(&g, (long)((pal ? 0.55 : 0.45) * g.fs), step_field, 0);
+            g_step = g_cut = 0.0;
+            printf("%s strong light %+.1f sync: %d fields, %d without sync, lines moved by %.2f us, brightness off by %.3f\n",
+                   pal ? "PAL" : "NTSC", jump[i], g_sc.n, g_sc.poor, g_sc.moved * (pal ? 64.0 : 63.556), g_sc.worst);
+            CHECK(g_sc.n >= 8 && g_sc.poor == 0, "a strong light loses no field");
+            CHECK(g_sc.moved * 64 < 0.4, "the lines stay in place");
+        }
+}
+
+/* A strong light that stays: lines kept at predicted places are no new edges, and the grid must not be fitted to the old ones again and
+ * again. That moved the lines by 0.04 us here, and by 2 us in recordings of a 15 Hz strobe. */
+static void test_grid_waits(void)
+{
+    for (int pal = 0; pal < 2; pal++) {
+        gen_t g = { std_of(pal), 15.36e6, 24, 0.6, 0, 0 };
+        memset(&g_sc, 0, sizeof g_sc);
+        g_step = 22 * -2.5; g_step_at = pal ? 0.245 : 0.205; g_step_tau = 1.0; g_cut = -75;
+        run(&g, (long)((pal ? 0.55 : 0.45) * g.fs), step_field, 0);
+        g_step = g_cut = 0.0;
+        printf("%s light that stays: %d fields, lines moved by %.3f us\n", pal ? "PAL" : "NTSC", g_sc.n, g_sc.moved * (pal ? 64.0 : 63.556));
+        CHECK(g_sc.n >= 8 && g_sc.moved * 64 < 0.025, "the line grid waits for new edges");
+    }
+}
+
+/* Another antenna on a weak signal: the decoder starts over in the middle of the noise. It looks for the rhythm it knows, where a
+ * search from nothing finds no line. */
+#ifndef CARRY_DB
+#define CARRY_DB 3.0
+#endif
+static double carry_cnr(double t) { return t < 0.15 ? 24.0 : CARRY_DB; }
+static struct { double at, first, last, off; int fields, wrong; } g_ca;
+static void carry_field(const cvbs_t *d, int idx, void *ctx)
+{
+    const double per = (double)*(const int *)ctx * 0.5 * d->L_nom, now = cvbs_gt(d, d->lam0) - 0.5 * d->par * d->gb;
+    if (idx == 12) { g_ca.at = now; cvbs_restart((cvbs_t *)d); return; }
+    if (idx < 12) return;
+    const double n = (now - g_ca.at) / per, e = (n - floor(n + 0.5)) * per / d->spu;
+    if (!g_ca.fields++) g_ca.first = n;
+    g_ca.last = n;
+    if (fabs(e) > fabs(g_ca.off)) g_ca.off = e;
+    g_ca.wrong += fabs(e) > 1.0;
+}
+static void test_another_antenna(void)
+{
+    for (int pal = 0; pal < 2; pal++) {
+        gen_t g = { std_of(pal), 15.36e6, 24, 0.6, 0, 0 };
+        int half_lines = pal ? 625 : 525;
+        memset(&g_ca, 0, sizeof g_ca);
+        g_cnr_at = carry_cnr;
+        run(&g, (long)((pal ? 0.55 : 0.45) * g.fs), carry_field, &half_lines);
+        g_cnr_at = 0;
+        printf("%s another antenna at %.0f dB: back after %.0f fields, %d fields, %d out of place, at most %.2f us\n", pal ? "PAL" : "NTSC",
+               CARRY_DB, g_ca.first, g_ca.fields, g_ca.wrong, g_ca.off);
+        CHECK(g_ca.fields >= 8 && g_ca.first <= 3.5, "the lock is back after an antenna change on a weak signal");
+        CHECK(!g_ca.wrong, "the field is where it was");
+    }
+}
+
+/* The brightest light: the picture is white and the whole blanking interval is out of the filter, noise in its place. */
+static void test_blanking_gone(void)
+{
+    for (int pal = 0; pal < 2; pal++) {
+        gen_t g = { std_of(pal), 15.36e6, 30, 0.6, 0, 0 };
+        memset(&g_sc, 0, sizeof g_sc);
+        g_step = -22 * 3.0; g_step_at = g_white = pal ? 0.245 : 0.205; g_step_tau = 0.3; g_cut = -75; g_white_s = 0.1;
+        run(&g, (long)((pal ? 0.55 : 0.45) * g.fs), step_field, 0);
+        g_step = g_cut = g_white_s = 0.0;
+        printf("%s blanking gone: %d fields, %d without sync, lines moved by %.2f us\n", pal ? "PAL" : "NTSC", g_sc.n, g_sc.poor,
+               g_sc.moved * (pal ? 64.0 : 63.556));
+        CHECK(g_sc.n >= 8 && g_sc.poor <= 1, "the brightest light costs one field at most");
+        CHECK(g_sc.moved * 64 < 0.6, "the lines stay in place");
+    }
+}
+
+/* Short light or dark lines: 12-pixel pieces that stand out of an even picture, a field */
+static struct { int n, pieces; } g_dl;
+static void dc_field(const cvbs_t *d, int idx, void *ctx)
+{
+    (void)ctx;
+    int rows, par;
+    const uint8_t *y = (const uint8_t *)cvbs_field(d, &rows, &par);
+    if (idx < 10) return;
+    long sum = 0;
+    for (int r = 2; r < rows - 2; r++) for (int x = 16; x < 616; x++) sum += y[r * YR + x];
+    const double mean = (double)sum / ((rows - 4) * 600.0);
+    for (int r = 2; r < rows - 2; r++)
+        for (int x = 16; x < 616; x += 12) {
+            int t = 0;
+            for (int k = 0; k < 12; k++) t += y[r * YR + x + k];
+            g_dl.pieces += fabs(t / 12.0 - mean) > 12;
+        }
+    g_dl.n++;
+}
+
+static void test_dc_lines(void)
+{
+    /* { grey %, jump, most pieces a field }; without the repair 40 to 56 in every case */
+    static const struct { int grey; double dc, most; } C[] = { {5, 0.9, 2}, {100, 0.9, 2}, {5, 1.2, 5}, {100, 1.2, 5} };
+    for (int pal = 0; pal < 2; pal++)
+        for (int i = 0; i < 4; i++) {
+            gen_t g = { std_of(pal), 15.36e6, 34, 1.0, 0, 100 + C[i].grey };
+            tune_base(CVBS_PRESET_HYBRID, CVBS_DEINT_BOB, CVBS_MODE_COLOR);
+            g_tune.ext_magic = CVBS_CFG_EXT_MAGIC; g_tune.mono_comb = 1; g_tune.n_strips = CVBS_STRIPS_MAX;
+            memset(&g_dl, 0, sizeof g_dl);
+            g_dc_jump = C[i].dc;
+            run(&g, (long)(0.4 * g.fs), dc_field, 0);
+            g_dc_jump = 0; g_tune_on = 0;
+            const double got = g_dl.n ? (double)g_dl.pieces / g_dl.n : 1e9;
+            printf("%s DC jump %.1f, grey %3d%%: %d fields, %.1f pieces of line a field\n", pal ? "PAL" : "NTSC", C[i].dc, C[i].grey, g_dl.n, got);
+            CHECK(g_dl.n >= 6 && got <= C[i].most, "short lines left in the picture");
+        }
+}
+
 int main(int argc, char **argv)
 {
     for (int i = 0; i < 2; i++) {
@@ -2063,7 +2236,12 @@ int main(int argc, char **argv)
     }
     CHECK(d->have_grid && view.wr >= 35ULL * cfg.fs, "COAST must continue past 30 seconds");
     CHECK(d->blanking_corrections == 0, "flat input must not steer horizontal phase");
+    d->ae_black = 0.2f;
+    d->ae_gain = 1.7f;
+    cvbs_restart(d);
+    CHECK(d->ae_black == 0.2f && d->ae_gain == 1.7f && !d->have_grid, "another antenna: a new grid, the same auto level");
     cvbs_reset(d);
+    CHECK(d->ae_black == 0.0f && d->ae_gain == 1.0f, "another channel: auto level from the start");
     d->hist_n = 1;
     d->hist_par[d->hh] = 0;
     d->hist[d->hh][CVBS_W] = 0xff00ff00u;
@@ -2129,6 +2307,12 @@ int main(int argc, char **argv)
     test_gaps();
     test_h_return();
     test_level_drift();
+    test_light_step();
+    test_strong_light();
+    test_grid_waits();
+    test_another_antenna();
+    test_blanking_gone();
+    test_dc_lines();
     test_carrier();
     test_phase1a();
     printf(fails ? "cvbs: %d FAILED\n" : "cvbs: ALL PASS\n", fails);

@@ -131,7 +131,8 @@ typedef struct cvbs cvbs_t;
 uint32_t cvbs_sizeof(void);
 void     cvbs_init(cvbs_t *d, const cvbs_cfg_t *cfg);
 void     cvbs_config(cvbs_t *d, const cvbs_cfg_t *cfg);
-void     cvbs_reset(cvbs_t *d);                         /* drop lock (retune, antenna, epoch restart) */
+void     cvbs_reset(cvbs_t *d);                         /* drop lock (retune, epoch restart) */
+void     cvbs_restart(cvbs_t *d);                       /* the same for another antenna: one camera, so auto_level goes on where it was */
 
 int      cvbs_has_grid(const cvbs_t *d);
 int      cvbs_field_open(const cvbs_t *d);   /* strips of a field are out and it is not closed yet: a new deint or preset
