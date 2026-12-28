@@ -501,6 +501,11 @@ static int djirec_run(void) {
     dr_say(0, "starting");
     dr_limit(DR_CALL_US);
     (void)dr_watch(); /* the first avc.status before anything that can block: the renderer waits for it */
+    if (!avc_claim()) {
+        code = dr_finish(1, "error:live feed on");
+        (void)dr_watch();
+        return code;
+    }
     if (pthread_create(&thread, NULL, dr_thread, NULL))
         return 3;
     while ((code = dr_watch()) < 0)

@@ -47,11 +47,15 @@ static int g_stop;
 static struct {
     int card, room, su, opt_out, runs; /* runs: init.svc.dji_media_server */
     int request, parent;
+    int feed; /* the live feed has the encoder */
     uint64_t stop_at, term_at, orphan_at, full_at, pause_at; /* the pilot's stop, SIGTERM, the renderer
                                                                    * dies, the card is full, the service is paused */
 } env;
 static int sd_card_present(void) {
     return env.card;
+}
+static int avc_claim(void) { /* the encoder is free unless the live feed has it */
+    return !env.feed;
 }
 static int dr_room(void) {
     return env.room;
@@ -525,6 +529,9 @@ static void test_not_available(void) {
     reset();
     no_library = 1;
     CHECK(run_worker() == 3 && !mark.exists);
+    reset();
+    env.feed = 1; /* the live feed has the encoder: DJI's service is not even asked */
+    CHECK(run_worker() == 1 && !strcmp(seen.state, "error:live feed on") && !srv.gets && !srv.starts && !mark.exists);
 }
 static void test_blocked_start(void) {
     srv.block_start = 5 * S; /* pass() checks that avc.status stays fresh all the time */
