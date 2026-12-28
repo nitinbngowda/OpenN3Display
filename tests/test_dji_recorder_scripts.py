@@ -199,8 +199,8 @@ def test_worker_gets_6_s_to_close_djis_clip(tmp_path: Path) -> None:
     _goggles(tmp_path)
     assert _stop(tmp_path, worker_ticks=99)[0] == "--djirec-stop\n"
     assert (tmp_path / "naps").read_text().split("\n").count("sleep 0.1") == 60
-    # The renderer first: it would start its own recorder for the killed one.
-    assert (tmp_path / "pkills").read_text().split("\n")[:2] == ["renderer disp_stop", "pkill -9 -x n3_avc"]
+    # The live feed first, then the renderer: it would start its own recorder for the killed one.
+    assert (tmp_path / "pkills").read_text().split("\n")[:3] == ["pkill -x n3_feed", "renderer disp_stop", "pkill -9 -x n3_avc"]
 
 
 def test_su_warns_and_keeps_the_mark(tmp_path: Path) -> None:

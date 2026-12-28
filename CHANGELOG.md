@@ -2,6 +2,18 @@
 
 All notable changes to **OpenN3Display** are documented in this file.
 
+## [Unreleased]
+
+- **Clean Feed: the Analog picture live on the PC over USB, for OBS or any player (`n3_feed.h`, `n3_stream.h`, `cleanfeed.py`).**
+  - New **Clean Feed** page next to **Stream**: one button starts and stops it, and the page shows the address (`tcp://127.0.0.1:5573`), the OBS settings, the pictures per second that arrive and the players connected. See [docs/CLEAN_FEED.md](docs/CLEAN_FEED.md).
+  - The goggles encode the received picture without menu or status line at its own size (640x480 NTSC, 640x576 PAL, H.264 High, about 8 Mbit/s, a key picture every 30) with the hardware encoder, beside the running session. On N3, before v0.7.0: 48 to 60 of 60 pictures a second sent, the session stayed at 60 fps, arrival to screen at most about 0.4 ms longer. Not measured again on v0.7.0. Scaling to 1080p on the goggles first reached only 24 pictures a second, so the PC scales.
+  - The stream never holds the goggles back: the sink does not block, a slow reader loses pictures up to the next key picture, and the worker ends by itself after 30 s without a reader or 10 s without anything from the receiver.
+  - It follows the camera: NTSC and PAL at their own size and rate. A lost signal, a channel change or a scan no longer ends it. Tested on a PC with generated signals.
+  - It goes on by itself after an interruption: a change between NTSC and PAL, Analog closed and opened again on the goggles, the cable pulled, the PC asleep. The app starts the goggles' end again and the players stay connected; the page says what it waits for. Tested on a PC with ffmpeg, ffplay and OBS 30.2.2, and on N3 with a player connected throughout: the picture was back 3.9 s after the worker was killed, and 41.5 s after Analog was closed on the goggles and opened again (most of that is Analog's own start). With the USB cable pulled for 11 s and for 63 s it was back about 6 s after the cable. A real PAL camera has not been tried live.
+  - The worker's picture queue, which our own MP4 recorder shares, also takes the picture before the newest when it looks late, instead of losing it, and `feed.status` counts the pictures taken, missed, and missed because the queue was full. On N3 this did not bring more pictures: 58.2 a second against 57.8 before, within the spread of the runs (55.7 to 59.8, before v0.7.0).
+  - **Record on this PC (`feedrecord.py`):** one button saves the feed to `Videos\OpenN3Display` as an MP4 while players and OBS run. Nothing is encoded again and the goggles do nothing extra. The file keeps real time when pictures are missing, carries the 4:3 or 16:9 shape, survives a crash up to about the last second, and is completed when the feed stops or is interrupted, the disk fills up or the app is closed. After an interruption the recording goes on in a new file. Tested with saved N3 streams through the real relay, and live on N3 (a minute in one file, and three files across interruptions: all decode without errors).
+  - One encoder, one user: recording on the goggles, with DJI's recorder or ours, and Clean Feed refuse each other with a clear message (`avc.lock`, `djirec.active`). With DJI's recorder this is `[OFFLINE]`. The goggles hand the SD card to the PC while the USB cable is in, so expect no recording on the goggles beside the feed.
+
 ## [0.7.0] — (2026-12-27)
 
 Measured on one DJI Goggles N3 (`01.00.0900`) with one NTSC camera. `[LIVE]` was seen on the goggles, `[OFFLINE]` only on a PC. Section numbers (§) are in [ANALOG_RESEARCH.md](docs/ANALOG_RESEARCH.md).

@@ -97,6 +97,18 @@ def find_ffmpeg(preferred: str = "") -> str:
     return "ffmpeg"
 
 
+def find_ffplay() -> str:
+    """ffplay next to the bundled or installed ffmpeg, or "" when this PC has none."""
+    for cand in _portable_bin_candidates("ffplay.exe"):
+        if cand.is_file():
+            return str(cand)
+    found = shutil.which("ffplay")
+    if found:
+        return found
+    beside = Path(find_ffmpeg()).with_name("ffplay.exe")
+    return str(beside) if beside.is_file() else ""
+
+
 def find_adb(preferred: str = "") -> str:
     """Locate adb.exe from preferred override, bundled portable bin/, PATH, Android SDK or WinGet."""
     if preferred and Path(preferred).is_file():

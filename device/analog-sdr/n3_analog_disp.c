@@ -1915,13 +1915,23 @@ int main(int argc, char **argv)
      * in the middle of a line, with the next of our own lines (stderr) glued to it, and the last ones never. */
     setvbuf(stdout, NULL, _IOLBF, 4096);
     if (argc == 2 && !strcmp(argv[1], "--avc-test"))
-        _exit(avc_run(1, 1));
+        _exit(avc_run(1, 1, 0, 0));
     if (argc == 3 && !strcmp(argv[1], "--avc"))
-        _exit(avc_run(0, atoi(argv[2])));
+        _exit(avc_run(0, atoi(argv[2]), 0, 0));
     if (argc == 2 && !strcmp(argv[1], "--djirec"))
         _exit(djirec_run());
     if (argc == 2 && !strcmp(argv[1], "--djirec-stop"))
         _exit(djirec_stop_run());
+    /* The live feed for a PC (n3_stream.h), started by the PC app: --avc-stream <16:9> <port> [seconds]
+     * sends the received picture, --avc-stream-test <port> <seconds> colour bars without a receiver. */
+    const int feed_test = argc == 4 && !strcmp(argv[1], "--avc-stream-test") && atoi(argv[2]) && atoi(argv[3]) > 0;
+    if (feed_test || ((argc == 4 || argc == 5) && !strcmp(argv[1], "--avc-stream") && atoi(argv[3]))) {
+        feed_status("starting");
+        int rc = feed_test ? avc_run(1, 1, atoi(argv[2]), (unsigned)atoi(argv[3]))
+                           : avc_run(0, atoi(argv[2]), atoi(argv[3]), argc == 5 ? (unsigned)atoi(argv[4]) : 0);
+        feed_status(feed_end);
+        _exit(rc);
+    }
     const char *shm_path = DEFAULT_SHM_PATH;
     const char *cmd_path = DEFAULT_CMD_PATH;
     int synth_test = 0;

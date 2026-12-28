@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""The four pages and the goggles panel. They show a flow.Model and report clicks."""
+"""The five pages and the goggles panel. They show a flow.Model and report clicks."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ from typing import Any, Callable, Sequence
 
 from .. import flow
 from ..analog import FPV_BANDS, channel_freq_mhz
+from ..cleanfeed import ADDRESS, FEED_NAME, FeedStats
 from ..config import StreamConfig
 from ..flow import Model, Offer, Side, Strip
 from .taskcard import RowList, TaskCard, bullet
@@ -457,6 +458,104 @@ class StreamPage(Page):
         running = on or stopping
         stack([(self.setup, need_setup), (self.hero, not need_setup), (self.live, running),
                (self.settings, not running)], self.theme.px(GAP))
+
+
+# ------------------------------------------------------------------ Clean Feed
+
+
+class FeedPage(Page):
+    """The Analog picture on this PC: one button, where to point OBS, and what arrives."""
+
+    name = FEED_NAME
+
+    def __init__(self, parent: tk.Misc, theme: Theme, act: Act) -> None:
+        super().__init__(parent, theme, act)
+        px = theme.px
+        self._hero_action = "feed"
+        self.hero, h = self._panel(22)
+        self.start = Button(h, theme, f"Start {FEED_NAME}", lambda: act(self._hero_action))
+        self.start.pack(side="right", padx=(px(20), 0))
+        words = frame(h)
+        words.pack(side="left", fill="x", expand=True)
+        self.title = Text(words, FEED_NAME, theme.title, wrap=True)
+        self.title.pack(anchor="w", fill="x")
+        self.sub = Text(words, flow.FEED_SUB, theme.body, fg=SUB, wrap=True)
+        self.sub.pack(anchor="w", fill="x", pady=(px(4), 0))
+
+        self.live, v = self._panel(20)
+        grid = frame(v)
+        grid.pack(fill="x")
+        self.stats: dict[str, tk.Label] = {}
+        for i, (key, unit, label) in enumerate((("fps", "fps", "Pictures arriving"), ("mbps", "Mbps", "Bitrate"),
+                                                ("frames", "", "Pictures so far"), ("viewers", "", "Players connected"))):
+            grid.grid_columnconfigure(i % 2, weight=1, uniform="stat")
+            tile = Box(grid, theme, bg=SOFT, outside=CARD, radius=16)
+            tile.grid(row=i // 2, column=i % 2, sticky="ew", padx=(px(10) if i % 2 else 0, 0), pady=(px(10) if i > 1 else 0, 0))
+            inner = frame(tile)
+            inner.pack(fill="x", padx=px(18), pady=px(14))
+            number = frame(inner)
+            number.pack(anchor="w")
+            self.stats[key] = Text(number, "–", theme.title)
+            self.stats[key].pack(side="left")
+            Text(number, unit, theme.bold, fg=SUB).pack(side="left", anchor="s", padx=(px(6), 0), pady=(0, px(4)))
+            Text(inner, label, theme.small, fg=SUB).pack(anchor="w")
+
+        self.record, r = self._panel(18)
+        self._record_action = "feed_record"
+        self.record_button = small_button(r, theme, "Record", lambda: act(self._record_action))
+        self.record_button.pack(side="right", padx=(px(8), 0))
+        small_button(r, theme, "Open folder", lambda: act("open_clips")).pack(side="right", padx=(px(8), 0))
+        words = frame(r)
+        words.pack(side="left", fill="x", expand=True, padx=(0, px(8)))
+        self.record_title = Text(words, "", theme.bold, wrap=True)
+        self.record_title.pack(anchor="w", fill="x")
+        self.record_sub = Text(words, "", theme.small, fg=SUB, wrap=True)
+        self.record_sub.pack(anchor="w", fill="x")
+
+        self.where, w = self._panel(18)
+        line = frame(w)
+        line.pack(fill="x")
+        self.preview = small_button(line, theme, "Open a preview", lambda: act("feed_preview"))
+        self.preview.pack(side="right", padx=(px(8), 0))
+        small_button(line, theme, "Copy address", lambda: act("feed_copy")).pack(side="right", padx=(px(8), 0))
+        words = frame(line)
+        words.pack(side="left", fill="x", expand=True)
+        Text(words, "Address", theme.label, fg=SUB).pack(anchor="w")
+        Text(words, ADDRESS, theme.bold).pack(anchor="w")
+        Text(w, "In OBS", theme.bold).pack(anchor="w", pady=(px(18), px(4)))
+        for i, step in enumerate(flow.FEED_OBS, 1):
+            Text(w, f"{i}. {step}", theme.small, fg=SUB, wrap=True).pack(anchor="w", fill="x", pady=px(2))
+        Text(w, flow.FEED_OBS_NOTE, theme.small, fg=SUB, wrap=True).pack(anchor="w", fill="x", pady=(px(10), 0))
+
+    def show_stats(self, stats: FeedStats) -> None:
+        for key, text in (("fps", f"{stats.fps:.0f}"), ("mbps", f"{stats.mbps:.1f}"), ("frames", f"{stats.frames:,}"),
+                          ("viewers", str(stats.viewers))):
+            self.stats[key].configure(text=text)
+
+    def clear_stats(self) -> None:
+        for label in self.stats.values():
+            label.configure(text="–")
+
+    def show_recording(self, m: Model) -> None:
+        card = flow.record_card(m)
+        self._record_action = card.action
+        self.record_title.configure(text=card.title, fg=TONES.get(card.tone, FG))
+        self.record_sub.configure(text=card.sub)
+        self.record_button.update_button(text=card.button, enabled=card.enabled,
+                                         kind="warn" if card.action == "feed_record_stop" else "ghost")
+
+    def show(self, m: Model, cfg: StreamConfig) -> None:
+        if not self._present(m, None):
+            return
+        self.show_recording(m)
+        hero = flow.feed_hero(m)
+        self._hero_action = hero.action
+        self.title.configure(text=hero.title)
+        self.sub.configure(text=hero.sub)
+        self.start.update_button(text=hero.button, enabled=hero.enabled, kind="ghost" if m.feed else "main")
+        self.preview.update_button(enabled=m.feed and m.ffplay)
+        stack([(self.hero, True), (self.live, m.feed), (self.record, m.feed or m.feed_rec is not None), (self.where, True)],
+              self.theme.px(GAP))
 
 
 # ------------------------------------------------------------------ Device
