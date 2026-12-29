@@ -75,6 +75,10 @@ static uint64_t thread_us(void) { return now_us(); }
 #define syscall(nr, at, op, was, ts, a, b) wait_us_or_more((const unsigned *)(at), (was), (ts)->tv_nsec / 1000)
 #define cubic_render_rows(...) rows_drawn()
 #define SCAN_FIFO 21
+/* n3_lcd_phase.h: the LCD keeps DJI's timing here */
+static int n3_lcd_quiet(void) { return 0; }
+static int n3_lcd_ours(void) { return 0; }
+static void n3_lcd_rows_least(int us) { (void)us; }
 #include "n3_scan_out.h"
 
 #ifndef LCD_US

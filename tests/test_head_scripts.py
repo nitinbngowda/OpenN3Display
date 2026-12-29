@@ -217,6 +217,7 @@ daemon_running() {{ return 1; }}
 pgrep() {{ return 1; }}
 mark_is_ours() {{ return 1; }}
 check_vendor_stamp() {{ :; }}
+lcd_step_retry() {{ :; }}
 NAPS=0
 sleep() {{ echo "$1" >> naps.log; NAPS=$((NAPS + 1)); [ -e run/head_stop ] || echo NOT_ASKED; {on_nap or ':'}; }}
 {_func(src, "end_head_reader").replace("/proc/", "./proc/")}{gate}echo STARTS

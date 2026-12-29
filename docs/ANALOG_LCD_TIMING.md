@@ -118,6 +118,25 @@ from `VIDEO0` to the display's buffer change. It was given up for what it needs:
 
 **Early rows and Ultra** sent a surface before its lower rows were drawn, with the LCD in step. Rows ahead of the scan do the same for every row, at 60 Hz.
 
+## Experimental: rows ahead of the scan with the LCD in step
+
+Rows ahead of the scan wait as long as the two clocks happen to stand: at 60 Hz the wait slides through a whole refresh and one picture is shown twice every 17 s. Here the control that was removed is back (`n3_lcd_phase.h`), always on with a steady NTSC camera, and holds the LCD at a phase where the rows are just in time.
+
+- **The phase** is learned from the fields: the renderer says how early the VSYNC may come with every row in time (`scan_least_of`, `n3_lcd_rows_least`). The lock aims 2.2 ms above that, and a phase from 0.8 to 3.6 ms above it is left alone.
+- **Drift is corrected without going back to 60 Hz** (`n3_lcd_step`): some frames have 1156 or 1154 lines, which moves the phase 14.4 us a frame. It still takes two changes of the timing.
+- A camera that drifts more than about 32 ppm, or one with PAL, gets DJI's timing. So does every session where DJI's own 59.94 Hz runs already.
+- `[OFFLINE]` From the antenna to the LCD's middle row, simulated: about 8 ms, against 14.9 ms on average and 22.6 ms at most at 60 Hz. After late rows it is a refresh more until the picture catches up.
+- `[LIVE]` 27 December 2026, one N3 and one NTSC camera, tethered: 4 min in step, then 67 s with `no_lcd_step`, same build and channel, before `scan_guess` and with the same limits of the phase as now. From the end of a field to the VSYNC that shows it: 6.5 ms less in step. 14,752 pictures at 59.4 fps or more, 1 with late rows. Seven times a field came late and the picture was a refresh behind for about a second. The wait is from the log; nothing was filmed.
+- `[LIVE]` A session of 5 min before that saw one correction (2.2 ms, camera at -5.3 ppm), without a failure of the link. The picture was a refresh behind 37 % of that time, because catching up needed 240 fields in a row with time to spare. In step 60 are enough now, and a few without only delay it (`SCAN_AGAIN_STEP`).
+- `[LIVE]` 15 min in step, the limits still 0.8 ms closer: 55 pictures left out, 22 to 23 fields a minute too late once the phase was less than 0.9 ms above the least one, 58.9 fps in the worst report. With 1.5 to 4.3 ms: 54,474 pictures, 1 with late rows, 6 left out, 59.4 fps or more, one correction, no failure of the link.
+- **The next field goes out before it begins** (`scan_guess`): in step with a steady camera its picture is sent 5 ms before the VSYNC, and the rows follow. Three fields in a row that are not on time, or a gap, end that, until 30 are. So the phase can be 0.7 ms closer. The price: a field that is too late has a strip of the picture before, for one refresh, where a whole picture was repeated before.
+- `[LIVE]` 28 December 2026, the same generator and way of counting as in the next line, 15 min in step: 54,240 pictures, none repeated, left out or with rows of two fields in the numbers, `rows_late` 2, 59.4 fps or more, six corrections. In another run 5.7 ms earlier on average than at 60 Hz (100 s against 60 s).
+- `[LIVE]` 28 December 2026, a generator that numbers its fields instead of the camera, the numbers read back from the surfaces that went to the LCD (not from its light): 6 min in step, 21,840 pictures, none repeated, left out or with rows of two fields, 59.4 fps or more, two corrections (generator at 19 ppm). One was left out about 7 s after the lock, before the count.
+- `[LIVE]` Earlier versions, 27 and 28 December 2026: sent 1.8 ms before the VSYNC, and ended by a single late field: 58.5 fps in the worst report of 15 min, 16 pictures with late rows (camera). Sent 3 ms before: 2 repeated and 1 with old rows in 4 min (generator); for one of the two the thread had woken up 2.1 ms late, the other is not explained. Sent 5 ms before, with the camera (28 December 2026, this bundle on v0.7.0): 7 min in step in two sessions, the second with a torch and movement: 26,041 pictures, 2 with late rows, none left out, 59.4 fps or more, 7.7 ms earlier on average than 1 min at 60 Hz (from the log). No correction was needed (camera at -5 to -7 ppm).
+- **What is written above about changes still holds:** some can be seen, and about 1 in 100 left the panel's link failing, which the watcher repairs. Three sessions on goggles are too few to see that.
+
+The bench file `no_lcd_step` turns it off.
+
 ## Glass to glass
 
 `[LIVE]` Light to screen, counted in 240 fps frames (4.17 ms each) from a torch, NTSC on F1, two antennas, tethered, 24 December 2026:
@@ -146,6 +165,7 @@ Files in `/data/local/tmp/odji/`. None is needed in normal use.
 | Switch | Effect | Read |
 | --- | --- | --- |
 | `no_rows_ahead` | whole pictures, in the receiver and the renderer, still at 60 Hz. To compare with | at start |
+| `no_lcd_step` | the LCD keeps DJI's timing (experimental part above) | at start |
 | `no_tail_overlap`, or `set-tail-overlap 0` in `analog.cmd` | the last strip goes to the renderer whole | at start / at once |
 
 `exp_race` (`n3_vsync.h`) works only with `no_rows_ahead`. `exp_di_par` is gone: what it did is normal now.

@@ -25,6 +25,8 @@ Measured on one DJI Goggles N3 (`01.00.0900`) on 2026-12-28. `[LIVE]` was seen o
   - The messages no longer say "100% stock": the app doesn't look for other mods.
 - **Uninstall with this version or a newer one.** The app of v0.7.0 doesn't know the new file and leaves it on the goggles.
 - **Not tested:** other games, and tilt inside a game; sessions longer than 5 minutes; dropped video pictures while a game runs; the cable pulled and back within 10 s; the delay between head and picture; whether a stream starts later with head tracking (four starts each varied too much to tell); a linked drone; streaming straight after an O4 link; other firmware; a second N3.
+- **Analog: picture.** A sudden change of light no longer makes the picture jump, lines cut short are repaired, and a change of antenna keeps the sync. `[OFFLINE]` Over 18 antenna changes with a generator as the camera, 22 fields never came, 50 before. `[LIVE]`
+- **Analog, experimental: the LCD in step with an NTSC camera**, together with rows ahead of the scan ([ANALOG_LCD_TIMING.md](docs/ANALOG_LCD_TIMING.md)). Pictures came out 6.5 ms earlier on average than at 60 Hz, before the next field was sent ahead (4 minutes, one camera). Now, with a generator that numbers its fields: 54,240 pictures in 15 minutes, none repeated, skipped or mixed. With a camera, 26,041 pictures in 7 minutes: 2 with late rows, none left out. `[LIVE]` on one N3
 
 ## [0.7.0] — (2026-12-27)
 

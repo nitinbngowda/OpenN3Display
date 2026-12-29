@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Rows drawn just ahead of the LCD's scan, at DJI's 60 Hz: n3_scan.h and n3_scan_out.h run against a made-up camera, receiver and LCD
+"""Rows drawn just ahead of the LCD's scan, at DJI's timings and in step with the camera: n3_scan.h and n3_scan_out.h run against a made-up camera, receiver and LCD
 (device/analog-sdr/test_n3_scan_out.c), and the main loop hands VIDEO0 over cleanly. No hardware."""
 from __future__ import annotations
 
@@ -46,7 +46,7 @@ def _play(exe: Path, cases: range | list[int]) -> str:
 
 def test_every_camera_against_the_lcd(tmp_path: Path) -> None:
     """0: the clock and the rules alone; the last one: VIDEO0 keeps every surface, and the program has to end as next_surface() does."""
-    assert f"#define LAST {CASES} " in _text("test_n3_scan_out.c") and CASES == 33
+    assert f"#define LAST {CASES} " in _text("test_n3_scan_out.c") and CASES == 46
     exe = _build(tmp_path)
     assert _play(exe, range(CASES)) == ""
     assert "VIDEO0 frame recycle timeout" in _play(exe, [CASES])
@@ -72,7 +72,7 @@ def test_the_thread_test_sees_a_fault(tmp_path: Path, good: str, bad: str) -> No
 
 @pytest.mark.parametrize("good, bad, case, name", [
     ("#define SCAN_SPARE_US 500 ", "#define SCAN_SPARE_US -1200 ", 10, "NTSC, slow strips"),                             # old rows after the scan
-    ("    return v - SCAN_SPARE_US - SCAN_RESERVE_US - f->extra - (f->first + f->need);", "    return 1;", 8, "PAL"),    # a field that is too slow
+    ("    return v - SCAN_SPARE_US - SCAN_RESERVE_US - scan_extra(f) - (f->first + f->need);", "    return 1;", 8, "PAL"),    # a field that is too slow
     ("- (f->first + f->need);", "- f->first;", 8, "PAL"),                                                                # PAL's lines are slower
     ("    if (from < not_before + SCAN_PERIOD_US / 2) from = not_before + SCAN_PERIOD_US / 2;\n", "", 2, "NTSC"),         # two for one VSYNC
     ("#define SCAN_LATCH_US 1250 ", "#define SCAN_LATCH_US 100 ", 0, "clock"),
@@ -80,11 +80,12 @@ def test_the_thread_test_sees_a_fault(tmp_path: Path, good: str, bad: str) -> No
     ("(k && !fits && ++c->odd < 8)", "(0)", 9, "NTSC, late stamps"),                                                     # late stamps move the clock
     ("dt > -SCAN_PERIOD_US / 2 && dt <", "dt > 0 && dt <", 9, "NTSC, late stamps"),                                      # and one after a very late one
     ("16683.273 / 1119, 19 }", "16683.273 / 1119, 80 }", 32, "59.94: late stamps, slow strips"),                         # where the rows are, at 59.94 Hz
-    ("i < SCAN_LCDS && (period <", "i < 1 && (period <", 0, "clock"),
+    ("i < SCAN_OURS && (period <", "i < 1 && (period <", 0, "clock"),
     ("is < SCAN_LCDS && idle)", "is < SCAN_LCDS)", 0, "clock"),                                                         # while a picture is out
     ("off >= -1000;", "off >= -3000;", 0, "clock"),
-    ("        if (scan_leave_out(&o->again, scan_slack_before(&o->feed, gen, v))) {", "        if (0) {", 5, "camera at 60.002"),
-    ("a->good < SCAN_AGAIN && a->fair < SCAN_AGAIN_FEW", "a->good < SCAN_AGAIN", 18, "60.00, another phase"),
+    ("        if (scan_leave_out(&o->again, scan_slack_before(&o->feed, gen, v) + (scan_ours ? SCAN_GUESS_US : 0), scan_ours)) {", "        if (0) {", 5, "camera at 60.002"),
+    ("a->good < SCAN_AGAIN && a->fair < (in_step ? SCAN_AGAIN_STEP : SCAN_AGAIN_FEW)", "a->good < SCAN_AGAIN", 18, "60.00, another phase"),
+    ("SCAN_GUESS_US : 0), scan_ours)) {", "SCAN_GUESS_US : 0), 0)) {", 40, "in step, uneven strips, earliest"),
     ("    const int now = gen == f->gen && f->steps, then = gen == f->before;", "    const int now = 0, then = gen == f->before;", 23, "60.00, the next field not begun"),
     ("        if (dt >= -1000 && dt <= 3000) c->odd = 0;\n", "", 0, "clock"),
     ("    if (now <= v + scan_at(y)) return y;\n", "    return y;\n", 11, "NTSC, drawing stalls"),                        # goes on behind the scan
@@ -93,24 +94,26 @@ def test_the_thread_test_sees_a_fault(tmp_path: Path, good: str, bad: str) -> No
     ("                scan_took(&o->count, SCAN_IN_DRAW, (double)now_us() - now); /* it stood still until both fields were gone */\n", "", 24, "NTSC, a block hangs"),
     ("        cubic_cache_reset(&o->cache);\n        scan_take_ui(o);\n", "        scan_take_ui(o);\n", 1, "pictures"),
     ("if (to > y + SCAN_BLOCK) to = y + SCAN_BLOCK;", "if (to > y + SCAN_BLOCK) to = y + 2 * SCAN_BLOCK, y += 2;", 1, "pictures"),
-], ids=["spare", "slack", "need", "one_a_refresh", "latch", "order", "stamps", "on_time_again", "rows_at_59", "no_59", "in_a_picture", "never_early", "catch_up", "catch_up_slowly", "not_begun", "on_time_between", "jump",
-        "too_slow", "fades", "hang", "cache", "rows"])
+    ("#define SCAN_GUESS_AT_US 5000 ", "#define SCAN_GUESS_AT_US 1400 ", 45, "in step, wakes late"),
+], ids=["spare", "slack", "need", "one_a_refresh", "latch", "order", "stamps", "on_time_again", "rows_at_59", "no_59", "in_a_picture", "never_early", "catch_up", "catch_up_slowly", "catch_up_in_step", "not_begun", "on_time_between", "jump",
+        "too_slow", "fades", "hang", "cache", "rows", "too_close"])
 def test_it_sees_a_fault(tmp_path: Path, good: str, bad: str, case: int, name: str) -> None:
     assert RULES.count(good) + OUT.count(good) == 1, good
     assert f"FAIL {name}: " in _play(_build(tmp_path, RULES.replace(good, bad), OUT.replace(good, bad)), [case])
 
 
-def test_the_lcd_is_left_alone() -> None:
-    """Nothing here can change the LCD's timing: neither through the display driver, nor DJI's library, nor its registers."""
+def test_only_the_watcher_changes_the_lcd() -> None:
+    """n3_lcd_phase.h, n3_lcd_regs.h and n3_lcd_restore.h alone can change the LCD's timing, and only with rows ahead of the scan."""
     code = re.sub(r"/\*.*?\*/", "", RULES + OUT, flags=re.S)
     assert "ioctl" not in code and "/dev/" not in code and "timing" not in code
-    for path in [*ROOT.glob("*.[ch]"), *ROOT.glob("*.sh"), *ROOT.glob("film/*")]:
-        text = path.read_text(encoding="utf-8")
-        assert not re.search(r"n3_lcd_|LCDPHASE|lcd[-_](?:step|restore)|0xc4204423|timing_detail_set", text), path.name
+    for path in [*ROOT.glob("*.[ch]"), *ROOT.glob("film/*")]:
+        if not re.match(r"(test_)?n3_lcd", path.name):
+            assert not re.search(r"0xc4204423|timing_detail_set", path.read_text(encoding="utf-8")), path.name
     shown = re.sub(r"/\*.*?\*/", "", DISP, flags=re.S)
     assert "/dev/mem" not in shown and "ioctl(" not in shown
     main = DISP[DISP.index("\nint main("):]
     assert "const int rows_ahead = access(NO_ROWS_AHEAD_PATH, F_OK) != 0;" in main
+    assert "const int lcd_step = rows_ahead && access(NO_LCD_STEP_PATH, F_OK) != 0;" in main and DISP.count("n3_lcd_start(") == 1
     assert "if (rows_ahead) scan_thread_start();" in main and DISP.count("scan_thread_start(") == 1
 
 
@@ -165,6 +168,7 @@ static int raised, prio;
 static int sched_setscheduler(int who, int how, const struct sched_param *p) { raised++; prio = p->sched_priority; return who || how != SCHED_FIFO; }
 static uint64_t now = 1000000;
 static uint64_t now_us(void) { return now; }
+static int n3_lcd_vsync(void *dev, void *event, void *user) { (void)dev; (void)event; (void)user; return 0; }
 """ + DISP[a:b] + r"""
 #define CHECK(c) do { if (!(c)) { printf("line %d: %s\n", __LINE__, #c); return 1; } } while (0)
 int main(void)
