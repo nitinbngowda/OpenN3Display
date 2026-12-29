@@ -10,7 +10,7 @@
 #include "n3_scan.h"
 
 /* A field in one of the receiver's slots. gen 0: none, or nothing that can be shown so. */
-typedef struct { uint32_t gen, slot, h, stride, fmt; } scan_source;
+typedef struct { uint32_t gen, slot, h, stride, fmt; int guess; } scan_source; /* guess: it has not begun, see scan_begun */
 
 typedef struct {
     scan_source from, old;   /* its field; the last complete one, for rows that come too late */
@@ -40,6 +40,7 @@ typedef struct {
 typedef struct {
     scan_clock clock;
     scan_feed feed;
+    scan_least least;
     scan_picture cur, next;  /* being drawn; pushed and waiting for that. from.gen 0: none */
     uint32_t kind;           /* height and format of the fields that feed was learned from */
     uint32_t shown;          /* the last field that went out */
@@ -59,6 +60,7 @@ typedef struct {
     int ui_known;            /* its status line is in ui_cache */
 } scan_out;
 static scan_out scan;
+static int scan_pause;       /* no push now: the display driver changes the LCD's timing */
 static void *scan_inst;              /* VIDEO0 and its surfaces, set once */
 static int8_t scan_plane;
 static uint8_t *scan_surface[NBUFS];
@@ -74,6 +76,10 @@ static void scan_took(scan_counts *c, int step, double us)
 {
     if (us > c->slow[step]) c->slow[step] = (uint32_t)us;
 }
+
+#ifndef SCAN_NO_THREAD
+static void scan_tell_least(int us) { n3_lcd_rows_least(us); }
+#endif
 
 static scan_source scan_open(const sdr_shm3_t *shm, uint32_t slot)
 {
@@ -99,6 +105,18 @@ static cubic_geometry *scan_geometry(scan_out *o, const scan_source *s)
 static int scan_rows(scan_out *o, const sdr_shm3_t *shm, const scan_source *s)
 {
     return cubic_out_rows_ready(scan_geometry(o, s), (int)__atomic_load_n(&shm->slot[s->slot].rows_ready, __ATOMIC_ACQUIRE));
+}
+
+/* A field that went out before it began. 1: it is there, and as expected; 0: not yet; -1: another one came. */
+static int scan_begun(const sdr_shm3_t *shm, scan_source *s)
+{
+    const scan_source now = scan_open(shm, s->slot);
+    const uint32_t gen = __atomic_load_n(&shm->slot[s->slot].gen, __ATOMIC_ACQUIRE);
+    if (now.gen == s->gen && now.h == s->h && now.stride == s->stride && now.fmt == s->fmt) {
+        s->guess = 0;
+        return 1;
+    }
+    return gen == s->gen || scan_newer(gen, s->gen) ? -1 : 0;
 }
 
 /* Draws up to SCAN_BLOCK rows from y on, as far as they are decoded. Returns the row it came to; -1: the slot has another field now. */
@@ -171,15 +189,31 @@ static void scan_refused(scan_out *o, double now)
     _exit(1);
 }
 
+/* The field after the complete one that is out already (one that is not may have broken off), a moment before it is too late for the VSYNC v. 0: no telling, or not needed. */
+static int scan_guess(const scan_out *o, const scan_source *active, double now, double v, scan_source *next)
+{
+    if (!scan_ours || !active->gen || active->gen != o->shown || (active->fmt & SHM3_FMT_FIELD) || now < v - SCAN_GUESS_AT_US ||
+        scan_slack_after(&o->feed, active->gen, v) < -SCAN_GUESS_US) return 0;
+    *next = *active;
+    next->gen = active->gen + 1u;
+    next->slot = (active->slot + 1u) % SHM3_NSLOTS; /* where the receiver puts it */
+    next->guess = 1;
+    return next->gen != 0;
+}
+
 /* The picture for the VSYNC v, if there is one whose rows will all be in time. 1: it went out. */
 static int scan_push(scan_out *o, const sdr_shm3_t *shm, const scan_source *active, const scan_source *build, double v)
 {
     const scan_source *s = active;
+    scan_source guess;
     uint32_t gen = scan_pick(o->shown, active->gen, build->gen);
-    if (!gen) return 0;
-    if (gen != active->gen) {
+    if (!gen) {
+        if (!scan_guess(o, active, (double)now_us(), v, &guess)) return 0;
+        s = &guess;
+        gen = guess.gen;
+    } else if (gen != active->gen) {
         s = build;
-        if (scan_slack(&o->feed, gen, v) < 0) return 0;
+        if (scan_slack(&o->feed, gen, v) < (scan_ours ? -SCAN_GUESS_US : 0)) return 0;
     }
     const uint32_t seq = o->seq;
     const int surface = (int)(seq % NBUFS);
@@ -189,11 +223,13 @@ static int scan_push(scan_out *o, const sdr_shm3_t *shm, const scan_source *acti
     }
     o->refused = 0;
     if (s == active) { /* once a refresh: what is complete goes out at the first look */
-        if (scan_leave_out(&o->again, scan_slack_before(&o->feed, gen, v))) {
+        if (scan_leave_out(&o->again, scan_slack_before(&o->feed, gen, v) + (scan_ours ? SCAN_GUESS_US : 0), scan_ours)) {
             o->shown = gen; /* the next look takes the one after it, as soon as that has begun */
             o->count.left_out++;
             return 0;
         }
+    } else if (scan_ours && o->again.fair > SCAN_AGAIN_MISS) {
+        o->again.fair -= SCAN_AGAIN_MISS; /* a field that broke off: the count goes on */
     } else {
         o->again = (scan_again){0};
     }
@@ -232,20 +268,28 @@ static int scan_turn(scan_out *o, const sdr_shm3_t *shm, int want)
         o->kind = kind;
         scan_look(&o->feed, build.gen, scan_rows(o, shm, &build), now);
     }
+    if (active.gen && active.gen != o->least.gen) {
+        const sdr_shm3_slot_t *sl = &shm->slot[active.slot];
+        const uint64_t ended = sl->ts_us;
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (ended && __atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE) == active.gen && scan_least_of(&o->least, &o->feed, active.gen, (double)ended) &&
+            active.h == ((active.fmt & SHM3_FMT_FIELD) ? 240u : 480u)) scan_tell_least((int)o->least.us);
+    }
     if (o->blame) { /* more reserve only if it was complete in the end: none helps a field that breaks off */
         if (active.gen == o->blame) scan_went(&o->feed, 1);
         if (active.gen == o->blame || scan_newer(active.gen, o->blame) || scan_newer(build.gen, o->blame)) o->blame = 0;
     }
 
-    const double v = want && !o->next.from.gen ? scan_next(&o->clock, now, o->v_last) : 0;
+    const double v = want && !scan_pause && !o->next.from.gen ? scan_next(&o->clock, now, o->v_last) : 0;
     if (v > 0) {
         if (o->due > 0 && v > o->due + SCAN_PERIOD_US / 2) o->count.held += (uint32_t)((v - o->due) / SCAN_PERIOD_US + 0.5);
         o->due = v;
-        if (now >= v - SCAN_PUSH_US) {
+        const double ahead = scan_ours ? SCAN_GUESS_AT_US : SCAN_PUSH_US;
+        if (now >= v - ahead) {
             if (scan_push(o, shm, &active, &build, v)) return 0;
             if (wait > 500) wait = 500; /* for a surface; the receiver's rows end the wait by themselves */
-        } else if (wait > v - SCAN_PUSH_US - now) {
-            wait = v - SCAN_PUSH_US - now;
+        } else if (wait > v - ahead - now) {
+            wait = v - ahead - now;
         }
     }
 
@@ -270,7 +314,8 @@ static int scan_turn(scan_out *o, const sdr_shm3_t *shm, int want)
                 return 0;
             }
         }
-        int to = scan_draw(o, shm, &p->from, p->y, dst, &o->cache);
+        const int begun = p->from.guess ? scan_begun(shm, &p->from) : 1;
+        int to = begun > 0 ? scan_draw(o, shm, &p->from, p->y, dst, &o->cache) : begun < 0 ? -1 : p->y;
         const int gone = to < 0;
         if (to > p->y) {
             p->on_old = 0;
@@ -349,7 +394,7 @@ static struct {
     double late_sum, late_most;  /* its stamps since the last report */
     unsigned late_n;
 } scan_ctl = { .lock = PTHREAD_MUTEX_INITIALIZER }; /* changed: scan_thread_start() */
-static int scan_there, scan_ready; /* the thread runs; the VSYNC's clock is known, and it is one of DJI's (scan_lcds) */
+static int scan_there, scan_ready; /* the thread runs; the VSYNC's clock is known, and it is one of scan_lcds */
 
 static void scan_follow(scan_out *o)
 {
@@ -357,10 +402,15 @@ static void scan_follow(scan_out *o)
     const uint32_t n = __atomic_load_n(&vsync_n, __ATOMIC_ACQUIRE);
     if (n - seen > 8u) seen = n - 8u;
     static int said;
+    scan_pause = n3_lcd_quiet();
+    if (n3_lcd_ours() != scan_ours) {
+        scan_lcd_set(&o->clock, !scan_ours);
+        seen = n;
+    }
     for (; seen != n; seen++) scan_stamp(&o->clock, (double)__atomic_load_n(&vsync_at[seen % 16u], __ATOMIC_RELAXED));
-    if (scan_lcd_of(&o->clock) == SCAN_LCDS && !said++) fprintf(stderr, "n3_analog_disp: the LCD's rate is not one of DJI's: whole pictures\n");
+    if (scan_lcd_of(&o->clock) == SCAN_LCDS && !said++) fprintf(stderr, "n3_analog_disp: the LCD's rate is not a known one: whole pictures\n");
     const int was = scan_lcd, ready = scan_lcd_follow(&o->clock, !scan_ctl.running); /* only this thread writes the two */
-    if (scan_lcd != was) fprintf(stderr, "n3_analog_disp: the LCD runs at %.2f Hz\n", 1e6 / SCAN_PERIOD_US);
+    if (scan_lcd != was) fprintf(stderr, "n3_analog_disp: the LCD runs at %.2f Hz%s\n", 1e6 / SCAN_PERIOD_US, scan_lcd == SCAN_OURS ? ", in step with the camera" : "");
     __atomic_store_n(&scan_ready, ready && (double)now_us() - o->clock.at < 4 * SCAN_PERIOD_US, __ATOMIC_RELEASE);
 }
 

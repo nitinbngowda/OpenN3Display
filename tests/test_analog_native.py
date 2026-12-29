@@ -206,7 +206,7 @@ def test_analog_scripts_match() -> None:
         assert (ROOT.parent / "prebuilt" / "analog" / script.name).read_bytes() == data
 
 
-@pytest.mark.parametrize("suite", ["cvbs", "cvbs_quality", "gain", "agc", "dcf", "lk_load", "scale_yuv", "n3_media", "n3_dvr", "ring_snap", "s2_rate", "gain_map", "scan_slot", "overlay_yuv", "video0_rx", "lat_stats", "bw5_v2", "cmd_reader", "mem_guard", "iq_pipeline", "vsync", "head"])
+@pytest.mark.parametrize("suite", ["cvbs", "cvbs_quality", "gain", "agc", "dcf", "lk_load", "scale_yuv", "n3_media", "n3_dvr", "ring_snap", "s2_rate", "gain_map", "scan_slot", "overlay_yuv", "video0_rx", "lat_stats", "lcd", "lcd_restore", "bw5_v2", "cmd_reader", "mem_guard", "iq_pipeline", "vsync", "head"])
 def test_native_replay(tmp_path: Path, suite: str) -> None:
     compiler = shutil.which("gcc") or shutil.which("cc")
     if not compiler:
@@ -245,6 +245,14 @@ def test_native_replay(tmp_path: Path, suite: str) -> None:
         sources = [ROOT.parent / "video0-rx" / "test_video0_rx.c"]
     elif suite == "lat_stats":  # lat_us= percentiles and the exp_disp_latest queue rule of the renderer
         sources = [ROOT / "test_n3_lat_stats.c"]
+    elif suite == "lcd":  # the 59.94 Hz watcher of n3_lcd_phase.h against a simulated display, camera and /proc
+        if os.name == "nt":
+            pytest.skip("Linux system calls")
+        sources = [ROOT / "test_n3_lcd.c"]
+    elif suite == "lcd_restore":  # 60 Hz again after the renderer and its watcher were both killed (n3_lcd_restore.h)
+        if os.name == "nt":
+            pytest.skip("Linux system calls")
+        sources = [ROOT / "test_n3_lcd_restore.c"]
     elif suite == "bw5_v2":  # opt-in 20 MHz read-loop rules of s2_ap_hook.c (s2_bw5_v2.h)
         sources = [ROOT / "test_bw5_v2.c"]
     elif suite == "cmd_reader":  # analog.cmd journal reader (sdr_command_reader.h)

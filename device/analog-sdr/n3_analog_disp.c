@@ -756,10 +756,14 @@ static void render_yuv_finish(const uint32_t *src, unsigned height, unsigned str
 
 #define NBUFS 4
 #include "n3_scan.h"
+#include "n3_lcd_phase.h"
+#include "n3_lcd_restore.h"
 
-/* The bench file for comparisons, read at start: whole pictures instead of rows drawn just ahead of the LCD's scan (n3_scan_out.h).
- * The receiver reads it too, for its strips. The LCD's timing is DJI's 60 Hz in both, and never touched. */
+/* The bench files for comparisons, read at start. no_rows_ahead: whole pictures instead of rows drawn just ahead of the LCD's scan
+ * (n3_scan_out.h); the receiver reads it too, for its strips. no_lcd_step: the LCD keeps DJI's timing instead of going in step with an
+ * NTSC camera (n3_lcd_phase.h), as it always does with no_rows_ahead. */
 #define NO_ROWS_AHEAD_PATH "/data/local/tmp/odji/no_rows_ahead"
+#define NO_LCD_STEP_PATH "/data/local/tmp/odji/no_lcd_step"
 
 static void *desc[NBUFS];
 static uint32_t submitted[NBUFS], recycled;
@@ -802,7 +806,7 @@ static n3_miss miss;
 #define VSYNC_FIFO 22
 static int disp_vsync(void *dev, void *event, void *user)
 {
-    (void)dev; (void)event; (void)user;
+    (void)n3_lcd_vsync(dev, event, user);
     const uint32_t n = vsync_n;
     __atomic_store_n(&vsync_at[n % 16u], now_us(), __ATOMIC_RELAXED);
     __atomic_store_n(&vsync_n, n + 1u, __ATOMIC_RELEASE);
@@ -897,6 +901,13 @@ static int disp_push_counted(void *inst, int8_t plane, void *fb)
     return rc;
 }
 
+/* An end without a fault. Without a word the watcher would take it for a crash and keep lcd_step_mark. */
+static _Noreturn void leave(void)
+{
+    n3_lcd_stop();
+    _exit(0);
+}
+
 static int next_surface(uint32_t frames)
 {
     int slot = frames % NBUFS;
@@ -908,7 +919,7 @@ static int next_surface(uint32_t frames)
         }
         usleep(1000);
     }
-    if (g_stop) _exit(0);
+    if (g_stop) leave();
     fprintf(stderr, "VIDEO0 frame recycle timeout at frame %u\n", frames);
     _exit(1);
 }
@@ -1914,6 +1925,9 @@ int main(int argc, char **argv)
     /* DJI's library prints to stdout, which is the same log file. Unset, 4 KB of it are collected and written at once:
      * in the middle of a line, with the next of our own lines (stderr) glued to it, and the last ones never. */
     setvbuf(stdout, NULL, _IOLBF, 4096);
+    /* n3_analog_disp --lcd-restore: only gives the LCD its 60 Hz back (n3_lcd_restore.h). Before anything of the renderer. */
+    const int restored = n3_lcd_restore_main(argc, argv);
+    if (restored >= 0) return restored;
     if (argc == 2 && !strcmp(argv[1], "--avc-test"))
         _exit(avc_run(1, 1));
     if (argc == 3 && !strcmp(argv[1], "--avc"))
@@ -1956,7 +1970,11 @@ int main(int argc, char **argv)
     }
 
     const int rows_ahead = access(NO_ROWS_AHEAD_PATH, F_OK) != 0;
-    fprintf(stderr, "n3_analog_disp: the LCD stays as DJI set it, %s\n", rows_ahead ? "rows ahead of its scan" : "whole pictures (" NO_ROWS_AHEAD_PATH ")");
+    const int lcd_step = rows_ahead && access(NO_LCD_STEP_PATH, F_OK) != 0;
+    fprintf(stderr, "n3_analog_disp: %s, %s\n", rows_ahead ? "rows ahead of the LCD's scan" : "whole pictures (" NO_ROWS_AHEAD_PATH ")",
+            lcd_step ? "in step with an NTSC camera" : "the LCD stays as DJI set it");
+    if (!synth_test) n3_lcd_start(lcd_step);
+    n3_lcd_want_rows();
 
     /* Pin display thread to Core 3 (isolated from USB Core 0 & CVBS decode Cores 1-2) + SCHED_FIFO prio 20 */
     {
@@ -2051,8 +2069,10 @@ int main(int argc, char **argv)
     if (!synth_test) {
         int (*vsync_cb)(void *, int8_t, void *, void *) =
             dlsym(h_hal, "duss_hal_display_register_vsync_callback");
-        if (!vsync_cb || vsync_cb(disp_inst, plane, (void *)disp_vsync, NULL))
+        if (!vsync_cb || vsync_cb(disp_inst, plane, (void *)disp_vsync, NULL)) {
             fprintf(stderr, "n3_analog_disp: no VSYNC callback: whole pictures\n");
+            if (n3_lcd) __atomic_store_n(&n3_lcd->gone, 1, __ATOMIC_RELEASE); /* nothing to lock to */
+        }
     }
     void *ion_mem[NBUFS] = {0}, *ion_va[NBUFS] = {0};
     const size_t buf_bytes = DISP_STRIDE * ((DISP_H + 15) & ~15) * 3 / 2 + 4096u;
@@ -2173,7 +2193,7 @@ int main(int argc, char **argv)
         }
         if (duration_sec > 0 && (now - t_start) >= (uint64_t)duration_sec * 1000000ULL) {
             fprintf(stderr, "n3_analog_disp: timed out waiting for %s\n", shm_path);
-            _exit(0);
+            leave();
         }
         if (last_word || ((now - t_start) >= 1000000ULL && (now - t_wait_osd) >= 500000ULL)) {
             t_wait_osd = now;
@@ -2197,12 +2217,12 @@ int main(int argc, char **argv)
             (void)disp_push(disp_inst, plane, desc[slot]);
             if (last_word) {
                 for (const uint64_t until = now_us() + WAIT_LAST_WORD_US; !g_signal && now_us() < until; ) usleep(50000);
-                _exit(0);
+                leave();
             }
         }
         usleep(50000);
     }
-    if (g_stop || !link.shm) _exit(0);
+    if (g_stop || !link.shm) leave();
     sdr_shm3_t *shm = link.shm;
     fprintf(stderr, "n3_analog_disp: mapped SHM3 %s in %s (magic=0x%08x commit=%u)\n", shm_path,
             link.st.st_size >= (off_t)sizeof(sdr_shm3_t) ? "the file" : "memory", shm->magic, shm->commit_seq);
@@ -2225,6 +2245,7 @@ int main(int argc, char **argv)
     scan_rest scan_whole = {0}; /* until then whole pictures: too many rows came too late */
     channel_set_grid(&ic, ic.band_idx, ic.ch_idx, now_us());
     ic.live = 1;
+    uint32_t lcd_mhz = 0; /* the channel the LCD's phase belongs to */
     exp_disp_latest_update();
     exp_vsync_update();
     uint32_t restage_n = 0;   /* restage=: YUV frames scaled from row 0 at commit (nothing usable staged) */
@@ -2232,6 +2253,11 @@ int main(int argc, char **argv)
         ic.scanning = shm->mode == 2u && now_us() - last_frame_us < SCAN_STEP_US;
         input_poll(&ic);
         if (g_stop) break;
+        n3_lcd_menu(ic.menu.page != MP_CLOSED);
+        if (shm->mode == 1u && shm->freq_mhz != lcd_mhz) {
+            lcd_mhz = shm->freq_mhz;
+            n3_lcd_retuned();
+        }
         /* Whole pictures from here on. What only a new picture can tell is looked at below. */
         if (scan_runs && (ic.menu.page != MP_CLOSED || ic.scanning || g_dl.cap || (g_race.on && !race_held) || now_us() < scan_whole.until ||
                           !__atomic_load_n(&scan_ready, __ATOMIC_ACQUIRE))) scan_stop(&surf_seq);
@@ -2332,6 +2358,7 @@ int main(int argc, char **argv)
 
         /* one NTSC field, or the full frame made of it */
         const int lcd_field = video_locked(shm) && sh == (sfmt & SHM3_FMT_FIELD ? 240u : 480u);
+        n3_lcd_video(!video_locked(shm) ? 0 : lcd_field ? 1 : 2);
         const ui_view view = ui_now(&ic, shm, 0, now_us());
         /* The receiver's strip holds its own recording time; the HUD shows that already. */
         uint64_t start_blit = now_us(), frame_scale = 0;
@@ -2339,6 +2366,7 @@ int main(int argc, char **argv)
         if (scan_runs) {
             scan_show(&ui, view.status_line);
             miss_follow(0); /* no pushes here to judge */
+            if (lcd_field) n3_lcd_submitted(0, sts);
             frames++;
             over_there++;
             goto report;
@@ -2420,9 +2448,14 @@ int main(int argc, char **argv)
                 }
                 g_dl_consec = 0;
             }
+            if (shm->mode != 2u && (n3_lcd_quiet() || (lcd_field && n3_lcd_hold(sts)))) { /* the driver changes the LCD's timing now */
+                pending_slot = slot;
+                continue;
+            }
             const uint64_t pushed = sent_at = now_us();
             rc = disp_push(disp_inst, plane, desc[slot]);
             if (!rc) field_pushed(pushed, sts);
+            if (!rc && lcd_field) n3_lcd_submitted(pushed, sts);
             miss_follow(1);
             if (!rc && lcd_field) n3_miss_push(&miss, pushed, sts, ic.menu.page == MP_CLOSED);
             if (rc) {
@@ -2444,6 +2477,11 @@ report:;
         uint64_t now = now_us();
         if (duration_sec > 0 && (now - t_start) >= (uint64_t)duration_sec * 1000000ULL) break;
         if (now - t_report >= 2000000ULL) {
+            n3_lcd_check();
+            n3_lcd_info lcd;
+            n3_lcd_say(&lcd);
+            char drift_text[16] = "na";
+            if (lcd.drift_known) snprintf(drift_text, sizeof drift_text, "%d", lcd.drift_ppm);
             cur_fps = (double)(frames - last_report_frames) * 1e6 / (double)(now - t_report);
             unsigned nrep = (unsigned)(frames - last_report_frames);
             unsigned avg_blit = (unsigned)(blit_us / nrep);
@@ -2508,12 +2546,12 @@ report:;
             fprintf(stderr, "shm3: frames=%u fps=%.1f %ux%u freq=%uMHz rssi=%ddB hsync=%u%% mode=%u blit_us=%u fmt=0x%x scale_us=%u work_us=%u"
                             " blit_max_us=%u work_max_us=%u inflight=%.2f recyc_us=%u recyc_n=%u recyc_min_us=%u lat_us=%u/%u restage=%u%s%s\n"
                             /* one write for both lines: a write to /data can wait for the disk */
-                            "state: timing=%s missed=%s vsync_wait_us=%s vsync_late_us=%u lat_p99_us=%u ant=%s ants=%s load=%u%%%s%s\n",
+                            "state: timing=%s why=%s phase_us=%d drift_ppm=%s lcd_changes=%u missed=%s vsync_wait_us=%s vsync_late_us=%u lat_p99_us=%u ant=%s ants=%s load=%u%%%s%s\n",
                     frames, cur_fps, sw, sh, shm->freq_mhz, shm->signal_db, shm->hsync_score, shm->mode, avg_blit, sfmt, avg_scale, avg_work, max_blit, max_work,
                     inflight, n_rec ? (unsigned)(rec_sum / n_rec) : 0u, n_rec,
                     rec_min == UINT64_MAX ? 0u : (unsigned)rec_min, (unsigned)lat50, (unsigned)lat95,
                     (unsigned)restage_n, dl, vs,
-                    scan_runs ? "rows" : "whole", missed_text,
+                    scan_runs ? "rows" : "whole", n3_lcd_why_word[lcd.why], lcd.phase_us, drift_text, lcd.changes, missed_text,
                     wait_text, (unsigned)miss.stamp_us, (unsigned)g_lat.p99, k_ant_names[ic.ant_mode], menu_ant_live(shm->ant_sel, shm->hud_meta),
                     (unsigned)((load_to - load_from) * 100u / (now - t_report)), rows_text, log_text);
             load_from = load_to;
@@ -2525,6 +2563,7 @@ report:;
         }
     }
 
+    n3_lcd_stop(); /* first: the waits below can outlast the launcher's patience */
     /* A worker spawn still in flight on the service thread: collect its pid. */
     for (int i = 0; i < 100 && svc_busy() && !atomic_load(&svc.done); ++i) usleep(10000);
     if (atomic_load(&svc.done) == SVC_SPAWN && svc.spawn_pid > 0) worker = svc.spawn_pid;

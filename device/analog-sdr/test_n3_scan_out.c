@@ -46,6 +46,11 @@ typedef struct {
     double seconds;
     double stamp_late;       /* one VSYNC stamp in 20 comes up to so much later than the 100 us all may have */
     double slow_strip;       /* one strip in 200 takes up to so much longer */
+    double uneven;           /* every strip takes up to so much longer, */
+    double tardy;            /* one field in 25 comes in up to so much later, all of it */
+    double sleepy;           /* one wait in 2000 ends up to so much later */
+    double tail;             /* the last strip of one field in 200 comes up to so much later */
+    double hiccup;           /* and one field every 10 s comes so much later */
     double stall;            /* one block in 2000 takes up to so much longer: another thread had the core */
     double hang;             /* one block in 5000 takes so much longer: until the receiver has used the fields again */
     double row_us;           /* to draw a row */
@@ -61,6 +66,8 @@ typedef struct {
 } setup;
 static setup S;
 /* The LCD as it is, whatever the renderer takes it for. */
+static int told_least; /* what n3_lcd_phase.h was told */
+static void scan_tell_least(int us) { told_least = us; }
 #define LCD_US (scan_lcds[S.lcd].period)
 static double lcd_at(int row) { return (scan_lcds[S.lcd].first + row) * scan_lcds[S.lcd].line; }
 
@@ -77,7 +84,11 @@ static void next_strip(double after)
 {
     const int rows = lines() / strips;
     const double in = end_of(field_no) - (lines() - (strip_no + 1) * rows) * (S.pal ? 64.0 : 63.556) + 500;
-    strip_at = (in > after ? in : after) + 200 + rows * 38.3 + (S.slow_strip > 0 && noise() < 0.005 ? noise() * S.slow_strip : 0);
+    static double by;
+    if (strip_no == 0) by = S.tardy > 0 && noise() < 0.04 ? noise() * S.tardy : 0;
+    strip_at = (in + by > after ? in + by : after) + 200 + rows * 38.3 + (S.uneven > 0 ? noise() * S.uneven : 0) +
+               (S.tail > 0 && strip_no == strips - 1 && noise() < 0.005 ? noise() * S.tail : 0) +
+               (S.hiccup > 0 && field_no % 600 == 599 && strip_no == 0 ? S.hiccup : 0) + (S.slow_strip > 0 && noise() < 0.005 ? noise() * S.slow_strip : 0);
 }
 static void begin_field(void)
 {
@@ -245,6 +256,8 @@ static void play(setup s, double least_pct_new, double mean_ms, double most_ms, 
     rnd_state = 7;
     memset(&mem, 0, sizeof mem);
     memset(&scan, 0, sizeof scan);
+    scan_lcd_set(&scan.clock, s.lcd == SCAN_OURS);
+    told_least = 0;
     memset(&R, 0, sizeof R);
     memset(tag, 0, sizeof tag);
     memset(submitted, 0, sizeof submitted);
@@ -318,18 +331,19 @@ static void play(setup s, double least_pct_new, double mean_ms, double most_ms, 
         if (wait > 0) {
             const double until = T + wait;
             while (mem.pub_seq == pub && T < until && !stamps_new) go(T + 20);
-            go(T + 30 + 50 * noise());
+            go(T + 30 + 50 * noise() + (S.sleepy > 0 && noise() < 0.0005 ? noise() * S.sleepy : 0));
         }
     }
     const double secs = R.refreshes * LCD_US / 1e6;
-    printf("%-34s mean %.1f most %.1f ms, repeats %.2f/s, left out %.2f/s, mixed %.3f/s (late %u behind %u wild %.1f/s) held %u close %u need %.0f extra %.0f clock lost %u\n",
+    printf("%-34s mean %.1f most %.1f ms, repeats %.2f/s, left out %.2f/s, mixed %.3f/s (late %u behind %u wild %.1f/s) held %u close %u need %.0f extra %.0f clock lost %u least %d is %+.0f\n",
            name, R.sum / R.refreshes / 1000, R.most / 1000, R.repeats / secs, R.skipped / secs, R.mixed / secs, scan.count.late,
-           scan.count.behind, R.wild / secs, scan.count.held, scan.count.close, scan.feed.need, scan.feed.extra, scan.clock.lost);
+           scan.count.behind, R.wild / secs, scan.count.held, scan.count.close, scan.feed.need, scan.feed.extra, scan.clock.lost, told_least, scan.count.wait_n ? (double)scan.count.wait_sum / scan.count.wait_n : 0);
     CHECK(!s.too_slow && !s.no_recycle && !gave_up);
+    if (s.lcd == SCAN_OURS && !s.slow_strip) CHECK(told_least > -10400 && told_least < -9500);
     CHECK(R.refreshes > 55 * (s.seconds - 8));
     if (R.wild / secs > s.wild) FAIL("%.1f rows a second are older than the last field", R.wild / secs);
     if (scan.count.slow[SCAN_IN_DRAW] + 1 < R.drew) FAIL("a block took %.0f us, the report says %u", R.drew, scan.count.slow[SCAN_IN_DRAW]);
-    if (!s.stall && !s.hang && scan.count.behind) FAIL("%u rows were drawn behind the scan", scan.count.behind);
+    if (!s.stall && !s.hang && !s.sleepy && scan.count.behind) FAIL("%u rows were drawn behind the scan", scan.count.behind);
     if (100.0 * (R.refreshes - R.repeats) / R.refreshes < least_pct_new) FAIL("%d of %d refreshes repeat", R.repeats, R.refreshes);
     if (R.sum / R.refreshes / 1000 > mean_ms) FAIL("the mean is above %.1f ms", mean_ms);
     if (R.most / 1000 > most_ms) FAIL("the worst is above %.1f ms", most_ms);
@@ -345,7 +359,7 @@ static void clocks(void)
     for (int k = 0; k < 9; k++) {
         const int is = k / 3; /* 60, 59.94, and neither, each with a clock that is a little off */
         const double period = (double[]){ scan_lcds[0].period, scan_lcds[1].period, 16600 }[is] * (1 + (k % 3 - 1) * 1e-4);
-        for (scan_lcd = 0; scan_lcd < SCAN_LCDS; ) {
+        for (scan_lcd = 0; scan_lcd < SCAN_OURS; ) {
             const int took_it_for = scan_lcd;
             scan_clock c = {0};
             double worst = 0;
@@ -355,11 +369,11 @@ static void clocks(void)
                 const double v = 1e6 + i * period;
                 scan_stamp(&c, v + 90 * noise() + (noise() < 0.05 ? 14000 * noise() : 0)); /* late stamps, as seen with the radio on */
                 if (i == 300 && is != took_it_for) CHECK(!scan_lcd_follow(&c, 0) && scan_lcd == took_it_for); /* a picture is out */
-                if (i >= 300) CHECK(scan_lcd_follow(&c, 1) == (is < SCAN_LCDS));
+                if (i >= 300) CHECK(scan_lcd_follow(&c, 1) == (is < SCAN_OURS));
                 const double off = fabs(remainder(c.at - v, period)); /* a stamp that is very late counts for the next VSYNC */
                 if (i > 360 && off > worst) worst = off;
             }
-            if (is < SCAN_LCDS) {
+            if (is < SCAN_OURS) {
                 CHECK(scan_lcd == is && worst < 150 && c.lost == 0);
                 for (int i = 6000; i < 6040; i++) scan_stamp(&c, 1e6 + i * period + 50 + (i & 1 ? 12000 : 0)); /* every second one is on time */
                 CHECK(c.lost == 0 && scan_lcd_of(&c) == is);
@@ -387,11 +401,15 @@ static void jumps(void)
     }
     scan_again a = {0};
     int n = 0;
-    while (!scan_leave_out(&a, SCAN_AGAIN_US)) n++;
+    while (!scan_leave_out(&a, SCAN_AGAIN_US, 0)) n++;
     CHECK(n == SCAN_AGAIN - 1);
-    for (n = 0; !scan_leave_out(&a, SCAN_AGAIN_FEW_US); n++);
+    for (n = 0; !scan_leave_out(&a, SCAN_AGAIN_FEW_US, 0); n++);
     CHECK(n == SCAN_AGAIN_FEW - 1);
-    for (n = 0; n < 1000; n++) CHECK(!scan_leave_out(&a, SCAN_AGAIN_FEW_US - 1));
+    for (n = 0; n < 1000; n++) CHECK(!scan_leave_out(&a, SCAN_AGAIN_FEW_US - 1, 0));
+    a = (scan_again){0};
+    for (n = 0; !scan_leave_out(&a, n % 10 == 9 ? SCAN_AGAIN_STEP_US - 1 : SCAN_AGAIN_STEP_US, 1); n++); /* in step: one field in ten without time to spare only delays it */
+    CHECK(n > SCAN_AGAIN_STEP && n < 2 * SCAN_AGAIN_STEP);
+    for (n = 0; n < 1000; n++) CHECK(!scan_leave_out(&a, n % 3 ? SCAN_AGAIN_STEP_US : 0, 1));
 }
 
 static void rules(void)
@@ -420,7 +438,7 @@ int main(int argc, char **argv)
         rules();
     }
     int n = 0;
-#define LAST 33 /* this one ends the program */
+#define LAST 46 /* this one ends the program */
 #define PLAY(...) do { if (++n == which || (which < 0 && n < LAST)) play(__VA_ARGS__); } while (0)
     PLAY((setup){ "pictures", ntsc, .seconds = 7.5, .row_us = 9.5, .real = 1 }, 99, 27, 27, 0);
     PLAY((setup){ "NTSC", ntsc, .seconds = 45, .row_us = 9.5 }, 99.8, 17.5, 26.5, 0);
@@ -455,6 +473,28 @@ int main(int argc, char **argv)
     PLAY((setup){ "59.94: camera at 60.00", 16666.667, .seconds = 45, .row_us = 9.5, .lcd = 1 }, 99.6, 20, 30, 0);
     PLAY((setup){ "59.94: PAL", 20000, 1, .seconds = 45, .row_us = 9.5, .lcd = 1 }, 83, 24, 37, 0);
     PLAY((setup){ "59.94: late stamps, slow strips", ntsc, .seconds = 60, .row_us = 9.5, .lcd = 1, .stamp_late = 14000, .slow_strip = 4000 }, 98, 30, 45, 0.5);
+    /* In step with the camera (n3_lcd_phase.h): the ends and the middle of the phases it may lock at, -8500, -7100 and -5700 us from the end
+     * of a field to its VSYNC. The first pictures may be a refresh behind, for 4 s,
+     * and after late rows all are, until the reserve for them has gone down again. */
+    PLAY((setup){ "in step, earliest", 16683.333, .seconds = 45, .row_us = 9.5, .lcd = SCAN_OURS, .phase = 3600 }, 99.9, 9, 24.5, 0);
+    PLAY((setup){ "in step, middle", 16683.333, .seconds = 45, .row_us = 9.5, .lcd = SCAN_OURS, .phase = 2200 }, 99.9, 10, 26, 0);
+    PLAY((setup){ "in step, latest", 16683.333, .seconds = 45, .row_us = 9.5, .lcd = SCAN_OURS, .phase = 800 }, 99.9, 11.5, 27, 0);
+    PLAY((setup){ "in step, late stamps, slow strips", 16683.333, .seconds = 60, .row_us = 9.5, .lcd = SCAN_OURS, .phase = 2900, .stamp_late = 14000, .slow_strip = 4000 }, 98, 25, 45, 0.5);
+    PLAY((setup){ "in step, the phase is moved", 16697.778, .seconds = 9, .row_us = 9.5, .lcd = SCAN_OURS, .phase = 2900 }, 99, 24, 30, 0);
+    PLAY((setup){ "in step: pictures", 16683.333, .seconds = 9, .row_us = 9.5, .real = 1, .lcd = SCAN_OURS, .phase = 2900 }, 99, 27, 27, 0);
+    /* LIVE: strips are uneven, and after a field that came late the picture stayed a refresh behind for 16 to 48 s, 37 % of the time. */
+    /* The field after the last one is out before it begins (SCAN_GUESS_US): one that is 5 ms late has rows of the one before, once. */
+    PLAY((setup){ "in step, uneven strips", 16683.333, .seconds = 65, .row_us = 9.5, .lcd = SCAN_OURS, .phase = 2200, .uneven = 450, .hiccup = 5000 }, 99.6, 12, 27, 0.15);
+    PLAY((setup){ "in step, uneven strips, earliest", 16683.333, .seconds = 65, .row_us = 9.5, .lcd = SCAN_OURS, .phase = 3600, .uneven = 450, .hiccup = 5000 }, 99.6, 7.8, 27, 0.15);
+    /* LIVE, 15 min: fields as late as this. With 1100 us above the least phase the picture fell behind some 20 times a minute, with 1500 hardly
+     * ever (N3_LCD_ROWS_NEAR). At 60 Hz it slides through all phases. */
+    PLAY((setup){ "in step, late fields, earliest", 16683.333, .seconds = 90, .row_us = 9.5, .lcd = SCAN_OURS, .phase = 3530, .uneven = 250, .tardy = 1400 }, 99.8, 9, 25, 0);
+    PLAY((setup){ "in step, late fields, latest", 16683.333, .seconds = 90, .row_us = 9.5, .lcd = SCAN_OURS, .phase = 730, .uneven = 250, .tardy = 1400 }, 99.8, 11.5, 28, 0);
+    PLAY((setup){ "NTSC, late fields", ntsc, .seconds = 90, .row_us = 9.5, .uneven = 250, .tardy = 1400 }, 99, 19, 41, 0);
+    /* LIVE, field numbers read back for 4 min: the two repeated pictures came from a thread that woke up 2 ms late, and (likely) from a field whose end was late:
+     * that one still does, because nothing tells it from a field that broke off. */
+    PLAY((setup){ "in step, late ends", 16683.333, .seconds = 90, .row_us = 9.5, .lcd = SCAN_OURS, .phase = 4230, .uneven = 250, .tail = 8000, .wild = 1 }, 99.6, 10.5, 41, 0.6);
+    PLAY((setup){ "in step, wakes late", 16683.333, .seconds = 90, .row_us = 9.5, .lcd = SCAN_OURS, .phase = 4230, .uneven = 250, .sleepy = 4000, .wild = 30 }, 100, 7.3, 75, 0.3);
     PLAY((setup){ "VIDEO0 gives nothing back", ntsc, .seconds = 15, .row_us = 9.5, .no_recycle = 600 }, 0, 99, 999, 99);
     return 0;
 }

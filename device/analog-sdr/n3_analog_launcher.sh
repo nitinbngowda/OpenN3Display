@@ -184,6 +184,17 @@ check_vendor_stamp() {
     return 1
 }
 
+# lcd_step_off: the panel took the change of its timing badly, so the LCD stays at 60 Hz (n3_lcd_phase.h) until another
+# bundle is installed. Always the /data stamp: PC and menu sessions run different binaries, but take turns.
+LCD_STEP_STAMP="$RUN_DIR/lcd_step_stamp"
+lcd_step_retry() {
+    ds="$(stamp_field "$DATA_STAMP" set)"
+    [ -n "$ds" ] && [ "$ds" != "$(cat "$LCD_STEP_STAMP" 2>/dev/null)" ] || return 0
+    # Only once the new stamp is kept: else every start would try again.
+    (echo "$ds" > "$LCD_STEP_STAMP") 2>/dev/null && rm -f "$RUN_DIR/lcd_step_off"
+    return 0
+}
+
 # Verified SIGTERM -> SIGKILL stop so stale processes (both /data/dji/analog/* and /vendor/odji_*)
 # can never hold usb0bulk10 or /dev/dji_display
 daemon_running() {
@@ -505,6 +516,50 @@ djirec_stop() {
     return 0
 }
 
+# The LCD's watcher gives 60 Hz back when the renderer ends or is killed. If both were killed the LCD keeps the camera's
+# rate, and the display driver does not know. The renderer's own binary puts that right (n3_lcd_restore.h): after a normal
+# session it only looks. Never while a renderer or the watcher is left, and only a binary that knows the option: an
+# older one in /vendor would ignore it and start as a renderer. Nothing here may keep DJI's UI from coming back.
+disp_can_restore() { tr '\0' '\n' <"$DISP_BIN" 2>/dev/null | grep -q "lcd-restore-v1"; }
+lcd_in_use() {
+    ! disp_running && ! pgrep -x n3_lcd_watch >/dev/null 2>&1 || return 0
+    # su may not signal the renderer of a menu session, but "denied" says that it is alive.
+    case "$(kill -0 "$1" 2>&1)" in *denied*|*permitted*) return 0 ;; esac
+    return 1
+}
+lcd_restore() {
+    rp="$(cat "$DISP_PID" 2>/dev/null)"
+    [ -n "$rp" ] || return 0   # no renderer since the last stop
+    if ! disp_can_restore; then
+        echo "WARN: $DISP_BIN cannot check the LCD's timing after a session; reinstall the native menu" >&2
+        return 0
+    fi
+    i=0
+    while lcd_in_use "$rp"; do   # the watcher may be waiting for a slow disk
+        if [ "$i" -ge 50 ]; then
+            echo "WARN: the renderer or its LCD watcher still runs; the LCD's timing is left to it" >&2
+            return 0
+        fi
+        sleep 0.1
+        i=$((i + 1))
+    done
+    # Not `timeout`: it would wait for a process that hangs in the display driver.
+    "$DISP_BIN" --lcd-restore </dev/null >>"$RUN_DIR/analog_disp.log" 2>&1 &
+    rp="$!"
+    i=0
+    while kill -0 "$rp" 2>/dev/null; do
+        if [ "$i" -ge 30 ]; then
+            kill -9 "$rp" 2>/dev/null
+            echo "WARN: the check of the LCD's timing hung; going on without it" >&2
+            return 0
+        fi
+        sleep 0.1
+        i=$((i + 1))
+    done
+    wait "$rp" || echo "WARN: the LCD may not be back at 60 Hz (analog_disp.log); a power cycle restores it" >&2
+    return 0
+}
+
 stop_daemons() {
     rm -f "$RUN_DIR/avc.request" "$RUN_DIR/dvr.request" "$RUN_DIR/guard_reset" "$RUN_DIR/guard_handoff"
     j=0
@@ -532,6 +587,7 @@ stop_daemons() {
     i=0
     while [ "$i" -lt 10 ]; do
         if ! disp_running && ! daemon_running; then
+            lcd_restore
             rm -f "$RUN_DIR/sdr_daemon.pid" "$RUN_DIR/disp_stop" "$RUN_DIR/bw5_active" "$DISP_PID"
             return 0
         fi
@@ -555,6 +611,7 @@ stop_daemons() {
     if disp_running || daemon_running; then
         echo "WARN: Analog renderer/daemon still present 0.2 s after SIGKILL" >&2
     fi
+    lcd_restore
     rm -f "$RUN_DIR/sdr_daemon.pid" "$RUN_DIR/disp_stop" "$RUN_DIR/bw5_active" "$DISP_PID"
 }
 
@@ -1293,6 +1350,7 @@ case "$cmd" in
             do_recover || exit 1
         fi
         check_vendor_stamp || true
+        lcd_step_retry
         ;;
 esac
 

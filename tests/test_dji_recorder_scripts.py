@@ -174,6 +174,7 @@ def _stop(tmp: Path, *, ctx: str = MENU, mark: str | None = BOOT, works: bool = 
 pgrep() {{ [ "$ticks" -gt 0 ] || return 1; ticks=$((ticks - 1)); }}
 pkill() {{ echo "pkill $*" >> ./pkills; }}
 restore_cpu_dvfs() {{ :; }}
+lcd_restore() {{ :; }}
 disp_kill() {{ echo "renderer $(ls disp_stop)" >> ./pkills; }}
 disp_running() {{ return 1; }}
 daemon_running() {{ return 1; }}

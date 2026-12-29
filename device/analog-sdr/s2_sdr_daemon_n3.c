@@ -42,6 +42,7 @@ static int fast_fault, fast_active;
 #include "n3_rt_budget.h"
 #include "n3_log_ring.h"
 #include "n3_freeze.h"
+#include "n3_field_clock.h"
 #include "n3_lat_stats.h"   /* n3_lat_capture_us: slot.ts_us = field arrival (renderer lat_us=) */
 #include "sdr_shm3.h"
 #include "analg3n_version.h"
@@ -1419,7 +1420,7 @@ static u32 g_fm_on_a55 = 0u;          /* 1 = the stream is I/Q, FM is made on th
 static volatile u32 g_tail_overlap = 1u;
 /* Bench opt-ins, read once at start (no analog.cmd command: they change thread placement or the strip grid).
  * exp_strips8: 8 decoder strips per field instead of 4 (CVBS_STRIPS). Not byte-identical to 4 strips (the H grid is
- * refitted per strip, sdr/cvbs/test_cvbs.c test_strips) and not live-benched since the parfor fix (§40.2).
+ * refitted per strip, sdr/cvbs/test_cvbs.c test_strips). NTSC has 8 without it.
  * exp_dec_cores12: decode thread + parfor helpers on Cores 1-2 (N3_DEC_CPUS_CORES12) instead of 0-2; parfor then
  * splits in two, never three (§11.5, §40.1).
  * no_rows_ahead: the renderer's (n3_analog_disp.c), whole pictures for comparisons. Without it eight strips on NTSC, for a push
@@ -5022,7 +5023,7 @@ static __attribute__((noinline)) void freeze_report(int cause, const n3_freeze *
  * each field presented when it closes. No lock: static after 120 ms (the last field holds until then). */
 static void demod_worker_main(void)
 {
-    u32 seen_epoch = 0xffffffffu, seen_reset_epoch = 0u, last_vmode = 0xffffffffu;
+    u32 seen_epoch = 0xffffffffu, seen_freq = 0u, seen_reset_epoch = 0u, last_vmode = 0xffffffffu;
     int field_rows = 0;           /* rows of the open field already finished */
     int field_poor = 0;           /* its strips that coasted on the grid or slipped */
     n3_video_lock video_lock;
@@ -5036,6 +5037,7 @@ static void demod_worker_main(void)
     u32 p_arr_n = 0u;
     u64 p_q_us = 0ULL;   /* stream ahead of the decoder when it starts the closing step */
     u64 step_need = 0ULL;
+    n3_field_clock field_clock = { 0 };
     n3_freeze fz;
     mset(&fz, 0, sizeof fz);
     u64 majflt = thread_major_faults();   /* at the last [perf] line */
@@ -5081,6 +5083,8 @@ static void demod_worker_main(void)
 
         if (cur_epoch != seen_epoch || cur_vmode != last_vmode || do_reset) {
             /* new stream epoch (retune, antenna, mode): positions before it are another signal */
+            const int same_camera = cur_freq == seen_freq && cur_vmode == last_vmode && !do_reset;
+            seen_freq = cur_freq;
             seen_epoch = cur_epoch;
             last_vmode = cur_vmode;
             g_stage_open = 0;
@@ -5091,7 +5095,8 @@ static void demod_worker_main(void)
             mset(&video_lock, 0, sizeof video_lock);
             __atomic_store_n(&g_st_on_time, 0u, __ATOMIC_RELAXED);
             demod_ensure_config(cur_vmode, do_reset, cur_ant);
-            cvbs_reset(g_cv);
+            if (same_camera) cvbs_restart(g_cv);
+            else cvbs_reset(g_cv);
             conc_seen = cvbs_stats(g_cv)->rows_concealed;
         } else {
             demod_ensure_config(cur_vmode, 0, cur_ant);
@@ -5179,11 +5184,12 @@ static void demod_worker_main(void)
             log_abnormal_field(&o, t1, cur_epoch, g_shm_seq_counter + 1, late);
 #endif
             const u32 fnum = ++g_pipe_frames;
-            /* field's last samples in: stamped on the slot (lat_us=) and timed below (arr2buf_us=) */
+            /* field's last samples in: timed below (arr2buf_us=), and by the sample clock on the slot (lat_us=, vsync_wait_us=) */
             const u64 arr = (!late && step_need) ? bb_arrival_us(step_need) : 0ULL;
+            const u64 field_end = n3_field_end(&field_clock, step_need, arr, g_cv_fs);
             const u64 r0 = now_us();
             render_live_video_canvas(cur_freq, BAND_NAMES[cur_band], cur_ch, dbm, cur_ant, hs,
-                                     ++g_shm_seq_counter, 1, NULL, 0u, arr);
+                                     ++g_shm_seq_counter, 1, NULL, 0u, field_end);
             const u64 r1 = now_us();
             p_ren_us += r1 - r0;
             n3_freeze_max(&fz.file, r1 - r0);
