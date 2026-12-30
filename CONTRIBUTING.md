@@ -27,3 +27,7 @@ python -m pip install -e .
 pytest -v
 python -m openn3display
 ```
+
+To build the N3 Analog userspace programs on Linux, use the container described
+in [docs/BUILDING-LINUX.md](docs/BUILDING-LINUX.md). It only covers the device
+build; the Windows app and PC streaming sender still build on Windows.
