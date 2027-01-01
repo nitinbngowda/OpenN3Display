@@ -11,7 +11,6 @@ from __future__ import annotations
 import random
 import re
 import shutil
-import struct
 import subprocess
 from pathlib import Path
 

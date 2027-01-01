@@ -7,13 +7,11 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
-from unittest.mock import MagicMock, patch
 
 import pytest
 
 from openn3display import analog as analog_mod
 from openn3display.analog import ANALOG_FILES, MENU_BINARIES, AnalogController, bundled_analog_dir
-from openn3display.config import StreamConfig
 from test_wave4_lifecycle import ROOT, _func, _read, _run_sh
 
 HEADER = ROOT / "n3_lk_load.h"
