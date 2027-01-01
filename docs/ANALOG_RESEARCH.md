@@ -3975,3 +3975,78 @@ timeout -s KILL 6 taskset 1 chrt -f 1 sh -c 'trap ":" 37; while :; do :; done'
 - **No result yet:** signal 37 in normal unforced flight, 5-minute runs, repeated receiver restarts up to the limit of 3, and PAL. The full list with pass marks is [AGENT_KT.md](AGENT_KT.md) §7.2 items 19 and 20.
 
 ---
+
+## 58. Start in Analog, and how early a boot can reach Analog (issue 87, 2026-12-30)
+
+Numbered after §57 of PR 85.
+
+**The setting.** The in-flight Analog menu, More page, **Start in Analog**, next to Back (`SET_BOOT_ANALOG`, `boot_analog=` in `analog.conf`, default Off; `ANALOG_CONF_VERSION` stays 4, because an unknown key reads as Off). With it On, goggles switched off during Analog start Analog again at the next boot, on the same channel.
+
+- **The marker.** While a session runs on a channel of the grid, the renderer keeps the empty file `/data/dji/analog/boot_analog`. It makes it right after `choice.conf` holds the channel (`save_channel`), so first once the receiver's picture is mapped: a start that fails leaves none.
+- **What removes it:**
+  - Leave Analog (`ACT_LEAVE`);
+  - holding BACK 1.2 s;
+  - a channel outside the grid (H band, a custom frequency), which is not in `choice.conf`;
+  - a `choice.conf` that could not be written;
+  - the launcher's `stop`, once the renderer has gone, unless a newer session has taken over.
+
+  So a power-off, or a receiver that stops mid-session, leaves it behind. The name is not `resume`, because the receiver already has `--resume` (§56.6).
+- **At a cold boot**, `boot_analog_start()` in `n3_menu_supervisor.sh` first uses the marker up (`boot_analog.used`). It then checks:
+  - the setting;
+  - `choice.conf`: exactly two fields, band `0`-`4` and channel `0`-`7`, split with `set -f`, so that a `*` or `?` is never expanded;
+  - one bound UI.
+
+  If all pass, it writes `start <band> <ch> <MHz>` to `menu_trigger`, as Settings > Analog > Start Analog does. The bands and frequencies are a copy of `mod_n3_menu.c`'s `k_bands` and `k_freqs`, and a test keeps them equal.
+- **The boot that follows.** It skips the menu attach; the session brings the UI back with the menu when it ends (`MENU_PENDING`). Because the marker is used up, a start that fails or ends the boot is not tried again at the next one. `persist.sh`'s three-short-boots guard still applies.
+- **Skip once.** Holding BACK while the goggles start boots DJI's picture with the menu instead.
+  - `n3_analog_disp --back-held <ms>` (`n3_back_hold.h`) reads the key state with `EVIOCGKEY` on `event0`-`event3` (`KEY_BACK` or `KEY_ESC`) every 100 ms. It opens the devices read-only and changes nothing.
+  - It exits 0 once BACK has been down for 0.6 s in a row, 1 if not, and 2 if no device could be read. A tap does not skip.
+  - The supervisor reads until DJI's UI has been up `GLASSES_SETTLE_SEC`, at least 3 s and at most 15 s. The start waits that long anyway.
+  - It runs the mode only on a renderer whose binary holds the string `--back-held`, because an older one would start in full. That check uses `busybox grep -a`. Toybox `grep` stops at the first NUL byte, and `tr '\0' '\n'` took several seconds during boot, which pushed the window past the time BACK was held.
+
+**Where a boot's time goes.**
+- `/system/bin/start_dji_system.sh` runs `fs`, `module`, `service`, `misc` and `debug`, in that order.
+- `product_service_config` sets `dji.glasses_service 1`, so DJI's UI starts at 3.4 s.
+- `product_debug_config` runs `start_upgrade_test.sh -r`, which runs our `persist.sh` at about 5 s. So nothing of ours can run before DJI's UI starts without a `/system` change.
+- `persist.sh` then waits 10 s before `on_boot.sh`, so the supervisor starts about 17 s after power-on.
+- The UI binds at about 6.4 s, and the 15 s minimum UI age puts the earliest stop at about 21 s.
+- The radio then needs about 6 s from the UI stop to `Sparrow2 ready`.
+
+| Boot (2026-12-29, earlier version) | Boot script | Start in Analog decided | UI stopped | Sparrow2 ready |
+|---|---|---|---|---|
+| `tr` check, fixed 3 s window | +17 s | +29 s | +32 s | +38 s |
+| `busybox` check, window to UI age 15 s, BACK held | +17 s | +19 s (skipped) | menu attach at UI age 15 s | - |
+
+Times are measured from power-on. The log starts at `persist_ran`, about 5 s in, and the table adds those 5 s.
+
+- `[OFFLINE]` The tests:
+  - `tests/test_start_in_analog.py`: the marker, `choice.conf` (damaged, hostile and pattern values), the band and frequency table against the menu's, the skip window, the hold logic in a host build of `n3_back_hold.h`, and the read-only key query;
+  - `tests/test_batch1_fast_start.py`: the cold-boot branch and a charge-only boot;
+  - `test_n3_ui.c`: the tile next to Back and its help text.
+
+  Each of 15 deliberate code changes that break a rule makes a test fail.
+- `[LIVE]` One N3, 2026-12-29, on an earlier version that kept `start <band> <ch> <MHz>` in its own file instead of a marker and `choice.conf`:
+  - With the setting On, a power-off in Analog started R1 again at the next boot.
+  - From `adb` (`su`), taps did not count and a 2 s hold did.
+  - With the `busybox` check, a boot with BACK held from DJI's home screen stayed in DJI's picture with the menu (`BACK held` 1.2 s into the check). The check ran from `start_dji_system`, so that context can read the input devices.
+  - In use the picture comes about 30 s after power-on; not timed exactly.
+- **Blind review (2026-12-30):** one reviewer read only the code, one only the tests. Fixed, each with a test that fails without the fix:
+  - A session that ended while the goggles stayed on (the receiver or renderer stopped, the guard was lost) kept the marker, so a later power-off from DJI's picture would start Analog. The supervisor now drops the marker once DJI's UI is bound again after a session, which does not happen at a power-off.
+  - A boot without the menu (`no_menu`, or the menu not installed) left the marker for a later boot. It is now used up.
+  - A timed bench run (`start ... <seconds>`) left the marker.
+  - The supervisor took any `boot_analog=1` line, and the renderer the last one. Both now take the last.
+  - The tests ran `/bin/sh` directly; they now use the suite's POSIX shell helper, which skips without one.
+  - A test now checks that the toggle is saved.
+
+  Left as they are:
+  - A session the PC app started removes the marker when its renderer ends for any reason, because the launcher's `stop` runs then.
+  - A channel change in the last moment of a `stop` that timed out could make the marker again.
+  - Most renderer checks read the source text rather than run it.
+- **Open, low:** a Start in Analog boot whose trigger meets another running session (launcher exit 3), or whose supervisor is replaced by the installer in its first 30 s, may leave DJI's UI without the menu until the next session or boot.
+- `[LIVE]` One N3, 2026-12-31, this version (marker and `choice.conf`), on `main` before the rebase on `dev`, installed with a Mac app built from it:
+  - With the setting On, a power-off in Analog on a channel other than R5 started that channel at the next boot.
+  - Leave Analog from the in-flight menu, then a power cycle: the next boot stayed in DJI's picture.
+  - Analog stopped from the PC app, then a power cycle: the next boot stayed in DJI's picture.
+  - BACK held at boot: the goggles stayed in DJI's picture.
+- **Not tested on goggles:** a session that ends by itself (a crash, or a thread stopped by the real-time limit) followed by a power-off. It cannot be caused on purpose; the tests cover it. Losing the drone's signal does not end a session.
+- **Not done:** cutting `persist.sh`'s `sleep 10` would start the supervisor about 10 s earlier. But the 15 s UI age still sets the stop at about +21 s, so a start gains little. Stopping DJI's UI before it binds was not tried.

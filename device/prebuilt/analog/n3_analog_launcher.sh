@@ -1504,6 +1504,7 @@ case "$cmd" in
             wait "$!"
             trap - INT TERM HUP
             do_stop
+            rm -f "$ANALOG_HOME/boot_analog"   # a timed bench run is no session to start again at boot
         else
             # Supervised background session with all stdio detached so `adb shell` returns immediately!
             nohup /system/bin/sh -c '"$1" --shm "$2" --band "$3" --ch "$4" >>"$5" 2>&1 & echo "$!" > "$7"; wait "$!"; /system/bin/sh "$6" stop --after-exit "$8" >/dev/null 2>&1' _ \
@@ -1584,6 +1585,7 @@ case "$cmd" in
         ;;
     stop)
         ended=1
+        keep_mark=0
         if mark_is_ours "$MENU_SESSION"; then
             end_menu_session
             ended=$?
@@ -1592,16 +1594,21 @@ case "$cmd" in
             echo "ANALOG_STOPPED"
         elif [ "$ended" = 2 ]; then
             echo "ANALOG_RESTARTED"
+            keep_mark=1
         else
             trap 'start_lock_release' EXIT
             start_lock_wait stop || echo "WARN: another start or stop is still running; recovering anyway" >&2
             if [ "${1:-}" = --after-exit ] && [ -n "${2:-}" ] &&
                [ "$(cat "$RUN_DIR/session.gen" 2>/dev/null)" != "$2" ]; then
                 echo "ANALOG_RESTARTED"   # a newer start owns radio and UI (34.6)
+                keep_mark=1
             else
                 do_stop
             fi
         fi
+        # Stopped on purpose (the PC app, adb): the next boot starts in DJI's picture (Start in Analog). Removed once
+        # the renderer is gone, so it cannot make the marker again; a newer session keeps its own.
+        [ "$keep_mark" = 1 ] || rm -f "$ANALOG_HOME/boot_analog"
         ;;
     recover)
         do_recover "$@" || exit 1

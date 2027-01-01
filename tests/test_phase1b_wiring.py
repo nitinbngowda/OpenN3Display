@@ -302,7 +302,7 @@ static const char *k_ant_cmds[ANT_MODES] = { "set-antenna auto\n", "set-antenna 
 typedef struct {
     int band_idx, ch_idx, std_mode, fast_bw, auto_level, ant_mode, vsign_pos, aspect_16_9, show_osd;
     int saturation, brightness, contrast, gamma, sharpness, despike, mono_comb;
-    int chroma_smooth, weak_adapt, rf_bw;
+    int chroma_smooth, weak_adapt, boot_analog, rf_bw;
     const char *cmd_path;
 } input_ctl_t;
 static char sent[4096];
@@ -455,13 +455,14 @@ int main(void)
     /* Saved and read back. */
     ic = fresh();
     ic.brightness = -20; ic.contrast = 20; ic.gamma = -5; ic.sharpness = 3; ic.despike = 0; ic.mono_comb = 0;
-    ic.chroma_smooth = 0; ic.weak_adapt = 0; ic.rf_bw = 4;
+    ic.chroma_smooth = 0; ic.weak_adapt = 0; ic.rf_bw = 4; ic.boot_analog = 1;
     save_analog_conf(&ic);
     input_ctl_t back = fresh();
     load_and_apply_analog_conf(&back, 0, 0);
     CHECK(back.brightness == -20 && back.contrast == 20 && back.gamma == -5 && back.sharpness == 3);
     CHECK(back.despike == 0 && back.mono_comb == 0 && back.chroma_smooth == 0 && back.weak_adapt == 0);
     CHECK(back.rf_bw == 4 && !strstr(sent, "set-bw"));
+    CHECK(back.boot_analog == 1 && !strstr(sent, "boot"));   /* Start in Analog round-trips; nothing is sent */
     FILE *f = fopen(ANALOG_CONF_PATH, "r");
     char text[1024] = { 0 };
     CHECK(f && fread(text, 1, sizeof text - 1, f) > 0);

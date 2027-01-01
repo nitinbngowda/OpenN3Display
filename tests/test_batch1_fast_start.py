@@ -136,7 +136,8 @@ def test_bound_stamp_records_the_ui_start_not_the_time_it_was_noticed(tmp_path: 
     assert (tmp_path / "glasses_bound_at").read_text() == "bootA 907\n"
 
 
-def _cold_boot(tmp: Path, *, ctx: str, bootmode: str, binds_after: int) -> subprocess.CompletedProcess[bytes]:
+def _cold_boot(tmp: Path, *, ctx: str, bootmode: str, binds_after: int,
+               choice: str | None = None) -> subprocess.CompletedProcess[bytes]:
     """Run the supervisor's cold-boot part with the UI stubs recording what it does."""
     sup = _read("n3_menu_supervisor.sh")
     part = sup[sup.index("# DJI's charge-only boot"):sup.index("# Main trigger watch loop")]
@@ -146,10 +147,17 @@ def _cold_boot(tmp: Path, *, ctx: str, bootmode: str, binds_after: int) -> subpr
     (tmp / "ctx").write_text(ctx)
     (tmp / "menu.so").write_text("x")
     (tmp / "pid").write_text("")
+    (tmp / "analog").mkdir(exist_ok=True)
+    if choice is not None:   # Start in Analog: switched off in Analog with the setting on
+        (tmp / "analog" / "boot_analog").write_text("", newline="\n")
+        (tmp / "analog" / "choice.conf").write_text(choice, newline="\n")
+        (tmp / "analog" / "analog.conf").write_text("boot_analog=1\n", newline="\n")
     script = _STUBS + f"""
 RUN_DIR=.
 NO_MENU=./no_menu
 PIDFILE=./pid
+ANALOG_HOME=./analog
+TRIGGER=./menu_trigger
 echo "$$" > ./pid
 log() {{ echo "LOG $1"; }}
 getprop() {{ [ "$1" = ro.bootmode ] && echo "{bootmode}"; }}
@@ -310,3 +318,27 @@ def test_daemon_uses_the_tested_agc_step() -> None:
     header = (ROOT / "sdr" / "n3_agc_step.h").read_text(encoding="utf-8")
     assert header.startswith("/* SPDX-License-Identifier: GPL-3.0-or-later */")
     assert re.search(r"#define N3_AGC_COOL_US\s+2500000ull", header)
+
+
+def test_a_start_in_analog_boot_asks_for_the_start_instead_of_the_menu_attach(tmp_path: Path) -> None:
+    out = _cold_boot(tmp_path, ctx="u:r:start_dji_system:s0", bootmode="normal", binds_after=0,
+                     choice="0 7\n").stdout.decode()
+    assert "ATTACH" not in out and "LOOP" in out and "starting R8 (5917 MHz) again" in out
+    assert (tmp_path / "menu_trigger").read_text() == "start R 8 5917\n"
+    assert not (tmp_path / "analog" / "boot_analog").exists()
+
+
+def test_a_charge_only_boot_never_starts_analog(tmp_path: Path) -> None:
+    out = _cold_boot(tmp_path, ctx="u:r:start_dji_system:s0", bootmode="charger", binds_after=0,
+                     choice="0 7\n").stdout.decode()
+    assert not (tmp_path / "menu_trigger").exists() and "Charge-only boot" in out
+    assert (tmp_path / "analog" / "boot_analog").exists(), "kept for the next normal boot"
+
+
+def test_a_boot_without_the_menu_uses_the_marker_up(tmp_path: Path) -> None:
+    """No menu this boot (no_menu, or the menu is not installed): no start, and no marker left for a later boot."""
+    (tmp_path / "no_menu").write_text("")
+    out = _cold_boot(tmp_path, ctx="u:r:start_dji_system:s0", bootmode="normal", binds_after=0,
+                     choice="0 7\n").stdout.decode()
+    assert "ATTACH" not in out and not (tmp_path / "menu_trigger").exists()
+    assert not (tmp_path / "analog" / "boot_analog").exists() and (tmp_path / "analog" / "boot_analog.used").exists()

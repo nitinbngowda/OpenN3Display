@@ -143,9 +143,9 @@ int main(void)
 }}
 """).splitlines()
     assert all(re.fullmatch(r"n3_analog_disp: menu: [A-Z][\w -]+ = \S.*", line) for line in said), said
-    for want in ("Antenna = QUAD", "Colour = 120", "Bandwidth = 20 MHz at the next start"):
+    for want in ("Antenna = QUAD", "Colour = 120", "Bandwidth = 20 MHz at the next start", "Start in Analog = Off"):
         assert f"n3_analog_disp: menu: {want}" in said, want
-    assert len(said) == len(set(said)) == 17   # every setting has its line
+    assert len(said) == len(set(said)) == 18   # every setting has its line
 
 
 def test_each_change_is_logged_once() -> None:

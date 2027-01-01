@@ -423,6 +423,102 @@ wait_stock_ui() {
     return 0
 }
 
+# Start in Analog: the renderer keeps the empty file $ANALOG_HOME/boot_analog while a session runs on a channel of the
+# grid, and Leave Analog or the launcher's stop removes it. So it is still there after the goggles were switched off in
+# Analog. With boot_analog=1 in analog.conf the cold boot then asks for a start on the channel in choice.conf, which
+# the renderer saves on every change, as Settings > Analog > Start Analog would. The marker is used up first: the
+# renderer makes it again only once the new session runs, so a start that fails, or ends the boot, is not tried again
+# at the next one (persist.sh also skips this script after three short boots in a row).
+# Such a boot skips the menu attach: the session stops DJI's UI anyway and brings it back with the menu when it ends,
+# as after Start Analog. Returns 0 when it asked for the start.
+BOOT_MARK="$ANALOG_HOME/boot_analog"
+# A session that ended while the goggles stay on (the receiver gave up, the guard was lost, the start failed): DJI's
+# picture is back, so a later power-off is not one in Analog. At a power-off DJI's UI does not come back, so the
+# marker stays for the next boot.
+boot_mark_drop() {
+    [ -f "$BOOT_MARK" ] || return 0
+    mv -f "$BOOT_MARK" "$BOOT_MARK.used" 2>/dev/null || rm -f "$BOOT_MARK"
+    log "Start in Analog: $1; the next boot starts in DJI's picture"
+}
+# Holding BACK while the goggles start skips Start in Analog once (DJI's picture and the menu instead). The renderer
+# reads the key state and needs BACK down for 0.6 s in a row, so a tap does not skip. It reads until DJI's UI has
+# been up GLASSES_SETTLE_SEC, when the start could stop it anyway, and for at least BACK_WINDOW_MS: so the wait costs
+# nothing. Returns 0 when BACK was held. If the buttons cannot be read, or the renderer is older than the check, it
+# says so and does not skip.
+BACK_WINDOW_MS=3000
+BACK_WINDOW_MAX_MS=15000
+back_window_ms() {
+    age="$(glasses_bound_age)"
+    case "$age" in ''|*[!0-9]*) echo "$BACK_WINDOW_MS"; return ;; esac
+    w=$(( (GLASSES_SETTLE_SEC - age) * 1000 ))
+    [ "$w" -ge "$BACK_WINDOW_MS" ] || w="$BACK_WINDOW_MS"
+    [ "$w" -le "$BACK_WINDOW_MAX_MS" ] || w="$BACK_WINDOW_MAX_MS"
+    echo "$w"
+}
+# The mode's name stands in the binary. busybox grep reads it in about 0.1 s; toybox grep stops at the first NUL,
+# and tr took seconds during boot (2026-12-29).
+has_back_check() {
+    if command -v busybox >/dev/null 2>&1; then
+        busybox grep -qaF -e '--back-held' "$1" 2>/dev/null
+    else
+        tr '\0' '\n' <"$1" 2>/dev/null | grep -qx -- '--back-held'
+    fi
+}
+back_held() {
+    case "$(cat /proc/self/attr/current 2>/dev/null)" in
+        *":su:"*) bin="$ANALOG_HOME/n3_analog_disp" ;;
+        *) bin=/vendor/odji_n3_analog_disp; [ -x "$bin" ] || bin="$ANALOG_HOME/n3_analog_disp" ;;
+    esac
+    # An older renderer has no such mode and would start in full: ask only one that has it.
+    has_back_check "$bin" || { log "Start in Analog: renderer has no BACK check"; return 1; }
+    w="$(back_window_ms)"
+    log "Start in Analog: checking BACK for ${w} ms (UI up $(glasses_bound_age)s)"
+    "$bin" --back-held "$w" >/dev/null 2>&1
+    rc=$?
+    case "$rc" in
+        0) return 0 ;;
+        1) log "Start in Analog: BACK not held" ;;
+        2) log "Start in Analog: could not read the buttons; not checking for a held BACK" ;;
+        *) log "Start in Analog: BACK check failed (rc=$rc)" ;;
+    esac
+    return 1
+}
+# choice.conf holds "<band> <channel>", both counted from 0, as mod_n3_menu.c and the renderer write it. The bands and
+# frequencies are mod_n3_menu.c's k_bands and k_freqs (tests/test_start_in_analog.py keeps them equal).
+boot_band() {
+    case "$1" in 0) echo R ;; 1) echo F ;; 2) echo E ;; 3) echo B ;; 4) echo A ;; esac
+}
+boot_mhz() {
+    n="$2"
+    case "$1" in
+        0) set -- 5658 5695 5732 5769 5806 5843 5880 5917 ;;
+        1) set -- 5740 5760 5780 5800 5820 5840 5860 5880 ;;
+        2) set -- 5705 5685 5665 5645 5885 5905 5925 5945 ;;
+        3) set -- 5733 5752 5771 5790 5809 5828 5847 5866 ;;
+        4) set -- 5865 5845 5825 5805 5785 5765 5745 5725 ;;
+        *) return 1 ;;
+    esac
+    shift "$n"
+    echo "$1"
+}
+boot_analog_start() {
+    [ -f "$BOOT_MARK" ] || return 1
+    mv -f "$BOOT_MARK" "$BOOT_MARK.used" 2>/dev/null || rm -f "$BOOT_MARK"
+    # The last line counts, as in the renderer's own reading of analog.conf
+    [ "$(grep '^boot_analog=' "$ANALOG_HOME/analog.conf" 2>/dev/null | tail -n 1)" = boot_analog=1 ] || return 1
+    line="$(cat "$ANALOG_HOME/choice.conf" 2>/dev/null)"
+    set -f; set -- $line; set +f   # split into fields, never expand a * in the file
+    [ "$#" = 2 ] || { log "Start in Analog: unreadable choice.conf; not starting"; return 1; }
+    case "$1" in [0-4]) ;; *) log "Start in Analog: bad band '$1' in choice.conf"; return 1 ;; esac
+    case "$2" in [0-7]) ;; *) log "Start in Analog: bad channel '$2' in choice.conf"; return 1 ;; esac
+    band="$(boot_band "$1")"; ch=$(( $2 + 1 )); mhz="$(boot_mhz "$1" "$2")"
+    [ "$(grep -c 0x1c00 /proc/net/unix 2>/dev/null)" = 1 ] || { log "Start in Analog: UI not bound; not starting"; return 1; }
+    if back_held; then log "Start in Analog: BACK held; starting in DJI's picture this time"; return 1; fi
+    log "Start in Analog: switched off in Analog; starting $band$ch ($mhz MHz) again"
+    echo "start $band $ch $mhz" > "$TRIGGER"
+    return 0
+}
+
 # Cold boot (start_dji_system): attach the menu as soon as the stock UI has been
 # up for GLASSES_SETTLE_SEC. The settle in stop_glasses_clean is the only fixed
 # wait; it used to run after another 4 s sleep and from a late start point.
@@ -438,14 +534,23 @@ case "$ctx" in
         fi
         if [ ! -f "$NO_MENU" ] && [ -f /vendor/mod_n3_menu.so ]; then
             wait_stock_ui
-            log "Cold-boot attaching Settings > Analog menu (UI up $(glasses_bound_age)s)..."
-            launch_glasses_with_menu_once
-            log "Cold-boot menu attach done"
+            if boot_analog_start; then
+                MENU_PENDING=1
+            else
+                log "Cold-boot attaching Settings > Analog menu (UI up $(glasses_bound_age)s)..."
+                launch_glasses_with_menu_once
+                log "Cold-boot menu attach done"
+            fi
+        else
+            # No menu this boot, so no start either: the marker must not wait for a later boot with the menu.
+            boot_mark_drop "no Settings > Analog menu this boot"
         fi
         ;;
 esac
 
 # Main trigger watch loop (~0% CPU)
+# MENU_PENDING=1: a Start in Analog boot whose UI has not had the menu attached yet (boot_analog_start).
+MENU_PENDING="${MENU_PENDING:-0}"
 SUP_BOOT_ID="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)"
 while true; do
     # Stamp a UI this boot has not seen bind yet (cold boot, init respawn), so the
@@ -506,8 +611,15 @@ while true; do
             if [ "$(grep -c 0x1c00 /proc/net/unix)" = 1 ] && [ ! -e "$RUN_DIR/analog-ack" ]; then
                 log "Analog session ended with UI still bound"
                 rm -f "$MENU_SESSION"
+                if [ "$MENU_PENDING" = 1 ]; then
+                    MENU_PENDING=0
+                    log "Start in Analog: session ended with DJI's UI still up; attaching Settings > Analog menu"
+                    launch_glasses_with_menu_once
+                fi
+                boot_mark_drop "session ended with DJI's UI still up"
                 continue
             fi
+            MENU_PENDING=0
             rm -f "$CMD_STOP" "$CMD_START"
             sleep 0.6
             if [ -f "$RUN_DIR/menu_helper.pid" ]; then
@@ -533,6 +645,9 @@ while true; do
                 launch_glasses_with_menu_once
             fi
             rm -f "$MENU_SESSION"
+            if [ "$(grep -c 0x1c00 /proc/net/unix 2>/dev/null)" = 1 ]; then
+                boot_mark_drop "session ended and DJI's picture is back"
+            fi
         fi
     fi
     sleep 0.4

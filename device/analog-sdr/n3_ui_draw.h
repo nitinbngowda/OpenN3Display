@@ -414,6 +414,7 @@ static const char *ui_help(int tile, const char *value)
     case SET_MONO_COMB: return "Finer detail when colour is off";
     case SET_CHROMA_SMOOTH: return "Calmer colours when weak";
     case SET_WEAK_ADAPT: return "Less flicker on a weak signal";
+    case SET_BOOT_ANALOG: return UI_IS("On") ? "Hold BACK while starting to skip" : "Always start in DJI's picture";
     case SET_ANTENNA:
         if (strstr(v, "1 now")) return "At 20 MHz one antenna runs";
         if (strstr(v, "2 now")) return "At 20 MHz antennas 2 and 3";
@@ -462,7 +463,7 @@ static const char *const ui_tile_labels[] = {
     [SET_VSIGN] = "NTSC V-sign", [SET_RF_BW] = "Bandwidth", [SET_BRIGHTNESS] = "Brightness",
     [SET_CONTRAST] = "Contrast", [SET_SHARPNESS] = "Sharpness", [SET_GAMMA] = "Gamma",
     [SET_DESPIKE] = "Streak filter", [SET_MONO_COMB] = "Mono comb", [SET_CHROMA_SMOOTH] = "Chroma smooth",
-    [SET_WEAK_ADAPT] = "Weak-signal adapt",
+    [SET_WEAK_ADAPT] = "Weak-signal adapt", [SET_BOOT_ANALOG] = "Start in Analog",
     [TILE_CHANNEL] = "Channel", [TILE_RECORD] = "Record",
     [TILE_FIND] = "Find channel", [TILE_MORE] = "Settings", [TILE_LEAVE] = "Analog",
     [TILE_PICTURE] = "Picture", [TILE_FILTERS] = "Filters",

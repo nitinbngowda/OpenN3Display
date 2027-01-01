@@ -197,8 +197,11 @@ def test_no_key_tunes_or_leaves_by_accident() -> None:
 def test_channel_is_remembered_only_when_it_is_real() -> None:
     disp = _source("n3_analog_disp.c")
     own = _function(disp, "channel_set")
-    assert "menu_tuned(" in own and "hud_tuned(" in own and "if (at.band < 0) return;" in own
-    assert own.index("if (at.band < 0) return;") < own.index("save_channel(ic);")
+    assert "menu_tuned(" in own and "hud_tuned(" in own
+    outside = own[own.index("if (at.band < 0) {"):]
+    outside = outside[:outside.index("}")]
+    assert "return;" in outside and "save_" not in outside   # shown, not remembered
+    assert own.index("if (at.band < 0) {") < own.index("save_channel(ic);")
     save = _function(disp, "save_channel")
     assert "save_analog_conf(ic);" in save and '"%d %d\\n"' in save and "rename(" in save
     assert '#define CHOICE_CONF_PATH "/data/dji/analog/choice.conf"' in disp

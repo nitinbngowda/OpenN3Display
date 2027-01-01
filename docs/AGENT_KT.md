@@ -471,7 +471,6 @@ What is ticked was seen on goggles, on one N3, with NTSC or without a transmitte
     - [ ] **A recording across a kill** of the receiver: the clip is closed and plays, or the screen says "Recording failed". Never "Saved" without a file.
     - [ ] **A recording without data.** Pull the card while DJI records: within about 6 s a failure (`error:no card`, `error:stalled` or `error:no data`), never "Saved". No way is known to make DJI's recorder write nothing with a good card, so the takeover by our MP4 recorder after `error:no data` stays `[OFFLINE]` until somebody sees it; the cause on the reporter's goggles is unknown.
     - [ ] **At the end** the stock state: `/vendor` read-only, `0x1c00` count 1, `init.svc.dji_media_server=running`, no `rx_state`, `djirec.active`, or receiver left in `/data/local/tmp/odji`. (2026-12-29: `0x1c00` count 1 and no receiver or renderer left; check again after the open points.)
-
 23. **Two waits on the goggles that never matched** (`_open_vendor_window()` and `set_dvr()` in `analog.py`; `tests/test_goggles_grep.py`). The goggles' `grep` (toybox 0.7.6-android) finds nothing when it gets two `-e` patterns; one `-E 'A|B'` works (both tried on an N3, 2026-12-30). The two commands were changed on a PC only (`[OFFLINE]`).
     - [ ] **Stop while the recorder still starts.** Analog runs, card in: start a recording from the PC and stop it from a second window within about 1 s. The stop answers "DVR stopped" with the clip's name, not without one, and `avc.status` has `recording=0` afterwards.
     - [ ] **A normal menu install** still opens `/vendor` and ends with it read-only (`grep ' /vendor ' /proc/mounts` has `ro`).
@@ -497,6 +496,15 @@ What is ticked was seen on goggles, on one N3, with NTSC or without a transmitte
     - [x] `[OFFLINE]` **The five real clips again on a PC**, now that `stts`, `stsd`, `stsc` description indices, and `mdhd`/`mvhd` timescales are checked as well: `0`/`1` (`errno=0`) for all five (`DJI_0062/0074/0075/0076/0077.MOV`), and `-3` (`MOV_FIX_INVALID`, 0 bytes altered) on all 22 `stbl`/`mdhd`/`mvhd` mutations on `DJI_0077.MOV`.
     - [ ] **Receiver replaced before the first picture**: a menu session with settings other than the defaults, `kill -9` of the receiver before the picture is up. `analog_disp.log` has either `settings sent again` or `settings sent to the new receiver`, and the picture has those settings and the start's channel.
     - [ ] **After a restart**: `rx_state` reads `watched` once the picture is back, `Receiver fine for 60 s after its restart` comes only after an unbroken minute, and no `rx_state.tmp` is left at the end.
+26. **Start in Analog and the BACK skip** (issue 87; `n3_menu_supervisor.sh` `boot_analog_start()` / `back_held()`, `n3_back_hold.h`, `n3_analog_disp.c` `boot_mark_set()`; ANALOG_RESEARCH §58). `[OFFLINE]`: `tests/test_start_in_analog.py` and the cold-boot tests. `[LIVE]` on this version (2026-12-31) and on an earlier one that kept the channel in the file itself, not in `choice.conf`.
+   - [x] (2026-12-29, one N3, earlier version) Setting On, power-off in Analog: the next boot started R1 again.
+   - [x] (same) BACK held from DJI's home screen at boot: DJI's picture with the menu, `BACK held` in `menu_supervisor.log`.
+   - [x] (2026-12-31, one N3, this version: marker and `choice.conf`) Setting On, power-off in Analog on a channel other than R5: the next boot started that channel.
+   - [x] (same) Leave Analog from the in-flight menu, then a power cycle: the next boot stayed in DJI's picture.
+   - [x] (same) Analog stopped from the PC app, then a power cycle: the next boot stayed in DJI's picture.
+   - [x] (same) BACK held at boot: DJI's picture.
+   - [ ] Time to picture after power-on (about 30 s in use, not timed).
+   - [ ] A session that ends by itself (a crash, or a thread stopped by the real-time limit), back in DJI's picture, then a power-off: the next boot stays in DJI's picture (`boot_mark_drop`). Cannot be caused on purpose; `[OFFLINE]` only. Losing the drone's signal does not end a session.
 
 ### 7.3 The v0.7.1 hotfix release (2026-12-29)
 

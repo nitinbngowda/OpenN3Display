@@ -245,7 +245,8 @@ static void menu_tiles(void)
     CHECK(menu_rows(MP_MORE) == 4 && menu_tile(MP_MORE, 0, 0) == TILE_PICTURE && menu_tile(MP_MORE, 0, 1) == TILE_FILTERS);
     CHECK(menu_tile(MP_MORE, 1, 0) == SET_ANTENNA && menu_cols(MP_MORE, 1) == 1);
     CHECK(menu_tile(MP_MORE, 2, 0) == SET_RF_BW && menu_cols(MP_MORE, 2) == 1);
-    CHECK(menu_tile(MP_MORE, 3, 0) == TILE_BACK && menu_cols(MP_MORE, 3) == 1);
+    CHECK(menu_tile(MP_MORE, 3, 0) == TILE_BACK && menu_tile(MP_MORE, 3, 1) == SET_BOOT_ANALOG && menu_cols(MP_MORE, 3) == 2);
+    CHECK(MENU_BOOT_ANALOG_DEFAULT == 0);
     CHECK(menu_rows(MP_PICTURE) == 5 && menu_tile(MP_PICTURE, 0, 0) == SET_BRIGHTNESS && menu_tile(MP_PICTURE, 0, 1) == SET_CONTRAST);
     CHECK(menu_tile(MP_PICTURE, 1, 0) == SET_SHARPNESS && menu_tile(MP_PICTURE, 1, 1) == SET_GAMMA);
     CHECK(menu_tile(MP_PICTURE, 2, 0) == SET_SATURATION && menu_tile(MP_PICTURE, 2, 1) == SET_AUTOLEVEL);
@@ -1169,7 +1170,7 @@ static ui_view view(menu_page_t page)
                       .status_line = 1, .filters_on = 4,
                       .batt_pct = 82, .ant_label = "Quad", .ants = 7, .left_shown = 1,
                       .value = { "16:9", "120 %", "Off", "NTSC", "Off", "Off", "Quad", "+1",
-                                 "-20", "+20", "Medium", "-20", "Off", "Off", "20 MHz next start", "Off", "Off" } };
+                                 "-20", "+20", "Medium", "-20", "Off", "Off", "20 MHz next start", "Off", "Off", "Off" } };
 }
 
 static unsigned draw_checked(const ui_view *v, overlay_rect r[3])
@@ -1281,7 +1282,7 @@ static void draw_pages(void)
     v = view(MP_MORE);
     draw_checked(&v, r);
     CHECK(drew("Picture") && drew("As it comes") && drew("Filters") && drew("All on") && !drew("Receiver") &&
-          drew("Antenna") && drew("Quad") && drew("Bandwidth") && drew("20 MHz next start") && !drew("Recording") && drew("Settings") && drew("Back") && !drew("Low Latency Mode"));
+          drew("Antenna") && drew("Quad") && drew("Bandwidth") && drew("20 MHz next start") && !drew("Recording") && drew("Settings") && drew("Back") && drew("Start in Analog") && !drew("Low Latency Mode"));
     CHECK(drew("Brightness, contrast and more"));
     v = view(MP_MORE);
     v.picture_adjusted = 1;
@@ -1291,6 +1292,10 @@ static void draw_pages(void)
     g_m.row = 3;
     draw_checked(&v, r);
     CHECK(drew("Back to the first page"));
+    g_m.col = 1;   /* the tile next to Back */
+    draw_checked(&v, r);
+    CHECK(drew("Always start in DJI's picture"));
+    g_m.col = 0;
     g_m.row = 1;
     draw_checked(&v, r);
     CHECK(drew("Joins all 4 antenna inputs"));

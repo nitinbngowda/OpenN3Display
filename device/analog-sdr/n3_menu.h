@@ -16,6 +16,8 @@ typedef enum { SET_ASPECT, SET_SATURATION, SET_BW, SET_STANDARD, SET_STATUS_LINE
                SET_BRIGHTNESS, SET_CONTRAST, SET_SHARPNESS, SET_GAMMA, SET_DESPIKE, SET_MONO_COMB,
                /* Advanced: radio bandwidth for the next start, and the two weak-signal decoder filters */
                SET_RF_BW, SET_CHROMA_SMOOTH, SET_WEAK_ADAPT,
+               /* Start in Analog (More, next to Back): after a power-off in Analog, the next boot goes back to it */
+               SET_BOOT_ANALOG,
                SET_COUNT } menu_setting_t;
 typedef enum { ACT_NONE, ACT_TUNE, ACT_SCAN, ACT_LEAVE, ACT_RECORD, ACT_SET } menu_act_t;
 /* Antenna setting, in the order the menu steps through. DUAL combines ANT2+ANT3; QUAD combines all 4 chains and
@@ -45,6 +47,10 @@ typedef struct {
 #define MENU_CHROMA_SMOOTH_DEFAULT 1
 #define MENU_AUTO_LEVEL_DEFAULT 1
 #define MENU_WEAK_ADAPT_DEFAULT 1
+/* Start in Analog (analog.conf boot_analog=; More > Start in Analog). Off: the goggles start in DJI's own picture as
+ * before. On: switched off during Analog (not left with Leave Analog or a held BACK), the next boot starts Analog again
+ * on the channel in choice.conf (n3_menu_supervisor.sh boot_analog_start, the marker /data/dji/analog/boot_analog). */
+#define MENU_BOOT_ANALOG_DEFAULT 0
 #define MENU_RF_BW_DEFAULT 5
 /* What a tile does: a setting (menu_setting_t), or one of these. */
 enum { TILE_CHANNEL = SET_COUNT, TILE_RECORD, TILE_FIND, TILE_MORE, TILE_LEAVE, TILE_PICTURE,
@@ -57,7 +63,7 @@ static const menu_row_t k_page_main[] = { { TILE_CHANNEL, TILE_NONE }, { TILE_RE
                                           { TILE_MORE, TILE_LEAVE } };
 /* Bandwidth has a row to itself: its long texts need the width. */
 static const menu_row_t k_page_more[] = { { TILE_PICTURE, TILE_FILTERS }, { SET_ANTENNA, TILE_NONE },
-                                          { SET_RF_BW, TILE_NONE }, { TILE_BACK, TILE_NONE } };
+                                          { SET_RF_BW, TILE_NONE }, { TILE_BACK, SET_BOOT_ANALOG } };
 static const menu_row_t k_page_picture[] = { { SET_BRIGHTNESS, SET_CONTRAST }, { SET_SHARPNESS, SET_GAMMA },
                                              { SET_SATURATION, SET_AUTOLEVEL }, { SET_BW, SET_STANDARD },
                                              { TILE_BACK, SET_VSIGN } };

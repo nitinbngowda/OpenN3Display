@@ -62,6 +62,10 @@
 #define WAIT_LAST_WORD_US 2000000ULL    /* how long the reason for leaving stays on screen */
 #define ANALOG_CONF_PATH  "/data/dji/analog/analog.conf"
 #define CHOICE_CONF_PATH "/data/dji/analog/choice.conf" /* Settings > Analog: channel of the next start */
+/* Start in Analog: an empty marker, there while a session runs on a channel of the grid; removed by Leave Analog, a
+ * held BACK and the launcher's stop. If it is still there at the next boot and boot_analog=1, n3_menu_supervisor.sh
+ * starts Analog on the channel in choice.conf. */
+#define BOOT_MARK_PATH "/data/dji/analog/boot_analog"
 #define BW5_ACTIVE_PATH "/data/local/tmp/odji/bw5_active" /* written by the daemon */
 #define STATUS_PATH "/data/local/tmp/odji/analog.status"
 #define SCAN_RESULTS_PATH "/data/local/tmp/odji/scan-results.txt"
@@ -263,6 +267,7 @@ static inline uint8x16_t matrix_row(uint8x16_t a, uint8x16_t b, uint8x16_t c,
 #include "n3_lat_stats.h"
 #include "n3_disp_policy.h"
 #include "n3_vsync.h"
+#include "n3_back_hold.h"
 
 typedef struct {
     uint8_t y[DISP_W], uv[DISP_W];
@@ -960,6 +965,7 @@ typedef struct {
     int sharpness;                   /* 0..SHARPNESS_MAX, 0 = default */
     int despike, mono_comb;          /* 0 = off */
     int chroma_smooth, weak_adapt;   /* 0 = off */
+    int boot_analog;                 /* Start in Analog: the next boot goes back to a session that was switched off */
     int rf_bw;                       /* bw code for the next start: 4 = 10 MHz, 5 = 20 MHz */
     uint64_t back_down_us;
     uint64_t reopen_at;   /* next retry for missing input devices */
@@ -1420,6 +1426,7 @@ static void input_init(input_ctl_t *ic, const char *cmd_path, int band_idx, int 
     ic->mono_comb = MENU_MONO_COMB_DEFAULT;
     ic->chroma_smooth = MENU_CHROMA_SMOOTH_DEFAULT;
     ic->weak_adapt = MENU_WEAK_ADAPT_DEFAULT;
+    ic->boot_analog = MENU_BOOT_ANALOG_DEFAULT;       /* off */
     ic->rf_bw = MENU_RF_BW_DEFAULT;                   /* 20 MHz */
     ic->back_down_us = 0;
     ic->cmd_path = cmd_path;
@@ -1439,18 +1446,28 @@ static void save_analog_conf(const input_ctl_t *ic)
             "conf_v=%d\nband=%c\nch=%d\nstd=%d\nfast_bw=%d\nauto_level=%d\n"
             "vsign=%d\naspect169=%d\nosd=%d\nsaturation=%d\n"
             "brightness=%d\ncontrast=%d\ngamma=%d\nsharpness=%d\ndespike=%d\nmono_comb=%d\n"
-            "chroma_smooth=%d\nweak_adapt=%d\nrf_bw=%d\n",
+            "chroma_smooth=%d\nweak_adapt=%d\nrf_bw=%d\nboot_analog=%d\n",
             ANALOG_CONF_VERSION, k_band_names[ic->band_idx], ic->ch_idx + 1, ic->std_mode,
             ic->fast_bw, ic->auto_level,
             ic->vsign_pos, ic->aspect_16_9, ic->show_osd, ic->saturation,
             ic->brightness, ic->contrast, ic->gamma, ic->sharpness, ic->despike, ic->mono_comb,
-            ic->chroma_smooth, ic->weak_adapt, ic->rf_bw) < 0;
+            ic->chroma_smooth, ic->weak_adapt, ic->rf_bw, ic->boot_analog) < 0;
     bad |= ferror(fp) != 0;
     bad |= fclose(fp) != 0;
     if (bad || rename(tmp, ANALOG_CONF_PATH)) unlink(tmp);
 }
 
 /* For the next start: the renderer reads analog.conf, Settings > Analog reads choice.conf. */
+/* Start in Analog: the marker says "switched off in Analog". Made whatever boot_analog says, so that turning the setting
+ * on in flight covers this session too; the supervisor checks the setting. Made only after choice.conf holds the
+ * channel, so first once the receiver's picture is mapped (channel_set_grid before the main loop), and a start that
+ * fails leaves none behind. */
+static void boot_mark_set(void)
+{
+    int fd = open(BOOT_MARK_PATH, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd >= 0) close(fd);
+}
+
 static void save_channel(const input_ctl_t *ic)
 {
     save_analog_conf(ic);
@@ -1458,7 +1475,12 @@ static void save_channel(const input_ctl_t *ic)
     FILE *fp = fopen(tmp, "w");
     if (!fp) return;
     fprintf(fp, "%d %d\n", ic->band_idx, ic->ch_idx);
-    if (fclose(fp) || rename(tmp, CHOICE_CONF_PATH)) unlink(tmp);
+    if (fclose(fp) || rename(tmp, CHOICE_CONF_PATH)) {
+        unlink(tmp);
+        unlink(BOOT_MARK_PATH);   /* choice.conf may hold another channel: no Start in Analog on it */
+        return;
+    }
+    boot_mark_set();
 }
 
 /* The receiver is on this channel, or has just been asked for it by the caller. */
@@ -1467,7 +1489,10 @@ static void channel_set(input_ctl_t *ic, const char *name, tuned_channel at, uns
     chan_own(&ic->chan, name, mhz, now);
     menu_tuned(&ic->menu, at.band, at.ch);
     hud_tuned(&ic->hud, now);
-    if (at.band < 0) return; /* outside the grid: shown, not remembered */
+    if (at.band < 0) {       /* outside the grid: shown, not remembered, and no start of another channel at boot */
+        unlink(BOOT_MARK_PATH);
+        return;
+    }
     ic->band_idx = at.band;
     ic->ch_idx = at.ch;
     save_channel(ic);
@@ -1672,6 +1697,8 @@ static void load_and_apply_analog_conf(input_ctl_t *ic, int cli_band_set, int cl
             ic->chroma_smooth = atoi(v) ? 1 : 0;
         } else if (strcmp(k, "weak_adapt") == 0) {
             ic->weak_adapt = atoi(v) ? 1 : 0;
+        } else if (strcmp(k, "boot_analog") == 0) {
+            ic->boot_analog = atoi(v) ? 1 : 0;
         }
     }
     if (fp) fclose(fp);
@@ -1703,6 +1730,7 @@ static void log_setting(const input_ctl_t *ic, menu_setting_t set)
     case SET_MONO_COMB: word = ic->mono_comb ? "On" : "Off"; break;
     case SET_CHROMA_SMOOTH: word = ic->chroma_smooth ? "On" : "Off"; break;
     case SET_WEAK_ADAPT: word = ic->weak_adapt ? "On" : "Off"; break;
+    case SET_BOOT_ANALOG: word = ic->boot_analog ? "On" : "Off"; break;
     case SET_SATURATION: n = ic->saturation; break;
     case SET_BRIGHTNESS: n = ic->brightness; break;
     case SET_CONTRAST: n = ic->contrast; break;
@@ -1795,6 +1823,9 @@ static void apply_setting(input_ctl_t *ic, menu_setting_t set, int delta)
         snprintf(cmd, sizeof cmd, "set-weak-adapt %d\n", ic->weak_adapt);
         send_analog_cmd(ic->cmd_path, cmd);
         break;
+    case SET_BOOT_ANALOG:   /* only the saved setting: the supervisor reads it at the next boot */
+        ic->boot_analog = !ic->boot_analog;
+        break;
     case SET_RF_BW:
         /* For the next Analog start only. The receiver never changes the bandwidth while it streams
          * (CLAUDE.md section 4): set-bw only records the choice, and rf_bw in the conf keeps it. */
@@ -1832,6 +1863,7 @@ static void run_action(input_ctl_t *ic, menu_action a)
         break;
     case ACT_LEAVE:
         fprintf(stderr, "n3_analog_disp: menu Leave Analog selected\n");
+        unlink(BOOT_MARK_PATH);   /* left on purpose: the next boot starts in DJI's picture */
         g_stop = 1;
         break;
     case ACT_RECORD:
@@ -1872,6 +1904,7 @@ static void input_poll(input_ctl_t *ic)
     if (ic->scanning || ic->chan.n_tries) ic->menu.page = MP_CLOSED;
     if (ic->back_down_us > 0 && (now - ic->back_down_us) >= 1200000ULL) {
         fprintf(stderr, "n3_analog_disp: Back held >=1.2s -> exiting Analog to O4\n");
+        unlink(BOOT_MARK_PATH);   /* left on purpose, as with Leave Analog */
         g_stop = 1;
         return;
     }
@@ -1975,6 +2008,7 @@ static ui_view ui_now(input_ctl_t *ic, const sdr_shm3_t *shm, uint64_t frame_age
             [SET_MONO_COMB] = ic->mono_comb ? "On" : "Off",
             [SET_CHROMA_SMOOTH] = ic->chroma_smooth ? "On" : "Off", [SET_WEAK_ADAPT] = ic->weak_adapt ? "On" : "Off",
             [SET_RF_BW] = menu_bw_value(wide_now, ic->rf_bw == 5, rf_note),
+            [SET_BOOT_ANALOG] = ic->boot_analog ? "On" : "Off",
         },
         .anim_ms = (unsigned)(now / 1000u),
     };
@@ -2001,6 +2035,9 @@ int main(int argc, char **argv)
         _exit(djirec_run());
     if (argc == 2 && !strcmp(argv[1], "--djirec-stop"))
         _exit(djirec_stop_run());
+    /* Start in Analog: n3_menu_supervisor.sh asks whether BACK is held while the goggles start (n3_back_hold.h) */
+    if (argc == 3 && !strcmp(argv[1], "--back-held"))
+        _exit(n3_back_hold_wait(back_down_now, NULL, back_sleep_ms, atoi(argv[2]), BACK_HOLD_MS));
     const char *shm_path = DEFAULT_SHM_PATH;
     const char *cmd_path = DEFAULT_CMD_PATH;
     int synth_test = 0;
