@@ -1,5 +1,11 @@
 # OpenN3Display — Claude Code Project Guide
 
+> **Four rules before all others:**
+> 1. **Try to break your own verdict, plan or fix with real runs before you show it.** Run every counterexample that your sources name, and the weak or faint case.
+> 2. **Test the idea as its author described it.** A better number must be better for the reason you claim. Label an opinion as an opinion.
+> 3. **Say first what is not proven.**
+> 4. **Never bypass a hook.** If one blocks you, stop and tell the user. Start sessions in the root of the repository: from a subfolder no hook loads.
+
 > **⚠️ MANDATORY FIRST READ: [docs/ENGINEERING_PLAYBOOK.md](docs/ENGINEERING_PLAYBOOK.md)**, before any research, bugfix, architecture decision or release: our real mistakes, the research protocol, what "live-verified" means, and the pre-release gate.
 
 > **Target hardware:** DJI Goggles N3 (`ro.product.device = e3t_zv300`, external fw `01.00.0900` / `01.00.09.00`, Sparrow2 `za530_lite`) on **Windows x64 (PowerShell 5.1)**.

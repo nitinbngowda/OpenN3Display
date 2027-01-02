@@ -10,7 +10,8 @@ Enforces three hard gates via PreToolUse / Stop hooks:
    >= 2 recorded blind-review strikes until redesign approval is recorded.
 3. Blind Review Commit / Stop Gate: blocks `git commit` (and triggers one Stop
    continuation) when production files are dirty without a PASS verdict from
-   tools/agent_harness/blind_review.py matching the exact current diff SHA-256.
+   tools/agent_harness/blind_review.py matching the exact current diff SHA-256
+   and the evidence (section 5 of the gate file) that the review was given.
 """
 
 from __future__ import annotations
@@ -67,6 +68,7 @@ EDIT_TOOL_NAMES = {
 SHELL_TOOL_NAMES = {
     "run_command",
     "bash",
+    "powershell",
 }
 
 GATE_TEMPLATE = """# Pre-Code Engineering Gate
@@ -84,10 +86,29 @@ Branch: {branch}
 
 ## 4. Adversarial Break Attempts
 <!-- List at least 3 concrete ways an outsider could still break the promise in Section 1 (not just the reported bug): e.g., file swapped at same path, valid wrapper with empty/corrupt payload, crash/disk-full mid-step, hostile/long/Unicode input, Windows vs Linux encoding. -->
-- 
-- 
-- 
+-
+-
+-
+
+## 5. Evidence
+<!-- Fill this in when the code is ready, before blind_review.py: without it the review fails. Diff is the output of
+`python tools/agent_harness/harness.py diff-sha`. After every change of the code, run the commands again and update it. -->
+Diff:
+
+### Command
+<!-- What you ran against this code. -->
+
+### Result
+<!-- Its real output, copied. -->
+
+### Weak case
+<!-- The weakest, faintest or most hostile input that you ran: the command and its output. -->
+
+### Not proven
+<!-- What these runs do not show, for example what nobody tried on real goggles. -->
 """
+# The parts of the evidence, and the shortest text that can say something there.
+EVIDENCE_PARTS = {"Command": 5, "Result": 10, "Weak case": 20, "Not proven": 20}
 
 
 def _norm_posix(path_str: str) -> str:
@@ -356,6 +377,34 @@ def extract_gate_promise(repo_root: Path, branch: str | None = None) -> str:
     return ""
 
 
+def read_evidence(repo_root: Path, branch: str | None = None) -> tuple[str, list[str]]:
+    """(the evidence in the gate file, what is missing in it). Only its own headings count: a copied output may contain others."""
+    gpath = gate_path(repo_root, branch)
+    raw = gpath.read_text(encoding="utf-8", errors="replace") if gpath.is_file() else ""
+    _, *rest = re.split(r"(?m)^## 5\. Evidence[ \t]*$", raw, maxsplit=1)
+    if not rest:
+        return "", ["The gate file has no section `## 5. Evidence` with `Diff:`, " + ", ".join(f"`### {p}`" for p in EVIDENCE_PARTS) + "."]
+    text = rest[0].strip()
+    head, *found = re.split(rf"(?m)^### ({'|'.join(EVIDENCE_PARTS)})[ \t]*$", text)
+    parts = dict.fromkeys(EVIDENCE_PARTS, "")
+    for name, body in zip(found[::2], found[1::2]):
+        parts[name] += re.sub(r"(?m)^\s*(?:```|~~~).*$", "", _strip_html_comments(body)).strip()
+    missing = [
+        f"`### {name}` is missing, empty or too short."
+        for name, shortest in EVIDENCE_PARTS.items()
+        if len(parts[name]) < shortest or parts[name].lower() in PLACEHOLDER_TOKENS
+    ]
+    if not missing and parts["Result"] == parts["Command"]:
+        missing.append("`### Result` only repeats the command.")
+    diff = re.search(r"(?m)^Diff:[ \t]*([0-9a-f]{12,64})[ \t]*$", _strip_html_comments(head))
+    if not diff or not compute_diff_sha(repo_root).startswith(diff.group(1)):
+        missing.append(
+            "`Diff:` is missing or belongs to other code. Run the commands again on the present code, "
+            "then write the output of `python tools/agent_harness/harness.py diff-sha` there."
+        )
+    return text, missing
+
+
 def load_strikes(repo_root: Path) -> dict[str, Any]:
     spath = strikes_path(repo_root)
     if not spath.is_file():
@@ -476,27 +525,41 @@ def validate_blind_verdict(repo_root: Path, branch: str | None = None) -> tuple[
             "Blind review verdict is STALE (code changed after the last review). "
             "Re-run `python tools/agent_harness/blind_review.py` on the current diff.",
         )
+    evidence, missing = read_evidence(repo_root, br)
+    if missing or data.get("evidence") != evidence:
+        return (
+            False,
+            "Blind review verdict is STALE (the evidence in the gate file changed after the last review, or that review "
+            "had none). Re-run `python tools/agent_harness/blind_review.py`.",
+        )
     return (True, "")
 
 
+# One word as a shell reads it, with quotes or escaped spaces, and git by its name or its path.
+_WORD = r"""(?:"[^"]*"|'[^']*'|[\\`]\s|[^\s"'])+"""
+_GIT = r"""\b(?i:git(?:\.exe)?)\b["']?"""
+_GIT_COMMIT = re.compile(
+    _GIT + rf"(?:\s+(?:-[A-Za-z]+(?:\s+(?!-){_WORD})?|--[a-z-]+(?:={_WORD})?))*\s+commit\b"
+    # Help and a dry run commit nothing. They count only in front of everything that could be a message.
+    r"(?!(?:\s+(?:-[aesvqn]+|--[a-z-]+))*\s+(?:-h|--help|--dry-run)(?![\w-]))"
+)
+
+
 def _is_git_commit_cmd(cmd: str) -> bool:
-    if not re.search(r"\bgit\b", cmd):
-        return False
-    # Ignore pure help/dry-run invocations
-    if re.search(r"\bgit\b[^\n;|&]*\bcommit\b[^\n;|&]*(?:--help|-h\b|--dry-run\b)", cmd):
-        return False
-    return bool(re.search(r"\bgit\b(?:\s+(?:-[A-Za-z]+(?:\s+\S+)?|--[a-z-]+(?:=\S+)?))*\s+commit\b", cmd))
+    return bool(_GIT_COMMIT.search(re.sub(r"[\\`]\r?\n", " ", cmd)))  # a command may go on in the next line
 
 
 def _extract_cmd_dirs(cmd: str) -> list[str]:
     dirs: list[str] = []
     patterns = (
         r"(?i)\b(?:set-location|cd|push-location|pushd)\s+(?:-[A-Za-z]+\s+)*['\"]?([^'\"|;&\r\n]+)['\"]?",
-        r"(?i)\bgit\s+-C\s+['\"]?([^'\"|;&\r\n\s]+)['\"]?",
+        _GIT + r"""\s+-C\s+(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^'"|;&\s]+))""",
     )
     for pat in patterns:
         for m in re.finditer(pat, cmd):
-            cand = m.group(1).strip().strip("'\"")
+            cand = m.group(m.lastindex or 0).strip().strip("'\"")
+            if os.name == "nt":
+                cand = re.sub(r"^/([A-Za-z])(?=/|$)", r"\1:", cand)  # Git Bash writes C:/x as /c/x
             if cand:
                 dirs.append(cand)
     return dirs
